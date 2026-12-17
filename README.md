@@ -29,9 +29,18 @@ snapshots, its own workflow state, approvals and audit trail locally (SQLite).
 
 ## What works end-to-end
 
-1. **Landing page + accounts** — a public landing page (inspired by boardy.ai)
-   introduces Xeera; sign in or create a talent/company account. Password reset
-   uses one-time hashed links (30-minute expiry): emailed via Resend when
+1. **Chat-first onboarding (no signup form)** - logged-out visitors land
+   straight in a discovery chat with Xeera (Fireworks-powered conversation with
+   a deterministic fallback; no Vaultio data, tools or side effects). The chat
+   is limited to a rolling allowance (default 25 user messages per 24h, counted
+   per device cookie AND per IP until a Vaultio account is connected). Once the
+   visitor is ready, Xeera offers **Connect Vaultio account** or **Create
+   Vaultio account** (Vaultio signup returns to the OAuth consent screen). The
+   OAuth callback auto-provisions the Xeera user + talent/company workspace from
+   the Vaultio grant (real email from Vaultio, or a placeholder if absent),
+   links Vaultio, imports the discovery conversation and signs the user in.
+   Existing email/password accounts keep a simple **Sign in** screen; password
+   reset uses one-time hashed links (30-minute expiry): emailed via Resend when
    `RESEND_API_KEY` is configured, or returned directly outside production for
    local testing. Resetting a password revokes every existing session.
 2. **Chat + Settings only** — a Vaultio-branded, mobile-first chat assistant with

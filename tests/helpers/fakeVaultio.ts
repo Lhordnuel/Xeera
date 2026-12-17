@@ -585,6 +585,8 @@ export interface FakeOAuthCode {
   scopes: string[];
   accessToken: string;
   expiresAt: number;
+  email?: string | null;
+  name?: string | null;
 }
 
 export interface FakeVaultioState {
@@ -624,6 +626,8 @@ export interface FakeVaultio {
     accountType?: "organization" | "talent";
     scopes?: string[];
     clientId?: string;
+    email?: string | null;
+    name?: string | null;
   }): FakeOAuthCode;
   close(): Promise<void>;
 }
@@ -844,6 +848,8 @@ export async function startFakeVaultio(options: {
             organization: record.accountType === "organization" ? state.organization : null,
             talent: record.accountType === "talent" ? { id: state.talentProfile.id, full_name: state.talentProfile.full_name } : null,
             user_id: null,
+            email: record.email ?? null,
+            name: record.name ?? null,
           },
         }));
         return;
@@ -1032,6 +1038,8 @@ export async function startFakeVaultio(options: {
     accountType?: "organization" | "talent";
     scopes?: string[];
     clientId?: string;
+    email?: string | null;
+    name?: string | null;
   }): FakeOAuthCode {
     const accountTypeForCode = input.accountType ?? state.accountType;
     const scopes = input.scopes ?? (accountTypeForCode === "talent" ? [...TALENT_SCOPES] : ["roles:read", "applicants:read", "candidates:read", "evidence:read", "assessment:invite"]);
@@ -1047,6 +1055,8 @@ export async function startFakeVaultio(options: {
       scopes,
       accessToken,
       expiresAt: Date.now() + 5 * 60 * 1000,
+      email: input.email ?? null,
+      name: input.name ?? null,
     };
     state.oauthCodes.set(code, record);
     return record;

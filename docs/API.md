@@ -25,8 +25,37 @@ the client. Missing/expired sessions get `401 unauthorized` and the cookie is
 cleared. Workspaces have an `account_type` of `company` or `talent`.
 
 Public endpoints (no session): `GET /api/health`, `POST /api/auth/login`,
-`POST /api/auth/register`, `GET /api/integrations/vaultio/oauth/callback`
-(protected by one-time server-side OAuth state + PKCE, not a cookie).
+`POST /api/auth/register`, `POST /api/auth/forgot-password`,
+`POST /api/auth/reset-password`, the anonymous discovery endpoints
+(`GET /api/discovery/session`, `POST /api/discovery/messages`,
+`POST /api/discovery/oauth/start`) and
+`GET /api/integrations/vaultio/oauth/callback` (protected by one-time
+server-side OAuth state + PKCE, not a cookie).
+
+### Discovery chat (pre-account onboarding)
+
+Anonymous visitors chat with Xeera before creating an account. The
+`xeera_discovery` cookie (HttpOnly, hashed server-side) resumes the
+conversation; every message also records a hashed IP. The allowance is a
+rolling window (default 25 user messages per 24h, `XEERA_DISCOVERY_LIMIT` /
+`XEERA_DISCOVERY_WINDOW_HOURS`) enforced per device AND per IP; exceeding it
+returns `429 discovery_limit_reached` with `details: { limit, window_hours,
+resets_at }`. Discovery is conversation-only: no Vaultio data, tools or side
+effects.
+
+| Method & path | Purpose |
+| --- | --- |
+| `GET /api/discovery/session` | Get or create the device's discovery session; returns `{ messages, remaining, limit, window_hours, limit_reached, resets_at, connect: { show, reason } }` |
+| `POST /api/discovery/messages` | Body `{ content, client_message_id? }`; stores the message, replies via Fireworks (deterministic fallback + claim guard), returns the updated session view |
+| `POST /api/discovery/oauth/start` | Creates a one-time discovery OAuth state; returns `{ authorize_url, signup_url, signin_url, expires_at }`. `signup_url` opens Vaultio signup with the consent URL as `redirect` |
+
+The OAuth callback recognises discovery states: it exchanges the code, reads
+the Vaultio account (type, org/talent, email, name), provisions or matches the
+Xeera user + workspace, links Vaultio, imports the discovery messages as the
+first conversation (followed by a handoff message), revokes the discovery
+state and signs the user in by setting `xeera_session`, redirecting to
+`/?vaultio=connected&onboarding=1`. Errors redirect to `/?vaultio=error&reason=...`
+without creating an account.
 
 Every response carries `X-Content-Type-Options`, `Referrer-Policy`,
 `X-Frame-Options` and a strict `Content-Security-Policy`. Auth endpoints are

@@ -214,6 +214,23 @@ export async function login(
   return createSession(db, user, memberships, active, ttlDays);
 }
 
+/**
+ * Start a session for an existing user in one of their workspaces. Used by the
+ * conversational onboarding flow after a Vaultio OAuth grant provisions (or
+ * matches) the Xeera account; the caller sets the session cookie.
+ */
+export async function startSessionForUser(
+  db: XeeraDb,
+  input: { userId: string; organizationId: string; ttlDays: number },
+): Promise<{ token: string; session: AuthSession }> {
+  const user = await db.get<UserRow>(`SELECT * FROM users WHERE id = ?`, input.userId);
+  if (!user) throw new AuthError("not_found", "Account not found.", 404);
+  const memberships = await membershipsForUser(db, user.id);
+  const active = memberships.find((m) => m.id === input.organizationId);
+  if (!active) throw new AuthError("no_organization", "This account has no workspace access.", 403);
+  return createSession(db, user, memberships, active, input.ttlDays);
+}
+
 export async function register(
   db: XeeraDb,
   input: {

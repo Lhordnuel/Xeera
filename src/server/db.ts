@@ -394,6 +394,40 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS password_reset_tokens_user_idx ON password_reset_tokens(user_id);
+
+CREATE TABLE IF NOT EXISTS discovery_sessions (
+  id TEXT PRIMARY KEY,
+  device_hash TEXT NOT NULL UNIQUE,
+  ip_hash TEXT NOT NULL,
+  intent TEXT NOT NULL DEFAULT '{}',
+  converted_user_id TEXT,
+  converted_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS discovery_sessions_ip_idx ON discovery_sessions(ip_hash);
+
+CREATE TABLE IF NOT EXISTS discovery_messages (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES discovery_sessions(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('user','assistant')),
+  content TEXT NOT NULL,
+  metadata TEXT NOT NULL DEFAULT '{}',
+  ip_hash TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS discovery_messages_session_created_idx ON discovery_messages(session_id, created_at);
+CREATE INDEX IF NOT EXISTS discovery_messages_created_idx ON discovery_messages(created_at);
+
+CREATE TABLE IF NOT EXISTS discovery_oauth_states (
+  state_hash TEXT PRIMARY KEY,
+  discovery_session_id TEXT NOT NULL REFERENCES discovery_sessions(id) ON DELETE CASCADE,
+  verifier_ciphertext TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  scopes TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 `;
 
 export interface RunResult {

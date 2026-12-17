@@ -57,3 +57,5 @@ export class MemoryRateLimiter {
 export const AUTH_RATE_LIMIT: RateLimitRule = { windowMs: 5 * 60 * 1000, max: 50 };
 export const CHAT_RATE_LIMIT: RateLimitRule = { windowMs: 60 * 1000, max: 90 };
 export const OAUTH_RATE_LIMIT: RateLimitRule = { windowMs: 5 * 60 * 1000, max: 40 };
+/** Burst guard for anonymous discovery messages; the real allowance is the rolling DB limit. */
+export const DISCOVERY_BURST_RATE_LIMIT: RateLimitRule = { windowMs: 60 * 1000, max: 60 };

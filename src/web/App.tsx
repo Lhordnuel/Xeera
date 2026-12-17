@@ -3,7 +3,7 @@ import { api } from "./api";
 import vaultioLogo from "./assets/vaultio-logo.webp";
 import { AuthScreen } from "./components/AuthScreen";
 import { ChatView } from "./components/ChatView";
-import { LandingPage } from "./components/LandingPage";
+import { DiscoveryChat } from "./components/DiscoveryChat";
 import { SettingsView } from "./components/SettingsView";
 import type { SessionInfo } from "./types";
 
@@ -20,9 +20,8 @@ export default function App() {
   const [view, setView] = useState<View>("chat");
   const [toast, setToast] = useState<Toast | null>(null);
   const [oauthNotice, setOauthNotice] = useState<string | null>(null);
-  const [loggedOutView, setLoggedOutView] = useState<"landing" | "auth">("landing");
-  const [authMode, setAuthMode] = useState<"signin" | "signup">("signin");
-  const [signupType, setSignupType] = useState<"talent" | "company">("talent");
+  const [oauthErrorReason, setOauthErrorReason] = useState<string | null>(null);
+  const [loggedOutView, setLoggedOutView] = useState<"discovery" | "auth">("discovery");
   const [resetToken, setResetToken] = useState<string | null>(null);
 
   const showToast = useCallback((tone: Toast["tone"], message: string) => {
@@ -46,10 +45,17 @@ export default function App() {
     const vaultio = params.get("vaultio");
     if (vaultio) {
       const reason = params.get("reason");
-      setOauthNotice(vaultio === "connected" ? "Vaultio connected." : `Vaultio connection failed: ${(reason ?? "unknown error").replace(/_/g, " ")}.`);
+      const onboarding = params.get("onboarding");
+      if (vaultio === "connected") {
+        setOauthNotice(onboarding ? "Vaultio connected — welcome to Xeera." : "Vaultio connected.");
+      } else {
+        setOauthErrorReason(reason ?? "unknown");
+        setOauthNotice(`Vaultio connection failed: ${(reason ?? "unknown error").replace(/_/g, " ")}.`);
+      }
       params.delete("vaultio");
       params.delete("reason");
       params.delete("account_type");
+      params.delete("onboarding");
     }
     if (incomingResetToken || vaultio) {
       const query = params.toString();
@@ -71,15 +77,17 @@ export default function App() {
     setSession(null);
     setView("chat");
     setOauthNotice(null);
-    setLoggedOutView("landing");
+    setOauthErrorReason(null);
+    setLoggedOutView("discovery");
     setResetToken(null);
   }
 
   function signedIn(next: SessionInfo) {
     setSession(next);
     setView("chat");
-    setLoggedOutView("landing");
+    setLoggedOutView("discovery");
     setResetToken(null);
+    setOauthErrorReason(null);
   }
 
   if (session === undefined) {
@@ -97,28 +105,22 @@ export default function App() {
         <AuthScreen
           resetToken={resetToken}
           onSession={signedIn}
-          onBackToLanding={() => { setResetToken(null); setLoggedOutView("landing"); }}
+          onBack={() => { setResetToken(null); setLoggedOutView("discovery"); }}
         />
       );
     }
-    if (loggedOutView === "landing") {
+    if (loggedOutView === "discovery") {
       return (
-        <LandingPage
-          onSignIn={() => { setAuthMode("signin"); setLoggedOutView("auth"); }}
-          onGetStarted={(audience) => {
-            setSignupType(audience === "hiring" ? "company" : "talent");
-            setAuthMode("signup");
-            setLoggedOutView("auth");
-          }}
+        <DiscoveryChat
+          onSignIn={() => setLoggedOutView("auth")}
+          initialError={oauthErrorReason}
         />
       );
     }
     return (
       <AuthScreen
-        initialMode={authMode}
-        initialAccountType={signupType}
         onSession={signedIn}
-        onBackToLanding={() => setLoggedOutView("landing")}
+        onBack={() => setLoggedOutView("discovery")}
       />
     );
   }

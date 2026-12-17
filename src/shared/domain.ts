@@ -644,6 +644,10 @@ export interface VaultioOAuthAccount {
   organization: { id: string; name: string } | null;
   talent: { id: string; full_name: string | null } | null;
   user_id?: string | null;
+  /** Signed-in Vaultio user's email (added for account provisioning; may be absent). */
+  email?: string | null;
+  /** Signed-in Vaultio user's display name (may be absent). */
+  name?: string | null;
 }
 
 export interface VaultioOAuthTokenResponse {

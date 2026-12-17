@@ -1043,6 +1043,46 @@ export class ChatService {
   }
 
   // =========================================================================
+  // Conversational onboarding handoff
+  // =========================================================================
+
+  /**
+   * First assistant turn after a visitor connected Vaultio during discovery
+   * onboarding: their Xeera workspace was provisioned from the OAuth grant and
+   * the discovery conversation was imported. Point them at the next step
+   * without running any tool, mission or side effect automatically.
+   */
+  async onboardingHandoff(organizationId: string, userId: string, conversationId: string): Promise<void> {
+    const accountType: AccountType = await this.integrations.workspaceAccountType(organizationId);
+    if (accountType === "talent") {
+      const view = await this.talent.profileView(organizationId, userId);
+      if (view.next_field) {
+        await this.assistant(
+          conversationId,
+          `Vaultio is connected - I can now read your verified evidence. Let's finish your search brief so I know what to look for.\n\n${view.next_question}`,
+          [],
+          { cards: [this.intakeCard(view)] },
+        );
+        return;
+      }
+      await this.assistant(
+        conversationId,
+        "Vaultio is connected - I can now read your verified evidence. Say \"refresh my report\" to see your proven skills and gaps, or \"find jobs\" to source matching roles from Vaultio first and the web second.",
+        [
+          { label: "Refresh my report", kind: "refresh_evidence", prompt: "Refresh my report" },
+          { label: "Find jobs", kind: "source_jobs", prompt: "Find jobs" },
+        ],
+      );
+      return;
+    }
+    await this.assistant(
+      conversationId,
+      "Vaultio is connected - I can now read your roles, applicants and verified evidence. Pick a role to screen and I'll build an evidence-labelled report. I never reject or hire anyone, and invitations only happen after your approval and candidate consent.",
+      [{ label: "Choose a role to screen", kind: "screen_role", prompt: "Screen the applicants" }],
+    );
+  }
+
+  // =========================================================================
   // Shared message helpers
   // =========================================================================
   private async assistant(conversationId: string, content: string, actions: MessageAction[], extra: Record<string, unknown> = {}): Promise<void> {

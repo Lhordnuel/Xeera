@@ -255,6 +255,8 @@ const oauthTokenSchema = z.object({
     organization: z.object({ id: z.string(), name: z.string() }).nullable(),
     talent: z.object({ id: z.string(), full_name: z.string().nullable() }).nullable(),
     user_id: z.string().nullable().optional(),
+    email: z.string().max(320).nullable().optional(),
+    name: z.string().max(200).nullable().optional(),
   }),
 });
 

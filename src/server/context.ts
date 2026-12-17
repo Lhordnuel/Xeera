@@ -5,6 +5,7 @@ import { ChatService } from "./chat/service";
 import { loadConfig, type XeeraConfig } from "./config";
 import { resolveMasterKey } from "./crypto";
 import { SqliteXeeraDb, type XeeraDb } from "./db";
+import { DiscoveryService } from "./discovery/service";
 import { IntegrationStore } from "./integrations/store";
 import { MissionService } from "./missions/service";
 import { PostgresDb } from "./pgDb";
@@ -22,6 +23,7 @@ export interface AppServices {
   talent: TalentService;
   schedules: ScheduleService;
   chat: ChatService;
+  discovery: DiscoveryService;
   worker: OutboxWorker;
   dispose: () => Promise<void>;
 }
@@ -52,6 +54,7 @@ export async function createServices(options: CreateServicesOptions = {}): Promi
   const schedules = new ScheduleService(db, activity);
   const chat = new ChatService(db, config, integrations, missions, talent, schedules, activity);
   schedules.setRunner((input) => chat.runPrompt(input.organizationId, input.userId, input.prompt, input.title));
+  const discovery = new DiscoveryService(db, config, masterKey, integrations, chat, activity);
   const worker = new OutboxWorker(db, config, missions, approvals, schedules);
 
   if ((options.startWorker ?? config.worker.enabled) === true) worker.start();
@@ -66,6 +69,7 @@ export async function createServices(options: CreateServicesOptions = {}): Promi
     talent,
     schedules,
     chat,
+    discovery,
     worker,
     dispose: async () => {
       worker.stop();

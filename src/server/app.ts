@@ -24,9 +24,10 @@ import { ChatError } from "./chat/service";
 import type { AppServices } from "./context";
 import { newId } from "./crypto";
 import { parseJson } from "./db";
+import { DISCOVERY_COOKIE_MAX_AGE_SECONDS, DISCOVERY_COOKIE, DiscoveryError } from "./discovery/service";
 import { IntegrationError } from "./integrations/store";
 import { MissionError } from "./missions/service";
-import { AUTH_RATE_LIMIT, CHAT_RATE_LIMIT, MemoryRateLimiter, OAUTH_RATE_LIMIT } from "./rateLimit";
+import { AUTH_RATE_LIMIT, CHAT_RATE_LIMIT, DISCOVERY_BURST_RATE_LIMIT, MemoryRateLimiter, OAUTH_RATE_LIMIT } from "./rateLimit";
 import { ScheduleError } from "./schedules/service";
 import { TalentError } from "./talent/service";
 import { VaultioApiError, VaultioSchemaError } from "./vaultio/client";
@@ -68,6 +69,12 @@ function errorPayload(error: unknown): { status: number; body: { error: { code: 
     return { status: error.status, body: { error: { code: error.code, message: error.message, ...(error.details !== undefined ? { details: error.details } : {}) } } };
   }
   if (error instanceof ChatError) return { status: error.status, body: { error: { code: error.code, message: error.message } } };
+  if (error instanceof DiscoveryError) {
+    return {
+      status: error.status,
+      body: { error: { code: error.code, message: error.message, ...(error.details !== undefined ? { details: error.details } : {}) } },
+    };
+  }
   if (error instanceof TalentError) {
     return { status: error.status, body: { error: { code: error.code, message: error.message, ...(error.details !== undefined ? { details: error.details } : {}) } } };
   }
@@ -115,6 +122,20 @@ function setSessionCookie(c: Context, token: string, config: AppServices["config
   });
 }
 
+function setDiscoveryCookie(c: Context, token: string, config: AppServices["config"]): void {
+  setCookie(c, DISCOVERY_COOKIE, token, {
+    httpOnly: true,
+    sameSite: "Lax",
+    secure: config.cookieSecure,
+    path: "/",
+    maxAge: DISCOVERY_COOKIE_MAX_AGE_SECONDS,
+  });
+}
+
+function clearDiscoveryCookie(c: Context): void {
+  deleteCookie(c, DISCOVERY_COOKIE, { path: "/" });
+}
+
 function sessionPayload(session: AuthSession) {
   return {
     user: session.user,
@@ -145,6 +166,16 @@ export function createApp(services: AppServices): Hono<AppEnv> {
       429,
     );
   };
+
+  const discoveryIp = (c: Context<AppEnv>): string => {
+    const direct = c.req.header("cf-connecting-ip");
+    if (direct && direct.trim()) return direct.trim();
+    return clientKey(c);
+  };
+  const discoveryInput = (c: Context<AppEnv>) => ({
+    deviceToken: getCookie(c, DISCOVERY_COOKIE) ?? null,
+    ip: discoveryIp(c),
+  });
 
   // Security headers on every response (API + static SPA).
   app.use("*", async (c, next) => {
@@ -229,17 +260,54 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     return c.json({ data: { ok: true, email: result.email } });
   });
 
+  // ---------------------------------------------------------------------------
+  // Conversational discovery (anonymous, pre-account)
+  // ---------------------------------------------------------------------------
+  app.get("/api/discovery/session", async (c) => {
+    const result = await services.discovery.sessionView(discoveryInput(c));
+    if (result.newDeviceToken) setDiscoveryCookie(c, result.newDeviceToken, config);
+    return c.json({ data: result.view });
+  });
+
+  app.post("/api/discovery/messages", async (c) => {
+    const limited = enforceRateLimit(c, `discovery:${discoveryIp(c)}`, DISCOVERY_BURST_RATE_LIMIT);
+    if (limited) return limited;
+    const body = await readJson(c);
+    const result = await services.discovery.postMessage({
+      ...discoveryInput(c),
+      content: body.content,
+      clientMessageId: body.client_message_id,
+    });
+    if (result.newDeviceToken) setDiscoveryCookie(c, result.newDeviceToken, config);
+    return c.json({ data: result.view });
+  });
+
+  app.post("/api/discovery/oauth/start", async (c) => {
+    const limited = enforceRateLimit(c, `discovery-oauth:${discoveryIp(c)}`, OAUTH_RATE_LIMIT);
+    if (limited) return limited;
+    const result = await services.discovery.startOAuth(discoveryInput(c));
+    return c.json({ data: result });
+  });
+
   // Vaultio redirects the browser here after OAuth consent. The request has no
   // Xeera session cookie; safety comes from the one-time server-side state row
   // (hashed state + encrypted PKCE verifier) created when the signed-in user
-  // started the connection.
+  // started the connection — or, during conversational onboarding, from a
+  // discovery state that provisions the Xeera account from the grant.
   app.get("/api/integrations/vaultio/oauth/callback", async (c) => {
-    const result = await services.integrations.completeOAuth({
+    const input = {
       code: c.req.query("code") ?? null,
       state: c.req.query("state") ?? null,
       error: c.req.query("error") ?? null,
       error_description: c.req.query("error_description") ?? null,
-    });
+    };
+    const discovery = await services.discovery.completeOAuth(input);
+    if (discovery.handled) {
+      clearDiscoveryCookie(c);
+      if (discovery.session_token) setSessionCookie(c, discovery.session_token, config);
+      return c.redirect(discovery.redirect_url, 302);
+    }
+    const result = await services.integrations.completeOAuth(input);
     return c.redirect(result.redirect_url, 302);
   });
 
@@ -253,6 +321,9 @@ export function createApp(services: AppServices): Hono<AppEnv> {
       c.req.path === "/api/auth/register" ||
       c.req.path === "/api/auth/forgot-password" ||
       c.req.path === "/api/auth/reset-password" ||
+      c.req.path === "/api/discovery/session" ||
+      c.req.path === "/api/discovery/messages" ||
+      c.req.path === "/api/discovery/oauth/start" ||
       c.req.path === "/api/integrations/vaultio/oauth/callback"
     ) {
       return next();

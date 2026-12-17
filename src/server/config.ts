@@ -48,6 +48,14 @@ export interface XeeraConfig {
     batchSize: number;
     maxPages: number;
   };
+  discovery: {
+    /** User messages allowed per rolling window before a Vaultio account is connected. */
+    messageLimit: number;
+    /** Rolling window length for the discovery limit. */
+    windowHours: number;
+    /** Maximum characters accepted in one discovery message. */
+    maxMessageChars: number;
+  };
   worker: {
     enabled: boolean;
     pollMs: number;
@@ -184,6 +192,11 @@ export function loadConfig(overrides: Partial<XeeraConfig> = {}): XeeraConfig {
       maxApplicants: intFromEnv("SCREENING_MAX_APPLICANTS", 100, 1, 500),
       batchSize: intFromEnv("SCREENING_BATCH_SIZE", 4, 1, 16),
       maxPages: intFromEnv("SCREENING_MAX_PAGES", 40, 1, 500),
+    },
+    discovery: overrides.discovery ?? {
+      messageLimit: intFromEnv("XEERA_DISCOVERY_LIMIT", 25, 1, 500),
+      windowHours: intFromEnv("XEERA_DISCOVERY_WINDOW_HOURS", 24, 1, 720),
+      maxMessageChars: intFromEnv("XEERA_DISCOVERY_MAX_MESSAGE_CHARS", 2000, 100, 8000),
     },
     worker: overrides.worker ?? {
       enabled: process.env.XEERA_WORKER_ENABLED !== "false",
