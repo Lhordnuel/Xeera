@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import { api, ApiError, errorMessage } from "../api";
 import type { DiscoveryOAuthStart, DiscoveryView } from "../types";
 import vaultioLogo from "../assets/vaultio-logo.webp";
+import { XeeraFace } from "./XeeraFace";
 
 const SUGGESTIONS = [
   "I'm looking for my next role",
@@ -16,6 +17,9 @@ function friendlyOAuthError(raw: string | null | undefined): string | null {
   if (reason === "state_expired" || reason === "invalid_state") return "That connection link expired. Start the connection again below.";
   if (reason === "token_rejected" || reason === "provider_error" || reason === "provider_unavailable" || reason === "connect_failed") {
     return "Vaultio couldn't complete the connection just now. Nothing was changed — try again below.";
+  }
+  if (reason.startsWith("integration_")) {
+    return "Vaultio approved the connection, but I couldn't finish linking it. Nothing was lost — try again below.";
   }
   return "The Vaultio connection didn't complete. You can try again below.";
 }
@@ -34,10 +38,14 @@ function formatReset(iso: string | null): string | null {
 
 export function DiscoveryChat({
   onSignIn,
+  onBack,
   initialError,
+  initialPrompt,
 }: {
   onSignIn: () => void;
+  onBack?: () => void;
   initialError?: string | null;
+  initialPrompt?: string | null;
 }) {
   const [view, setView] = useState<DiscoveryView | null>(null);
   const [loading, setLoading] = useState(true);
@@ -50,6 +58,7 @@ export function DiscoveryChat({
   const [notice, setNotice] = useState<string | null>(() => friendlyOAuthError(initialError));
   const endRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const initialSentRef = useRef(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -148,6 +157,15 @@ export function DiscoveryChat({
     element.style.height = `${Math.min(element.scrollHeight, 160)}px`;
   }
 
+  // A prompt typed on the landing page opens the chat and sends itself once.
+  useEffect(() => {
+    if (initialSentRef.current || !initialPrompt || loading || !view) return;
+    if (view.messages.some((message) => message.role === "user")) return;
+    initialSentRef.current = true;
+    void send(initialPrompt);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialPrompt, loading, view]);
+
   async function beginOAuth(kind: "connect" | "create") {
     if (oauthBusy) return;
     setOauthBusy(kind);
@@ -168,12 +186,21 @@ export function DiscoveryChat({
 
       <header className="dc-nav">
         <div className="dc-wrap dc-nav-inner">
-          <div className="dc-brand">
-            <img src={vaultioLogo} alt="" className="dc-brand-logo" />
-            <span className="dc-brand-name">Vaultio</span>
-            <span className="dc-brand-divider" />
-            <span className="dc-brand-pill">Xeera</span>
-          </div>
+          {onBack ? (
+            <button type="button" className="dc-brand dc-brand-btn" onClick={onBack} aria-label="Back to home" title="Back to home">
+              <img src={vaultioLogo} alt="" className="dc-brand-logo" />
+              <span className="dc-brand-name">Vaultio</span>
+              <span className="dc-brand-divider" />
+              <span className="dc-brand-pill">Xeera</span>
+            </button>
+          ) : (
+            <div className="dc-brand">
+              <img src={vaultioLogo} alt="" className="dc-brand-logo" />
+              <span className="dc-brand-name">Vaultio</span>
+              <span className="dc-brand-divider" />
+              <span className="dc-brand-pill">Xeera</span>
+            </div>
+          )}
           <div className="dc-nav-actions">
             <button type="button" className="dc-btn dc-btn-ghost dc-btn-sm" onClick={onSignIn}>
               Sign in
@@ -199,7 +226,7 @@ export function DiscoveryChat({
 
           <section className="dc-panel" aria-label="Chat with Xeera">
             <div className="dc-panel-head">
-              <span className="dc-avatar">X</span>
+              <XeeraFace size={34} mood={sending ? "thinking" : showConnect ? "happy" : "idle"} title="Xeera" />
               <div className="dc-panel-title">
                 <b>Xeera</b>
                 <span>discovery chat · no Vaultio data read yet</span>
@@ -229,7 +256,7 @@ export function DiscoveryChat({
               {view?.messages.map((message) =>
                 message.role === "assistant" ? (
                   <div key={message.id} className="dc-row dc-row-ai">
-                    <span className="dc-avatar dc-avatar-sm" aria-hidden="true">X</span>
+                    <XeeraFace size={26} mood="idle" />
                     <div className="dc-bubble dc-bubble-ai">{message.content}</div>
                   </div>
                 ) : (
@@ -241,7 +268,7 @@ export function DiscoveryChat({
 
               {sending ? (
                 <div className="dc-row dc-row-ai" aria-live="polite">
-                  <span className="dc-avatar dc-avatar-sm" aria-hidden="true">X</span>
+                  <XeeraFace size={26} mood="thinking" />
                   <div className="dc-bubble dc-bubble-ai dc-typing">
                     <span className="dc-dots" aria-hidden="true"><i /><i /><i /></span>
                     <span className="dc-sr">Xeera is typing…</span>
@@ -265,7 +292,7 @@ export function DiscoveryChat({
               {showConnect && view ? (
                 <div className={`dc-connect${limitReached ? " dc-connect-limit" : ""}`}>
                   <div className="dc-connect-top">
-                    <span className="dc-avatar dc-avatar-sm" aria-hidden="true">X</span>
+                    <XeeraFace size={30} mood={limitReached ? "idle" : "happy"} />
                     <div>
                       <b>
                         {limitReached

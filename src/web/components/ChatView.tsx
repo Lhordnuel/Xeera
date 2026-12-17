@@ -15,6 +15,7 @@ import type {
 import { api, errorMessage } from "../api";
 import { formatWhen, startVaultioOAuth } from "../oauth";
 import type { SessionInfo } from "../types";
+import { XeeraFace } from "./XeeraFace";
 import {
   ActionsRow,
   ApprovalCardView,
@@ -494,7 +495,7 @@ export function ChatView({
                 const isUser = message.role === "user";
                 return (
                   <div key={message.id} className={`msg ${isUser ? "msg-user" : "msg-assistant"}`}>
-                    {!isUser ? <div className="avatar" aria-hidden="true">X</div> : null}
+                    {!isUser ? <div className="avatar avatar-face" aria-hidden="true"><XeeraFace size={28} mood="idle" /></div> : null}
                     <div className="msg-body">
                       <div className={`bubble ${isUser ? "bubble-user" : "bubble-assistant"}`}>
                         {isUser ? <div className="bubble-plain">{message.content}</div> : <RichText text={message.content} />}
@@ -547,7 +548,7 @@ export function ChatView({
 
               {sending ? (
                 <div className="msg msg-assistant">
-                  <div className="avatar" aria-hidden="true">X</div>
+                  <div className="avatar avatar-face" aria-hidden="true"><XeeraFace size={28} mood="idle" /></div>
                   <div className="msg-body"><div className="bubble bubble-assistant typing"><span /><span /><span /></div></div>
                 </div>
               ) : null}

@@ -4,15 +4,27 @@ import vaultioLogo from "./assets/vaultio-logo.webp";
 import { AuthScreen } from "./components/AuthScreen";
 import { ChatView } from "./components/ChatView";
 import { DiscoveryChat } from "./components/DiscoveryChat";
+import { LandingPage } from "./components/LandingPage";
 import { SettingsView } from "./components/SettingsView";
 import type { SessionInfo } from "./types";
 
 type View = "chat" | "settings";
+type LoggedOutView = "landing" | "discovery" | "auth";
 
 interface Toast {
   id: number;
   tone: "good" | "bad" | "info";
   message: string;
+}
+
+function initialLoggedOutView(): LoggedOutView {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    // Returning from a Vaultio OAuth error goes straight back into the chat.
+    if (params.get("vaultio") && params.get("vaultio") !== "connected") return "discovery";
+    if (params.get("reset_token")) return "auth";
+  } catch { /* ignore */ }
+  return "landing";
 }
 
 export default function App() {
@@ -21,7 +33,9 @@ export default function App() {
   const [toast, setToast] = useState<Toast | null>(null);
   const [oauthNotice, setOauthNotice] = useState<string | null>(null);
   const [oauthErrorReason, setOauthErrorReason] = useState<string | null>(null);
-  const [loggedOutView, setLoggedOutView] = useState<"discovery" | "auth">("discovery");
+  const [loggedOutView, setLoggedOutView] = useState<LoggedOutView>(initialLoggedOutView);
+  const [authReturn, setAuthReturn] = useState<"landing" | "discovery">("landing");
+  const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
   const [resetToken, setResetToken] = useState<string | null>(null);
 
   const showToast = useCallback((tone: Toast["tone"], message: string) => {
@@ -78,16 +92,23 @@ export default function App() {
     setView("chat");
     setOauthNotice(null);
     setOauthErrorReason(null);
-    setLoggedOutView("discovery");
+    setLoggedOutView("landing");
+    setPendingPrompt(null);
     setResetToken(null);
   }
 
   function signedIn(next: SessionInfo) {
     setSession(next);
     setView("chat");
-    setLoggedOutView("discovery");
+    setLoggedOutView("landing");
+    setPendingPrompt(null);
     setResetToken(null);
     setOauthErrorReason(null);
+  }
+
+  function openAuth(returnTo: "landing" | "discovery") {
+    setAuthReturn(returnTo);
+    setLoggedOutView("auth");
   }
 
   if (session === undefined) {
@@ -105,22 +126,35 @@ export default function App() {
         <AuthScreen
           resetToken={resetToken}
           onSession={signedIn}
-          onBack={() => { setResetToken(null); setLoggedOutView("discovery"); }}
+          onBack={() => { setResetToken(null); setLoggedOutView("landing"); }}
+        />
+      );
+    }
+    if (loggedOutView === "landing") {
+      return (
+        <LandingPage
+          onSignIn={() => openAuth("landing")}
+          onStart={(prompt) => {
+            setPendingPrompt(prompt ?? null);
+            setLoggedOutView("discovery");
+          }}
         />
       );
     }
     if (loggedOutView === "discovery") {
       return (
         <DiscoveryChat
-          onSignIn={() => setLoggedOutView("auth")}
+          onSignIn={() => openAuth("discovery")}
+          onBack={() => { setPendingPrompt(null); setLoggedOutView("landing"); }}
           initialError={oauthErrorReason}
+          initialPrompt={pendingPrompt}
         />
       );
     }
     return (
       <AuthScreen
         onSession={signedIn}
-        onBack={() => setLoggedOutView("discovery")}
+        onBack={() => setLoggedOutView(authReturn)}
       />
     );
   }

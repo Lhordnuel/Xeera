@@ -6,7 +6,7 @@ import type { ChatService } from "../chat/service";
 import type { XeeraConfig } from "../config";
 import { decryptSecret, encryptSecret, hashPassword, newId, nowIso, randomToken, sha256Hex } from "../crypto";
 import { parseJson, type XeeraDb } from "../db";
-import type { IntegrationStore } from "../integrations/store";
+import { IntegrationError, type IntegrationStore } from "../integrations/store";
 import {
   detectAudience,
   detectRole,
@@ -509,6 +509,7 @@ export class DiscoveryService {
         session_token: session.token,
       };
     } catch (error) {
+      const integrationCode = error instanceof IntegrationError ? error.code : null;
       const reason =
         error instanceof VaultioApiError
           ? error.code === "invalid_grant"
@@ -518,8 +519,15 @@ export class DiscoveryService {
               : "provider_error"
           : error instanceof VaultioSchemaError
             ? "provider_schema"
-            : "connect_failed";
-      console.warn("[xeera] discovery oauth failed:", reason, error instanceof Error ? error.message : error);
+            : integrationCode
+              ? `integration_${integrationCode}`
+              : "connect_failed";
+      console.warn(
+        "[xeera] discovery oauth failed:",
+        reason,
+        error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        error instanceof Error ? error.stack?.split("\n").slice(0, 4).join(" | ") : "",
+      );
       return fail(reason);
     }
   }

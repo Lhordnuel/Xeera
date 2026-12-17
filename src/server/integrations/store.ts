@@ -620,7 +620,7 @@ export class IntegrationStore {
         "vaultio_unreachable",
         `Could not verify the key with Vaultio (${error.code}). Check the API base URL and try again.`,
         502,
-        { provider_request_id: error.requestId },
+        { provider_request_id: error.requestId, provider_code: error.code, provider_status: error.status, provider_message: error.message },
       );
     }
     if (error instanceof VaultioSchemaError) {

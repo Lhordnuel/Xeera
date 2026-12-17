@@ -29,9 +29,13 @@ snapshots, its own workflow state, approvals and audit trail locally (SQLite).
 
 ## What works end-to-end
 
-1. **Chat-first onboarding (no signup form)** - logged-out visitors land
-   straight in a discovery chat with Xeera (Fireworks-powered conversation with
-   a deterministic fallback; no Vaultio data, tools or side effects). The chat
+1. **Landing page + chat-first onboarding (no signup form)** - logged-out
+   visitors meet Xeera on a Vaultio-branded landing page starring her animated
+   face (blinking, glancing, mood states) and a live "Message Xeera…" prompt;
+   any prompt or CTA opens the discovery chat with Xeera (Fireworks-powered
+   conversation with a deterministic fallback; no Vaultio data, tools or side
+   effects). Xeera's face is the avatar across the landing, discovery chat and
+   workspace chat. The chat
    is limited to a rolling allowance (default 25 user messages per 24h, counted
    per device cookie AND per IP until a Vaultio account is connected). Once the
    visitor is ready, Xeera offers **Connect Vaultio account** or **Create

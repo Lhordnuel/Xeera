@@ -358,7 +358,10 @@ export class VaultioClient {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       let response: Response;
       try {
-        response = await this.fetchImpl(url, {
+        // Call fetch as a bare function: Cloudflare Workers rejects method-style
+        // invocations (`this.fetchImpl(...)`) with an "Illegal invocation" error.
+        const fetchImpl = this.fetchImpl;
+        response = await fetchImpl(url, {
           method,
           headers,
           body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
