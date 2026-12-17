@@ -2,7 +2,8 @@
 
 Two surfaces are documented here: Xeera's own HTTP API (consumed by the React
 UI) and the Vaultio recruiter API that Xeera consumes. The Vaultio side lives
-in the Vaultio repository (`supabase/functions/vaultio-api/`).
+in the Vaultio repository, https://github.com/Lhordnuel/vaultio.2
+(`supabase/functions/vaultio-api/`).
 
 ## Xeera HTTP API
 
