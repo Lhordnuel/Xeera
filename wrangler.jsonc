@@ -32,6 +32,12 @@
     "XEERA_PUBLIC_URL": "https://xeera.emmanuelnwachi2457.workers.dev",
     "VAULTIO_API_BASE_URL": "https://qnlvdeozmdoarhmkudwa.supabase.co/functions/v1/vaultio-api/api/v1",
     "VAULTIO_APP_BASE_URL": "https://vaultio.tech",
-    "VAULTIO_OAUTH_AUTHORIZE_URL": "https://vaultio.tech/connect/xeera"
+    "VAULTIO_OAUTH_AUTHORIZE_URL": "https://vaultio.tech/connect/xeera",
+    // Optional narrative model gateway: Fireworks AI (OpenAI-compatible).
+    // Activate by setting the FIREWORKS_API_KEY secret; without it the gateway
+    // stays deterministic. Override MODEL_NAME / MODEL_BASE_URL as needed.
+    "MODEL_PROVIDER": "fireworks",
+    "MODEL_BASE_URL": "https://api.fireworks.ai/inference/v1",
+    "MODEL_NAME": "accounts/fireworks/models/llama-v3p3-70b-instruct"
   }
 }

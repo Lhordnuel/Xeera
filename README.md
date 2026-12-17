@@ -117,9 +117,19 @@ from the Worker's static assets (`dist/`), and Supabase Postgres as the database
   disabled so reads after writes are never stale), `NODE_ENV=production`,
   `XEERA_PUBLIC_URL`, and the Vaultio API/app URLs.
 - **Secrets** (set with `wrangler secret put <NAME> --name xeera` or the
-  dashboard): `XEERA_MASTER_KEY` (64 hex / base64 32-byte key) and optionally
-  `DATABASE_URL` (fallback if not using Hyperdrive), search-provider keys
-  (`TAVILY_API_KEY` / `BRAVE_API_KEY` / `SERPER_API_KEY`) and model-gateway keys.
+  dashboard): `XEERA_MASTER_KEY` (64 hex / base64 32-byte key), `FIREWORKS_API_KEY`
+  (optional LLM gateway — see below) and optionally `DATABASE_URL` (fallback if
+  not using Hyperdrive), search-provider keys (`TAVILY_API_KEY` /
+  `BRAVE_API_KEY` / `SERPER_API_KEY`).
+- **LLM (Fireworks AI)**: the optional narrative gateway uses Fireworks'
+  OpenAI-compatible API (`MODEL_PROVIDER=fireworks`,
+  `MODEL_BASE_URL=https://api.fireworks.ai/inference/v1`,
+  `MODEL_NAME=accounts/fireworks/...` — default
+  `accounts/fireworks/models/llama-v3p3-70b-instruct`). It activates when
+  `FIREWORKS_API_KEY` is set; without it (or on any provider/schema/guard
+  failure) the report narrative stays deterministic. The model only writes the
+  short aggregate-count narrative — labels, ranking, research claims and pitch
+  content remain deterministic and evidence-checked.
 - **Migrations**: apply `migrations/0001_xeera_schema.sql`,
   `0002_xeera_talent.sql`, `0003_xeera_postgres_runtime.sql` to the Supabase
   database (e.g. `supabase db query --linked --file migrations/0001_xeera_schema.sql`).

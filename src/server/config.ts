@@ -96,6 +96,34 @@ function detectSearchProvider(env: NodeJS.ProcessEnv): { provider: string; apiKe
   return { provider, apiKey, baseUrl: env.XEERA_SEARCH_BASE_URL ?? defaultBase };
 }
 
+export const FIREWORKS_BASE_URL = "https://api.fireworks.ai/inference/v1";
+export const FIREWORKS_DEFAULT_MODEL = "accounts/fireworks/models/llama-v3p3-70b-instruct";
+
+/**
+ * Detect the optional narrative model gateway configuration.
+ * Fireworks AI is OpenAI-compatible: set FIREWORKS_API_KEY (optionally
+ * FIREWORKS_MODEL / MODEL_BASE_URL) or explicitly MODEL_PROVIDER=fireworks.
+ * With no provider/key the gateway stays deterministic (no external call).
+ */
+export function detectModelProvider(env: NodeJS.ProcessEnv): {
+  provider: string;
+  apiKey: string | null;
+  baseUrl: string | null;
+  name: string | null;
+} {
+  const explicit = (env.MODEL_PROVIDER ?? "").trim().toLowerCase();
+  const fireworksKey = env.FIREWORKS_API_KEY?.trim() || null;
+  const provider = explicit || (fireworksKey ? "fireworks" : env.MODEL_API_KEY ? "openai-compatible" : "deterministic");
+  if (provider === "deterministic") {
+    return { provider, apiKey: null, baseUrl: null, name: null };
+  }
+  const isFireworks = provider === "fireworks";
+  const apiKey = isFireworks ? fireworksKey ?? env.MODEL_API_KEY?.trim() ?? null : env.MODEL_API_KEY?.trim() ?? null;
+  const baseUrl = env.MODEL_BASE_URL?.trim() || (isFireworks ? FIREWORKS_BASE_URL : null);
+  const name = env.MODEL_NAME?.trim() || (isFireworks ? env.FIREWORKS_MODEL?.trim() || FIREWORKS_DEFAULT_MODEL : null);
+  return { provider, apiKey, baseUrl, name };
+}
+
 export function loadConfig(overrides: Partial<XeeraConfig> = {}): XeeraConfig {
   const nodeEnv = overrides.nodeEnv ?? process.env.NODE_ENV ?? "development";
   const dataDir = overrides.dataDir ?? resolveFromCwd(process.env.XEERA_DATA_DIR ?? "data");
@@ -129,10 +157,7 @@ export function loadConfig(overrides: Partial<XeeraConfig> = {}): XeeraConfig {
     },
     schedulePollMs: overrides.schedulePollMs ?? intFromEnv("SCHEDULE_POLL_MS", 30_000, 1000, 600_000),
     model: overrides.model ?? {
-      provider: process.env.MODEL_PROVIDER ?? "deterministic",
-      apiKey: process.env.MODEL_API_KEY ?? null,
-      baseUrl: process.env.MODEL_BASE_URL ?? null,
-      name: process.env.MODEL_NAME ?? null,
+      ...detectModelProvider(process.env),
       timeoutMs: intFromEnv("MODEL_TIMEOUT_MS", 20_000, 1000, 120_000),
     },
     seedPassword: overrides.seedPassword ?? process.env.XEERA_SEED_PASSWORD ?? "xeera-local-dev",

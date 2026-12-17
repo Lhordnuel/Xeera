@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ReportSummary } from "../src/shared/domain";
-import type { XeeraConfig } from "../src/server/config";
+import { detectModelProvider, FIREWORKS_BASE_URL, FIREWORKS_DEFAULT_MODEL, type XeeraConfig } from "../src/server/config";
 import { generateNarrative } from "../src/server/model/narrative";
 
 function buildSummary(): ReportSummary {
@@ -216,5 +216,53 @@ describe("optional narrative model gateway", () => {
     expect(network.fallback_reason).toBe("TypeError");
     expect(network.model.provider).toBe("openai-compatible");
     expect(network.model.used_for).toContain("fallback: request failed");
+  });
+});
+
+describe("Fireworks AI model provider", () => {
+  it("detects Fireworks from FIREWORKS_API_KEY and defaults to its OpenAI-compatible endpoint", () => {
+    expect(detectModelProvider({})).toEqual({ provider: "deterministic", apiKey: null, baseUrl: null, name: null });
+    expect(detectModelProvider({ FIREWORKS_API_KEY: "fw_test_key" })).toEqual({
+      provider: "fireworks",
+      apiKey: "fw_test_key",
+      baseUrl: FIREWORKS_BASE_URL,
+      name: FIREWORKS_DEFAULT_MODEL,
+    });
+    expect(detectModelProvider({ FIREWORKS_API_KEY: "fw_test_key", FIREWORKS_MODEL: "accounts/fireworks/models/custom", MODEL_BASE_URL: "https://proxy.example/v1" })).toEqual({
+      provider: "fireworks",
+      apiKey: "fw_test_key",
+      baseUrl: "https://proxy.example/v1",
+      name: "accounts/fireworks/models/custom",
+    });
+    expect(detectModelProvider({ MODEL_PROVIDER: "fireworks", MODEL_API_KEY: "model_key" })).toMatchObject({
+      provider: "fireworks",
+      apiKey: "model_key",
+      baseUrl: FIREWORKS_BASE_URL,
+      name: FIREWORKS_DEFAULT_MODEL,
+    });
+    expect(detectModelProvider({ MODEL_API_KEY: "sk_test" })).toEqual({ provider: "openai-compatible", apiKey: "sk_test", baseUrl: null, name: null });
+  });
+
+  it("calls Fireworks' OpenAI-compatible chat completions endpoint and records the provider", async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const result = await generateNarrative({
+      summary: buildSummary(),
+      config: configFor({ provider: "fireworks", apiKey: "fw_test_key", baseUrl: FIREWORKS_BASE_URL, name: FIREWORKS_DEFAULT_MODEL }),
+      fallbackNarrative: "FALLBACK NARRATIVE",
+      fetchImpl: (async (url: any, init: any) => {
+        calls.push({ url: String(url), init });
+        return modelResponse({ narrative: "Five applicants were reviewed; evidence labels are shown per requirement." });
+      }) as unknown as typeof fetch,
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe("https://api.fireworks.ai/inference/v1/chat/completions");
+    expect((calls[0].init.headers as Record<string, string>).Authorization).toBe("Bearer fw_test_key");
+    expect(JSON.parse(String(calls[0].init.body))).toMatchObject({
+      model: FIREWORKS_DEFAULT_MODEL,
+      response_format: { type: "json_object" },
+    });
+    expect(result.fallback_reason).toBeNull();
+    expect(result.narrative).toContain("Five applicants were reviewed");
+    expect(result.model).toMatchObject({ provider: "fireworks", model: FIREWORKS_DEFAULT_MODEL });
   });
 });
