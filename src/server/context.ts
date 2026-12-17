@@ -38,7 +38,9 @@ export async function createServices(options: CreateServicesOptions = {}): Promi
     throw new Error("XEERA_MASTER_KEY must be set when NODE_ENV=production; refusing to use a local key file.");
   }
   const masterKey = resolveMasterKey(config.dataDir, config.masterKey);
-  const db: XeeraDb = config.databaseUrl ? new PostgresDb(config.databaseUrl) : new SqliteXeeraDb(config.dbPath);
+  const db: XeeraDb = config.databaseUrl
+    ? new PostgresDb(config.databaseUrl, { ssl: config.databaseSsl, singleConnection: config.databaseSingleConnection })
+    : new SqliteXeeraDb(config.dbPath);
   if (options.seed ?? config.seedAccounts) await seedLocalAccounts(db, config.seedPassword);
 
   const activity = new ActivityLog(db);

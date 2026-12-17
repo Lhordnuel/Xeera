@@ -69,6 +69,8 @@ export async function createTestEnv(options: {
     dataDir,
     dbPath: ":memory:",
     databaseUrl: null,
+    databaseSsl: true,
+    databaseSingleConnection: false,
     cookieSecure: false,
     masterKey: "xeera-test-master-key-not-for-production",
     publicUrl: "http://localhost:8787",

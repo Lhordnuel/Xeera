@@ -107,6 +107,31 @@ database seeds invented `.xeera.dev` identities (never real Vaultio users):
 `XEERA_SEED_PASSWORD` (default `xeera-local-dev`). The Vitest harness uses these
 with its own password.
 
+## Deploy (Cloudflare Workers + Supabase Postgres)
+
+Xeera runs as a Cloudflare Worker (`src/server/cloudflare.ts`) with the SPA served
+from the Worker's static assets (`dist/`), and Supabase Postgres as the database.
+
+- **Bindings/vars** live in `wrangler.jsonc`: `HYPERDRIVE` (Cloudflare Hyperdrive
+  config pointing at the Xeera Supabase database — query caching must stay
+  disabled so reads after writes are never stale), `NODE_ENV=production`,
+  `XEERA_PUBLIC_URL`, and the Vaultio API/app URLs.
+- **Secrets** (set with `wrangler secret put <NAME> --name xeera` or the
+  dashboard): `XEERA_MASTER_KEY` (64 hex / base64 32-byte key) and optionally
+  `DATABASE_URL` (fallback if not using Hyperdrive), search-provider keys
+  (`TAVILY_API_KEY` / `BRAVE_API_KEY` / `SERPER_API_KEY`) and model-gateway keys.
+- **Migrations**: apply `migrations/0001_xeera_schema.sql`,
+  `0002_xeera_talent.sql`, `0003_xeera_postgres_runtime.sql` to the Supabase
+  database (e.g. `supabase db query --linked --file migrations/0001_xeera_schema.sql`).
+- **Worker runtime notes**: services and a single `pg` client are created per
+  request and disposed via `ctx.waitUntil` (Workers sockets cannot cross request
+  boundaries). A cron trigger (`* * * * *`) runs `scheduled()` which drains the
+  durable outbox and due schedules. Static assets are served by Cloudflare and
+  `/api/*` is routed to the Worker first (`assets.run_worker_first`).
+- **Build/deploy**: `npm run build` then `npx wrangler deploy` (Cloudflare
+  Workers Builds with the repo also works: build command `npm run build`,
+  deploy command `npx wrangler deploy`).
+
 ## Tests and checks
 
 ```powershell

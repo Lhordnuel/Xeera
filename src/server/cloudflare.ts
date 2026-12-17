@@ -1,0 +1,88 @@
+import { createApp } from "./app";
+import type { XeeraConfig } from "./config";
+import { createServices, type AppServices } from "./context";
+
+/**
+ * Cloudflare Worker entry point.
+ *
+ * - Static SPA assets are served by Cloudflare's assets layer (see wrangler.jsonc);
+ *   requests under /api/* run this Worker first.
+ * - Postgres (Supabase) is reached through the HYPERDRIVE binding (Cloudflare's
+ *   connection pooler with query caching disabled); DATABASE_URL remains a
+ *   fallback for other setups.
+ * - XEERA_MASTER_KEY (secret) encrypts stored Vaultio keys.
+ * - Services (and their single Postgres client) are created per request and
+ *   disposed via waitUntil, because Workers sockets cannot be reused across requests.
+ * - The cron trigger drives the durable outbox and due schedules.
+ */
+
+interface WorkerEnv {
+  [key: string]: unknown;
+}
+
+interface WorkerContext {
+  waitUntil(promise: Promise<unknown>): void;
+}
+
+interface ScheduledEvent {
+  cron: string;
+  scheduledTime: number;
+}
+
+function stringEnv(env: WorkerEnv, key: string): string | null {
+  const value = env[key];
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function workerConfig(env: WorkerEnv): Partial<XeeraConfig> {
+  // Expose string vars/secrets to the shared config loader for optional
+  // settings (search provider keys, model gateway, Vaultio URLs).
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value === "string") {
+      try {
+        process.env[key] = value;
+      } catch {
+        // process.env may be read-only in some runtimes; critical settings are passed as overrides below.
+      }
+    }
+  }
+  const hyperdrive = env.HYPERDRIVE as { connectionString?: string } | undefined;
+  const publicUrl = (stringEnv(env, "XEERA_PUBLIC_URL") ?? "http://localhost:8787").replace(/\/+$/, "");
+  return {
+    nodeEnv: stringEnv(env, "NODE_ENV") ?? "production",
+    databaseUrl: hyperdrive?.connectionString ?? stringEnv(env, "DATABASE_URL") ?? stringEnv(env, "SUPABASE_DB_URL"),
+    masterKey: stringEnv(env, "XEERA_MASTER_KEY"),
+    // Hyperdrive exposes a local non-TLS tunnel; Workers need a single client per request.
+    databaseSsl: hyperdrive ? false : undefined,
+    databaseSingleConnection: hyperdrive ? true : undefined,
+    publicUrl,
+    oauthRedirectUri: stringEnv(env, "XEERA_OAUTH_REDIRECT_URI") ?? `${publicUrl}/api/integrations/vaultio/oauth/callback`,
+    seedAccounts: false,
+  };
+}
+
+async function createWorkerServices(env: WorkerEnv): Promise<AppServices> {
+  return createServices({ config: workerConfig(env), startWorker: false });
+}
+
+export default {
+  async fetch(request: Request, env: WorkerEnv, ctx: WorkerContext): Promise<Response> {
+    const services = await createWorkerServices(env);
+    try {
+      const app = createApp(services);
+      return await app.fetch(request);
+    } finally {
+      ctx.waitUntil(services.dispose().catch(() => {}));
+    }
+  },
+
+  async scheduled(_event: ScheduledEvent, env: WorkerEnv, ctx: WorkerContext): Promise<void> {
+    const services = await createWorkerServices(env);
+    try {
+      await services.worker.tick(20);
+      await services.worker.tickSchedules();
+    } finally {
+      ctx.waitUntil(services.dispose().catch(() => {}));
+    }
+  },
+};

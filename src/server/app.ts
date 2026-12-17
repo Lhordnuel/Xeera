@@ -1,8 +1,5 @@
-import fs from "node:fs";
-import path from "node:path";
 import { Hono, type Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import { serveStatic } from "@hono/node-server/serve-static";
 import { ZodError } from "zod";
 import type { ApprovalView, LedgerEntryView, MessageAction } from "../shared/domain";
 import { PolicyError } from "./agent/policy";
@@ -101,7 +98,7 @@ function errorPayload(error: unknown): { status: number; body: { error: { code: 
       },
     };
   }
-  console.error("[xeera] unhandled route error", error);
+  console.error("[xeera] unhandled route error", error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : error);
   return { status: 500, body: { error: { code: "internal_error", message: "The request could not be completed." } } };
 }
 
@@ -698,22 +695,13 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     });
   });
 
-  const distDir = path.resolve(process.cwd(), "dist");
-  const indexFile = path.join(distDir, "index.html");
-  if (fs.existsSync(indexFile)) {
-    const root = path.relative(process.cwd(), distDir).replace(/\\/g, "/") || ".";
-    app.use("/assets/*", serveStatic({ root }));
-    app.get("/favicon.ico", (c) => c.body(null, 204));
-  }
-
   app.notFound((c) => {
     if (c.req.path.startsWith("/api/") || c.req.path === "/api") {
       return c.json({ error: { code: "not_found", message: "Endpoint not found." } }, 404);
     }
-    if (fs.existsSync(indexFile)) {
-      return c.html(fs.readFileSync(indexFile, "utf8"));
-    }
-    return c.text("Xeera API is running. Start the web app with `npm run dev:web` or build it with `npm run build`.", 200);
+    // Static assets and the SPA are served by the Cloudflare Worker assets layer
+    // in production and by src/server/index.ts on Node. createApp() is API-only.
+    return c.text("Xeera API is running.", 200);
   });
 
   return app;

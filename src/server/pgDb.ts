@@ -2,8 +2,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import pg from "pg";
 import type { DbParam, RunResult, XeeraDb } from "./db";
 
-const { Pool, types } = pg;
-type PoolClient = pg.PoolClient;
+const { Pool, Client, types } = pg;
+type Queryable = { query(text: string, values?: unknown[]): Promise<{ rows: any[]; rowCount: number | null }> };
+type ClientInstance = InstanceType<typeof Client>;
 
 // Supabase/Postgres returns timestamptz/timestamp as Date objects and bigint/
 // numeric as strings. Xeera's domain layer works with ISO strings and numbers
@@ -30,6 +31,9 @@ types.setTypeParser(1700, (value) => Number(value)); // numeric
 export function toPgSql(sql: string): string {
   let out = sql
     .replace(/\browid\b/g, "seq")
+    // Hyperdrive can return empty results for unqualified `SELECT *` with parameters;
+    // fully qualify the table and column list (works identically on Postgres).
+    .replace(/\bSELECT \* FROM ([A-Za-z_][A-Za-z0-9_]*)/gi, (_match, table: string) => `SELECT ${table}.* FROM public.${table}`)
     .replace(/json_extract\(([^,()]+),\s*'\$\.([A-Za-z0-9_]+)'\)/g, "($1->>'$2')")
     .replace(/\bMAX\(([^()]+),\s*([^()]+)\)/gi, "GREATEST($1, $2)");
   let index = 0;
@@ -65,43 +69,107 @@ function pgParam(value: DbParam): string | number | boolean | null {
   return value;
 }
 
+export interface PostgresDbOptions {
+  max?: number;
+  /** false disables TLS (e.g. Cloudflare Hyperdrive's local tunnel). */
+  ssl?: boolean;
+  /**
+   * Use one lazily-connected pg.Client instead of a pg.Pool. Required inside
+   * Cloudflare Workers (pg.Pool does not establish connections there); the Node
+   * server keeps using the pool for concurrency.
+   */
+  singleConnection?: boolean;
+}
+
 /**
- * Postgres driver for the hosted Supabase database. Uses a connection pool and
- * AsyncLocalStorage-backed transactions so the same `db.transaction(async () =>
- * …)` code path works without threading a transaction client through services.
+ * Postgres driver for the hosted Supabase database. Uses a connection pool on
+ * Node and a single client per request in Cloudflare Workers. Transactions are
+ * AsyncLocalStorage-backed so the same `db.transaction(async () => …)` code
+ * path works without threading a transaction client through services.
  */
 export class PostgresDb implements XeeraDb {
   readonly dialect = "postgres" as const;
-  private readonly pool: InstanceType<typeof Pool>;
-  private readonly txStore = new AsyncLocalStorage<PoolClient>();
+  private readonly pool: InstanceType<typeof Pool> | null;
+  private readonly connectionString: string;
+  private readonly sslConfig: false | { rejectUnauthorized: boolean } | undefined;
+  private readonly singleConnection: boolean;
+  private readonly max: number;
+  private client: ClientInstance | null = null;
+  private connecting: Promise<ClientInstance> | null = null;
+  private readonly txStore = new AsyncLocalStorage<Queryable>();
 
-  constructor(connectionString: string, options: { max?: number } = {}) {
-    const isLocal = /@(localhost|127\.0\.0\.1|\[::1\])/.test(connectionString);
-    this.pool = new Pool({
-      connectionString,
-      max: options.max ?? (Number(process.env.XEERA_DB_POOL_MAX ?? 8) || 8),
-      ssl: isLocal || /sslmode=disable/.test(connectionString) ? undefined : { rejectUnauthorized: false },
-      connectionTimeoutMillis: 15_000,
-      idleTimeoutMillis: 30_000,
-      allowExitOnIdle: true,
-    });
-    this.pool.on("error", (error) => {
-      console.error("[xeera] postgres pool error", error instanceof Error ? error.message : error);
-    });
+  constructor(connectionString: string, options: PostgresDbOptions = {}) {
+    this.connectionString = connectionString;
+    const isLocal = /@(localhost|127\.0\.0\.1|\[::1\]|hyperdrive\.local)/.test(connectionString);
+    this.sslConfig = options.ssl === false || isLocal || /sslmode=disable/.test(connectionString)
+      ? undefined
+      : { rejectUnauthorized: false };
+    this.max = options.max ?? (Number(process.env.XEERA_DB_POOL_MAX ?? 8) || 8);
+    this.singleConnection = Boolean(options.singleConnection);
+    if (this.singleConnection) {
+      this.pool = null;
+    } else {
+      this.pool = new Pool({
+        connectionString,
+        max: this.max,
+        ssl: this.sslConfig,
+        connectionTimeoutMillis: 15_000,
+        idleTimeoutMillis: 30_000,
+        allowExitOnIdle: true,
+      });
+      this.pool.on("error", (error) => {
+        console.error("[xeera] postgres pool error", error instanceof Error ? error.message : error);
+      });
+    }
   }
 
-  private executor(): PoolClient | InstanceType<typeof Pool> {
-    return this.txStore.getStore() ?? this.pool;
+  private async single(): Promise<ClientInstance> {
+    if (this.client) return this.client;
+    if (!this.connecting) {
+      const client = new Client({
+        connectionString: this.connectionString,
+        ssl: this.sslConfig,
+        connectionTimeoutMillis: 15_000,
+      });
+      client.on("error", (error: Error) => {
+        console.error("[xeera] postgres client error", error.message);
+        if (this.client === client) this.client = null;
+      });
+      this.connecting = client
+        .connect()
+        .then(() => {
+          this.client = client;
+          this.connecting = null;
+          return client;
+        })
+        .catch((error) => {
+          this.connecting = null;
+          try {
+            void client.end();
+          } catch {
+            // ignore
+          }
+          throw error;
+        });
+    }
+    return this.connecting;
+  }
+
+  private async executor(): Promise<Queryable> {
+    const tx = this.txStore.getStore();
+    if (tx) return tx;
+    if (this.singleConnection) return this.single();
+    return this.pool!;
   }
 
   async run(sql: string, ...params: DbParam[]): Promise<RunResult> {
-    const result = await this.executor().query(toPgSql(sql), params.map(pgParam));
+    const result = await (await this.executor()).query(toPgSql(sql), params.map(pgParam));
     return { changes: result.rowCount ?? 0, lastInsertRowid: 0 };
   }
 
   async get<T = Record<string, unknown>>(sql: string, ...params: DbParam[]): Promise<T | undefined> {
     try {
-      const result = await this.executor().query(toPgSql(sql), params.map(pgParam));
+      const result = await (await this.executor()).query(toPgSql(sql), params.map(pgParam));
       return result.rows[0] as T | undefined;
     } catch (error) {
       // A malformed UUID in a lookup behaves like "not found", as it does on SQLite.
@@ -112,7 +180,7 @@ export class PostgresDb implements XeeraDb {
 
   async all<T = Record<string, unknown>>(sql: string, ...params: DbParam[]): Promise<T[]> {
     try {
-      const result = await this.executor().query(toPgSql(sql), params.map(pgParam));
+      const result = await (await this.executor()).query(toPgSql(sql), params.map(pgParam));
       return result.rows as T[];
     } catch (error) {
       if (isInvalidUuidError(error)) return [];
@@ -122,7 +190,23 @@ export class PostgresDb implements XeeraDb {
 
   async transaction<T>(fn: () => T | Promise<T>): Promise<T> {
     if (this.txStore.getStore()) return await fn();
-    const client = await this.pool.connect();
+    if (this.singleConnection) {
+      const client = await this.single();
+      try {
+        await client.query("BEGIN");
+        const result = await this.txStore.run(client, fn);
+        await client.query("COMMIT");
+        return result;
+      } catch (error) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          // ignore rollback failures
+        }
+        throw error;
+      }
+    }
+    const client = await this.pool!.connect();
     try {
       await client.query("BEGIN");
       const result = await this.txStore.run(client, fn);
@@ -141,6 +225,15 @@ export class PostgresDb implements XeeraDb {
   }
 
   async close(): Promise<void> {
-    await this.pool.end();
+    if (this.client) {
+      const client = this.client;
+      this.client = null;
+      try {
+        await client.end();
+      } catch {
+        // ignore
+      }
+    }
+    if (this.pool) await this.pool.end();
   }
 }

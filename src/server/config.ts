@@ -1,6 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
-
 export interface XeeraConfig {
   port: number;
   nodeEnv: string;
@@ -8,6 +5,10 @@ export interface XeeraConfig {
   dbPath: string;
   /** Postgres connection string (e.g. Supabase). When set, Postgres is used instead of SQLite. */
   databaseUrl: string | null;
+  /** TLS for the Postgres connection. Disable for Cloudflare Hyperdrive's local tunnel. */
+  databaseSsl: boolean;
+  /** Use a single Postgres connection per instance (Cloudflare Workers / Hyperdrive). */
+  databaseSingleConnection: boolean;
   cookieSecure: boolean;
   masterKey: string | null;
   publicUrl: string;
@@ -49,22 +50,22 @@ export interface XeeraConfig {
   sessionTtlDays: number;
 }
 
-/** Minimal .env loader so the API has no dotenv dependency. Existing env wins. */
-export function loadDotEnv(file = path.resolve(process.cwd(), ".env")): void {
-  if (!fs.existsSync(file)) return;
-  const text = fs.readFileSync(file, "utf8");
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-    const index = line.indexOf("=");
-    if (index <= 0) continue;
-    const key = line.slice(0, index).trim();
-    let value = line.slice(index + 1).trim();
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-      value = value.slice(1, -1);
-    }
-    if (process.env[key] === undefined) process.env[key] = value;
+function currentDir(): string {
+  try {
+    if (typeof process !== "undefined" && typeof process.cwd === "function") return process.cwd();
+  } catch {
+    // Cloudflare Workers and other non-Node runtimes have no working directory.
   }
+  return "/";
+}
+
+function joinPath(base: string, ...parts: string[]): string {
+  const separator = base.includes("\\") ? "\\" : "/";
+  return [base.replace(/[\\/]+$/, ""), ...parts].join(separator);
+}
+
+function resolveFromCwd(value: string): string {
+  return /^([A-Za-z]:[\\/]|[\\/])/.test(value) ? value : joinPath(currentDir(), value);
 }
 
 function intFromEnv(name: string, fallback: number, min = 1, max = 100_000): number {
@@ -96,9 +97,8 @@ function detectSearchProvider(env: NodeJS.ProcessEnv): { provider: string; apiKe
 }
 
 export function loadConfig(overrides: Partial<XeeraConfig> = {}): XeeraConfig {
-  loadDotEnv();
   const nodeEnv = overrides.nodeEnv ?? process.env.NODE_ENV ?? "development";
-  const dataDir = overrides.dataDir ?? path.resolve(process.cwd(), process.env.XEERA_DATA_DIR ?? "data");
+  const dataDir = overrides.dataDir ?? resolveFromCwd(process.env.XEERA_DATA_DIR ?? "data");
   const port = overrides.port ?? intFromEnv("PORT", 8787, 1, 65535);
   const publicUrl = (overrides.publicUrl ?? process.env.XEERA_PUBLIC_URL ?? `http://localhost:${port}`).replace(/\/+$/, "");
   const vaultioAppBaseUrl = (overrides.vaultioAppBaseUrl ?? process.env.VAULTIO_APP_BASE_URL ?? "https://vaultio.tech").replace(/\/+$/, "");
@@ -106,8 +106,10 @@ export function loadConfig(overrides: Partial<XeeraConfig> = {}): XeeraConfig {
     port,
     nodeEnv,
     dataDir,
-    dbPath: overrides.dbPath ?? process.env.XEERA_DB_PATH ?? path.join(dataDir, "xeera.db"),
+    dbPath: overrides.dbPath ?? (process.env.XEERA_DB_PATH ? resolveFromCwd(process.env.XEERA_DB_PATH) : joinPath(dataDir, "xeera.db")),
     databaseUrl: overrides.databaseUrl ?? process.env.DATABASE_URL ?? process.env.SUPABASE_DB_URL ?? null,
+    databaseSsl: overrides.databaseSsl ?? process.env.XEERA_DB_SSL !== "false",
+    databaseSingleConnection: overrides.databaseSingleConnection ?? process.env.XEERA_DB_SINGLE_CONNECTION === "true",
     cookieSecure: overrides.cookieSecure ?? nodeEnv === "production",
     masterKey: overrides.masterKey ?? process.env.XEERA_MASTER_KEY ?? null,
     publicUrl,
