@@ -123,13 +123,13 @@ from the Worker's static assets (`dist/`), and Supabase Postgres as the database
   `BRAVE_API_KEY` / `SERPER_API_KEY`).
 - **LLM (Fireworks AI)**: the optional narrative gateway uses Fireworks'
   OpenAI-compatible API (`MODEL_PROVIDER=fireworks`,
-  `MODEL_BASE_URL=https://api.fireworks.ai/inference/v1`,
-  `MODEL_NAME=accounts/fireworks/...` — default
-  `accounts/fireworks/models/llama-v3p3-70b-instruct`). It activates when
-  `FIREWORKS_API_KEY` is set; without it (or on any provider/schema/guard
-  failure) the report narrative stays deterministic. The model only writes the
-  short aggregate-count narrative — labels, ranking, research claims and pitch
-  content remain deterministic and evidence-checked.
+  `MODEL_BASE_URL=https://api.fireworks.ai/inference/v1`, `MODEL_NAME=nexus` —
+  the Nexus router, which Fireworks' Nexus plan grants by default; pin a
+  specific `accounts/fireworks/models/...` ID if your plan allows it). It
+  activates when `FIREWORKS_API_KEY` is set; without it (or on any
+  provider/schema/guard failure) the report narrative stays deterministic. The
+  model only writes the short aggregate-count narrative — labels, ranking,
+  research claims and pitch content remain deterministic and evidence-checked.
 - **Migrations**: apply `migrations/0001_xeera_schema.sql`,
   `0002_xeera_talent.sql`, `0003_xeera_postgres_runtime.sql` to the Supabase
   database (e.g. `supabase db query --linked --file migrations/0001_xeera_schema.sql`).

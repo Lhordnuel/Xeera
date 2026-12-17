@@ -38,6 +38,6 @@
     // stays deterministic. Override MODEL_NAME / MODEL_BASE_URL as needed.
     "MODEL_PROVIDER": "fireworks",
     "MODEL_BASE_URL": "https://api.fireworks.ai/inference/v1",
-    "MODEL_NAME": "accounts/fireworks/models/llama-v3p3-70b-instruct"
+    "MODEL_NAME": "nexus"
   }
 }

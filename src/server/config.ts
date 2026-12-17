@@ -97,7 +97,12 @@ function detectSearchProvider(env: NodeJS.ProcessEnv): { provider: string; apiKe
 }
 
 export const FIREWORKS_BASE_URL = "https://api.fireworks.ai/inference/v1";
-export const FIREWORKS_DEFAULT_MODEL = "accounts/fireworks/models/llama-v3p3-70b-instruct";
+/**
+ * Fireworks' Nexus router ("nexus" / "auto") routes to an available model and is
+ * what Fireworks' Nexus plan grants by default. Override with FIREWORKS_MODEL /
+ * MODEL_NAME to pin a specific Fireworks model (e.g. accounts/fireworks/models/…).
+ */
+export const FIREWORKS_DEFAULT_MODEL = "nexus";
 
 /**
  * Detect the optional narrative model gateway configuration.

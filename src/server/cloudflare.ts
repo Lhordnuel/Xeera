@@ -55,7 +55,7 @@ function workerConfig(env: WorkerEnv): Partial<XeeraConfig> {
         provider: modelProvider,
         apiKey: modelProvider === "fireworks" ? fireworksKey ?? stringEnv(env, "MODEL_API_KEY") : stringEnv(env, "MODEL_API_KEY"),
         baseUrl: stringEnv(env, "MODEL_BASE_URL") ?? (modelProvider === "fireworks" ? "https://api.fireworks.ai/inference/v1" : null),
-        name: stringEnv(env, "MODEL_NAME") ?? stringEnv(env, "FIREWORKS_MODEL") ?? (modelProvider === "fireworks" ? "accounts/fireworks/models/llama-v3p3-70b-instruct" : null),
+        name: stringEnv(env, "MODEL_NAME") ?? stringEnv(env, "FIREWORKS_MODEL") ?? (modelProvider === "fireworks" ? "nexus" : null),
         timeoutMs: 20_000,
       }
     : undefined;
