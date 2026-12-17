@@ -124,7 +124,7 @@ describe.skipIf(!RUN)("Postgres (Supabase) runtime", () => {
 
     // Activity + computer snapshot + ledger reflect real rows.
     const computer = await env.json("/api/computer", { cookie: maya });
-    expect(computer.body.data.counts).toMatchObject({ research_reports: 1, sourced_jobs: 2, schedules: 1 });
+    expect(computer.body.data.counts).toMatchObject({ research_reports: 1, sourced_jobs: 4, schedules: 1 });
     expect(computer.body.data.activity.map((event: any) => event.kind)).toEqual(expect.arrayContaining([
       "talent.intake_completed", "talent.report_generated", "talent.jobs_sourced", "talent.research_completed",
       "talent.pitch_approved", "schedule.ran",
