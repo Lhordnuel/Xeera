@@ -69,8 +69,8 @@ export class OutboxWorker {
     if (this.ticking) return 0;
     this.ticking = true;
     try {
-      recoverStuckEvents(this.db, 60_000);
-      const events = claimEvents(this.db, limit);
+      await recoverStuckEvents(this.db, 60_000);
+      const events = await claimEvents(this.db, limit);
       for (const event of events) {
         await this.process(event);
       }
@@ -107,32 +107,32 @@ export class OutboxWorker {
         default:
           throw new UnknownEventError(`Unknown outbox event type: ${event.event_type}`);
       }
-      markPublished(this.db, event.id);
+      await markPublished(this.db, event.id);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Event handler failed";
       if (error instanceof UnknownEventError) {
-        markFailed(this.db, event.id, `${error.code}: ${message}`);
+        await markFailed(this.db, event.id, `${error.code}: ${message}`);
         return;
       }
       if (event.attempts >= event.max_attempts) {
-        markFailed(this.db, event.id, message);
-        this.recordExhausted(event, error);
+        await markFailed(this.db, event.id, message);
+        await this.recordExhausted(event, error);
         return;
       }
       const base = this.config.worker.baseBackoffMs * 2 ** Math.max(0, event.attempts - 1);
       const capped = Math.min(base, 30_000);
       const jitter = Math.floor(Math.random() * Math.max(10, capped * 0.2));
-      scheduleRetry(this.db, event.id, capped + jitter, message);
+      await scheduleRetry(this.db, event.id, capped + jitter, message);
     }
   }
 
-  private recordExhausted(event: OutboxRow, error: unknown): void {
+  private async recordExhausted(event: OutboxRow, error: unknown): Promise<void> {
     const payload = parseJson<Record<string, string>>(event.payload, {});
     if (event.event_type === "mission.run" && payload.mission_id) {
-      this.missions.failRetryExhausted(payload.mission_id, error);
+      await this.missions.failRetryExhausted(payload.mission_id, error);
     }
     if (event.event_type === "approval.execute" && payload.approval_id) {
-      this.approvals.failRetryExhausted(payload.approval_id, error);
+      await this.approvals.failRetryExhausted(payload.approval_id, error);
     }
   }
 }

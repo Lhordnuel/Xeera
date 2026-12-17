@@ -205,10 +205,10 @@ describe("end-to-end screening via the API and worker", () => {
     expect(executions.body.data.every((execution: any) => execution.idempotency_key.startsWith(`mission:${missionId}:`))).toBe(true);
 
     // --- Durable storage: Xeera keeps snapshots, not a copy of Vaultio ------
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM screening_reports`).count).toBe(1);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM screening_findings`).count).toBe(30);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM candidate_refs`).count).toBe(30);
-    const refs = env.services.db.all<any>(`SELECT * FROM candidate_refs`);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM screening_reports`))!.count).toBe(1);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM screening_findings`))!.count).toBe(30);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM candidate_refs`))!.count).toBe(30);
+    const refs = await env.services.db.all<any>(`SELECT * FROM candidate_refs`);
     for (const ref of refs) {
       expect(Object.keys(JSON.parse(ref.evidence_snapshot)).sort()).toEqual([
         "evidence_generated_at",
@@ -221,7 +221,7 @@ describe("end-to-end screening via the API and worker", () => {
       expect(ref.evidence_snapshot).not.toContain("example.test/cv.pdf");
       expect(ref.evidence_snapshot).not.toContain("Cover letter");
     }
-    const findingRows = env.services.db.all<any>(`SELECT * FROM screening_findings`);
+    const findingRows = await env.services.db.all<any>(`SELECT * FROM screening_findings`);
     expect(findingRows.every((row) => row.organization_id === "a1b2c3d4-0001-4000-8000-000000000001")).toBe(true);
 
     // --- Conversation and completion are persisted --------------------------
@@ -246,8 +246,8 @@ describe("end-to-end screening via the API and worker", () => {
 
     // Re-running a completed mission does not create a second report.
     await env.services.missions.run(missionId);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM screening_reports`).count).toBe(1);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events`).count).toBe(1);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM screening_reports`))!.count).toBe(1);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events`))!.count).toBe(1);
   });
 
   it("deduplicates a repeated chat message id and returns the existing mission", async () => {
@@ -270,8 +270,8 @@ describe("end-to-end screening via the API and worker", () => {
     expect(second.status).toBe(200);
     expect(second.body.data.mission).toBeNull();
     expect(second.body.data.messages).toHaveLength(first.body.data.messages.length);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM missions`).count).toBe(1);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM messages WHERE role = 'user'`).count).toBe(1);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM missions`))!.count).toBe(1);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM messages WHERE role = 'user'`))!.count).toBe(1);
   });
 
   it("honours mission Idempotency-Key at the API boundary and validates role ids", async () => {
@@ -298,14 +298,14 @@ describe("end-to-end screening via the API and worker", () => {
     expect(one.status).toBe(201);
     expect(two.status).toBe(201);
     expect(two.body.data.id).toBe(one.body.data.id);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM missions`).count).toBe(1);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events`).count).toBe(1);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM missions`))!.count).toBe(1);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events`))!.count).toBe(1);
   });
 
   it("persists truthful progress phases while running", async () => {
     env = await createTestEnv();
     await connectVaultio(env);
-    const created = env.services.missions.create({
+    const created = await env.services.missions.create({
       organizationId: "a1b2c3d4-0001-4000-8000-000000000001",
       userId: "b1b2c3d4-0001-4000-8000-000000000001",
       roleId: APPOINTMENT_ROLE_ID,
@@ -315,14 +315,14 @@ describe("end-to-end screening via the API and worker", () => {
     expect(created.progress.label).toMatch(/Queued/i);
 
     const seen: string[] = [];
-    const originalUpdate = env.services.db.run.bind(env.services.db);
+    const originalUpdate = await env.services.db.run.bind(env.services.db);
     // Observe every progress write via the persisted row after the mission finishes.
     await drainWorker(env);
-    const finished = env.services.missions.get("a1b2c3d4-0001-4000-8000-000000000001", created.id)!;
+    const finished = (await env.services.missions.get("a1b2c3d4-0001-4000-8000-000000000001", created.id))!;
     expect(finished.status).toBe("completed");
     expect(finished.progress.phase).toBe("completed");
     expect(finished.progress.label).toMatch(/Report ready for human review/);
-    expect(env.services.db.all<any>(`SELECT * FROM outbox_events`).map((row) => row.status)).toEqual(["published"]);
+    expect((await env.services.db.all<any>(`SELECT * FROM outbox_events`))!.map((row) => row.status)).toEqual(["published"]);
     void originalUpdate;
     void seen;
   });
@@ -345,7 +345,7 @@ describe("chat behaviour", () => {
     expect(assistant.role).toBe("assistant");
     expect(assistant.content).toMatch(/Connect Vaultio first/i);
     expect(assistant.metadata.actions).toEqual([expect.objectContaining({ kind: "connect" })]);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM missions`).count).toBe(0);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM missions`))!.count).toBe(0);
     expect(env.fake.requests).toHaveLength(0);
   });
 
@@ -375,7 +375,7 @@ describe("chat behaviour", () => {
     });
     expect(matched.status).toBe(200);
     expect(matched.body.data.mission.external_role_id).toBeNull(); // not loaded yet
-    expect(env.services.db.get<any>(`SELECT input FROM missions WHERE id = ?`, matched.body.data.mission.id).input).toBe(
+    expect((await env.services.db.get<any>(`SELECT input FROM missions WHERE id = ?`, matched.body.data.mission.id))!.input).toBe(
       JSON.stringify({ role_id: SALES_ROLE_ID }),
     );
 
@@ -385,7 +385,7 @@ describe("chat behaviour", () => {
       body: { content: "Go", role_id: APPOINTMENT_ROLE_ID },
     });
     expect(explicit.body.data.mission).not.toBeNull();
-    expect(env.services.db.get<any>(`SELECT input FROM missions WHERE id = ?`, explicit.body.data.mission.id).input).toBe(
+    expect((await env.services.db.get<any>(`SELECT input FROM missions WHERE id = ?`, explicit.body.data.mission.id))!.input).toBe(
       JSON.stringify({ role_id: APPOINTMENT_ROLE_ID }),
     );
   });

@@ -39,26 +39,26 @@ describe("durable mission execution", () => {
     expect(mid.body.data.mission.progress.label).toMatch(/retrying automatically/i);
     expect(mid.body.data.mission.finished_at).toBeNull();
 
-    const checkpoint = JSON.parse(env.services.db.get<any>(`SELECT checkpoint FROM missions WHERE id = ?`, missionId).checkpoint);
+    const checkpoint = JSON.parse((await env.services.db.get<any>(`SELECT checkpoint FROM missions WHERE id = ?`, missionId))!.checkpoint);
     expect(checkpoint.applicants).toHaveLength(10);
     expect(checkpoint.pages).toBe(1);
     expect(checkpoint.cursor).toBe("off_10");
     expect(checkpoint.applicantsComplete).toBeUndefined();
     expect(checkpoint.results).toEqual({});
 
-    let event = env.services.db.get<any>(`SELECT * FROM outbox_events WHERE event_type = 'mission.run'`);
+    let event = await env.services.db.get<any>(`SELECT * FROM outbox_events WHERE event_type = 'mission.run'`);
     expect(event.status).toBe("pending");
     expect(event.attempts).toBe(1);
     expect(event.last_error).toMatch(/Injected failure/);
 
-    const failedPage = env.services.db.get<any>(
+    const failedPage = await env.services.db.get<any>(
       `SELECT * FROM tool_executions WHERE idempotency_key = ?`,
       `mission:${missionId}:applicants:1`,
     );
     expect(failedPage.status).toBe("failed");
     expect(failedPage.attempt_count).toBe(1);
     expect(JSON.parse(failedPage.error)).toMatchObject({ code: "injected_503" });
-    const firstPage = env.services.db.get<any>(
+    const firstPage = await env.services.db.get<any>(
       `SELECT * FROM tool_executions WHERE idempotency_key = ?`,
       `mission:${missionId}:applicants:0`,
     );
@@ -90,7 +90,7 @@ describe("durable mission execution", () => {
     });
     expect(done.body.data.report.summary.label_counts).toEqual({ proven: 6, partial: 12, not_shown: 1, not_assessed: 11 });
 
-    event = env.services.db.get<any>(`SELECT * FROM outbox_events WHERE event_type = 'mission.run'`);
+    event = await env.services.db.get<any>(`SELECT * FROM outbox_events WHERE event_type = 'mission.run'`);
     expect(event.status).toBe("published");
     expect(event.attempts).toBe(2);
     expect(event.last_error).toBeNull();
@@ -103,10 +103,10 @@ describe("durable mission execution", () => {
     expect(executions.body.data.filter((execution: any) => execution.tool_name === "vaultio.list_applicants")).toHaveLength(3);
     expect(executions.body.data.every((execution: any) => execution.idempotency_key.startsWith(`mission:${missionId}:`))).toBe(true);
 
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM screening_reports`).count).toBe(1);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM screening_findings`).count).toBe(30);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM candidate_refs`).count).toBe(30);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events`).count).toBe(1);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM screening_reports`))!.count).toBe(1);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM screening_findings`))!.count).toBe(30);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM candidate_refs`))!.count).toBe(30);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events`))!.count).toBe(1);
   });
 
   it("records retry exhaustion as failed (never completed) and can be resumed explicitly", async () => {
@@ -126,7 +126,7 @@ describe("durable mission execution", () => {
 
     let detail = await env.json(`/api/missions/${missionId}`, { cookie });
     expect(detail.body.data.mission.status).toBe("queued");
-    let event = env.services.db.get<any>(`SELECT * FROM outbox_events WHERE event_type = 'mission.run'`);
+    let event = await env.services.db.get<any>(`SELECT * FROM outbox_events WHERE event_type = 'mission.run'`);
     expect(event.status).toBe("pending");
     expect(event.attempts).toBe(1);
 
@@ -143,14 +143,14 @@ describe("durable mission execution", () => {
     expect(detail.body.data.mission.progress.label).toMatch(/Retries exhausted/i);
     expect(detail.body.data.mission.finished_at).toBeTruthy();
 
-    event = env.services.db.get<any>(`SELECT * FROM outbox_events WHERE event_type = 'mission.run'`);
+    event = await env.services.db.get<any>(`SELECT * FROM outbox_events WHERE event_type = 'mission.run'`);
     expect(event.status).toBe("failed");
     expect(event.attempts).toBe(2);
     expect(event.last_error).toMatch(/Injected failure/);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM screening_reports`).count).toBe(0);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM candidate_refs`).count).toBe(0);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM screening_reports`))!.count).toBe(0);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM candidate_refs`))!.count).toBe(0);
 
-    const roleExecutions = env.services.db.all<any>(`SELECT * FROM tool_executions WHERE tool_name = 'vaultio.get_role'`);
+    const roleExecutions = await env.services.db.all<any>(`SELECT * FROM tool_executions WHERE tool_name = 'vaultio.get_role'`);
     expect(roleExecutions).toHaveLength(1);
     expect(roleExecutions[0].status).toBe("failed");
     expect(roleExecutions[0].attempt_count).toBe(2);
@@ -170,8 +170,8 @@ describe("durable mission execution", () => {
     detail = await env.json(`/api/missions/${missionId}`, { cookie });
     expect(detail.body.data.mission.status).toBe("completed");
     expect(detail.body.data.report.findings).toHaveLength(30);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events`).count).toBe(2);
-    const resumedRole = env.services.db.get<any>(`SELECT * FROM tool_executions WHERE tool_name = 'vaultio.get_role'`);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events`))!.count).toBe(2);
+    const resumedRole = await env.services.db.get<any>(`SELECT * FROM tool_executions WHERE tool_name = 'vaultio.get_role'`);
     expect(resumedRole.status).toBe("succeeded");
     expect(resumedRole.attempt_count).toBe(3);
     expect(resumedRole.error).toBeNull();
@@ -199,11 +199,11 @@ describe("durable mission execution", () => {
     const detail = await env.json(`/api/missions/${missionId}`, { cookie });
     expect(detail.body.data.mission.status).toBe("cancelled");
     expect(detail.body.data.report).toBeNull();
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM screening_reports`).count).toBe(0);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM tool_executions`).count).toBe(0);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM screening_reports`))!.count).toBe(0);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM tool_executions`))!.count).toBe(0);
     expect(env.fake.requests.filter((request) => request.route !== "GET /me")).toEqual([]);
     // The queued event is consumed but produces no work.
-    const event = env.services.db.get<any>(`SELECT * FROM outbox_events WHERE event_type = 'mission.run'`);
+    const event = await env.services.db.get<any>(`SELECT * FROM outbox_events WHERE event_type = 'mission.run'`);
     expect(event.status).toBe("published");
 
     const again = await env.json(`/api/missions/${missionId}/cancel`, { method: "POST", cookie });
@@ -253,7 +253,7 @@ describe("reauthorization and credential safety", () => {
     const resume = await env.json(`/api/missions/${missionId}/resume`, { method: "POST", cookie });
     expect(resume.status).toBe(409);
     expect(resume.body.error.code).toBe("reauthorization_required");
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events`).count).toBe(1);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events`))!.count).toBe(1);
 
     // The already-queued event runs, discovers the bad connection and blocks
     // without calling Vaultio or retrying blindly.
@@ -266,7 +266,7 @@ describe("reauthorization and credential safety", () => {
     expect(detail.body.data.mission.error.recovery).toMatch(/Reconnect Vaultio in Settings/i);
     expect(detail.body.data.mission.report_id).toBeNull();
     expect(detail.body.data.report).toBeNull();
-    const event = env.services.db.get<any>(`SELECT * FROM outbox_events WHERE event_type = 'mission.run'`);
+    const event = await env.services.db.get<any>(`SELECT * FROM outbox_events WHERE event_type = 'mission.run'`);
     expect(event.status).toBe("published");
     expect(event.attempts).toBe(1);
 
@@ -293,16 +293,16 @@ describe("reauthorization and credential safety", () => {
     env = await createTestEnv();
     const cookie = await env.login("owner@acme.xeera.dev");
     await connectVaultio(env);
-    env.services.db.run(`UPDATE integration_secrets SET ciphertext = 'corrupted-ciphertext'`);
+    await env.services.db.run(`UPDATE integration_secrets SET ciphertext = 'corrupted-ciphertext'`);
 
     let thrown: any = null;
     try {
-      env.services.integrations.clientFor(ORG_ID);
+      await env.services.integrations.clientFor(ORG_ID);
     } catch (error) {
       thrown = error;
     }
     expect(thrown).toMatchObject({ code: "reauthorization_required", status: 409 });
-    const row = env.services.db.get<any>(`SELECT status, last_error_code FROM integrations WHERE organization_id = ?`, ORG_ID);
+    const row = await env.services.db.get<any>(`SELECT status, last_error_code FROM integrations WHERE organization_id = ?`, ORG_ID);
     expect(row).toEqual({ status: "reauthorization_required", last_error_code: "credential_unreadable" });
 
     const roles = await env.json("/api/integrations/vaultio/roles", { cookie });
@@ -323,37 +323,37 @@ describe("outbox primitives", () => {
     const db = env.services.db;
     const base = { organizationId: ORG_ID, aggregateType: "mission", aggregateId: "m1", eventType: "mission.run", payload: { mission_id: "m1" }, maxAttempts: 3 };
 
-    const first = enqueueEvent(db, { ...base, dedupeKey: "dedupe-1" });
-    const second = enqueueEvent(db, { ...base, dedupeKey: "dedupe-1" });
+    const first = await enqueueEvent(db, { ...base, dedupeKey: "dedupe-1" });
+    const second = await enqueueEvent(db, { ...base, dedupeKey: "dedupe-1" });
     expect(second).toBe(first);
-    expect(db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events`).count).toBe(1);
+    expect((await db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events`))!.count).toBe(1);
 
-    const claimed = claimEvents(db, 5);
+    const claimed = await claimEvents(db, 5);
     expect(claimed).toHaveLength(1);
     expect(claimed[0]).toMatchObject({ id: first, status: "processing", attempts: 1 });
-    expect(db.get<any>(`SELECT * FROM outbox_events WHERE id = ?`, first)).toMatchObject({ status: "processing", attempts: 1 });
-    expect(claimEvents(db, 5)).toEqual([]);
+    expect(await db.get<any>(`SELECT * FROM outbox_events WHERE id = ?`, first)).toMatchObject({ status: "processing", attempts: 1 });
+    expect(await claimEvents(db, 5)).toEqual([]);
 
-    markPublished(db, first);
-    expect(db.get<any>(`SELECT * FROM outbox_events WHERE id = ?`, first)).toMatchObject({ status: "published", locked_at: null });
-    expect(claimEvents(db, 5)).toEqual([]);
+    await markPublished(db, first);
+    expect(await db.get<any>(`SELECT * FROM outbox_events WHERE id = ?`, first)).toMatchObject({ status: "published", locked_at: null });
+    expect(await claimEvents(db, 5)).toEqual([]);
 
-    const third = enqueueEvent(db, { ...base, aggregateId: "m2", dedupeKey: "dedupe-2" });
-    const fourth = enqueueEvent(db, { ...base, aggregateId: "m3", dedupeKey: "dedupe-3" });
-    expect(claimEvents(db, 1).map((row) => row.id)).toEqual([third]);
-    db.run(`UPDATE outbox_events SET locked_at = ? WHERE id = ?`, new Date(Date.now() - 120_000).toISOString(), third);
-    expect(recoverStuckEvents(db, 60_000)).toBe(1);
-    expect(db.get<any>(`SELECT * FROM outbox_events WHERE id = ?`, third)).toMatchObject({ status: "pending", locked_at: null, attempts: 0 });
+    const third = await enqueueEvent(db, { ...base, aggregateId: "m2", dedupeKey: "dedupe-2" });
+    const fourth = await enqueueEvent(db, { ...base, aggregateId: "m3", dedupeKey: "dedupe-3" });
+    expect((await claimEvents(db, 1)).map((row) => row.id)).toEqual([third]);
+    await db.run(`UPDATE outbox_events SET locked_at = ? WHERE id = ?`, new Date(Date.now() - 120_000).toISOString(), third);
+    expect(await recoverStuckEvents(db, 60_000)).toBe(1);
+    expect(await db.get<any>(`SELECT * FROM outbox_events WHERE id = ?`, third)).toMatchObject({ status: "pending", locked_at: null, attempts: 0 });
     // The fresh pending row was never orphaned and is not touched.
-    expect(db.get<any>(`SELECT * FROM outbox_events WHERE id = ?`, fourth)).toMatchObject({ status: "pending", attempts: 0 });
+    expect(await db.get<any>(`SELECT * FROM outbox_events WHERE id = ?`, fourth)).toMatchObject({ status: "pending", attempts: 0 });
 
-    const reclaimed = claimEvents(db, 5).map((row) => row.id).sort();
+    const reclaimed = (await claimEvents(db, 5)).map((row) => row.id).sort();
     expect(reclaimed).toEqual([third, fourth].sort());
   });
 
   it("marks an unknown event type failed without touching missions or throwing", async () => {
     env = await createTestEnv();
-    const id = enqueueEvent(env.services.db, {
+    const id = await enqueueEvent(env.services.db, {
       organizationId: ORG_ID,
       aggregateType: "test",
       aggregateId: "unknown",
@@ -362,9 +362,9 @@ describe("outbox primitives", () => {
       dedupeKey: "mystery",
     });
     expect(await tickDue(env)).toBe(1);
-    const row = env.services.db.get<any>(`SELECT * FROM outbox_events WHERE id = ?`, id);
+    const row = await env.services.db.get<any>(`SELECT * FROM outbox_events WHERE id = ?`, id);
     expect(row.status).toBe("failed");
     expect(row.last_error).toBe("unknown_event: Unknown outbox event type: mystery.event");
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM missions`).count).toBe(0);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM missions`))!.count).toBe(0);
   });
 });

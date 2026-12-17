@@ -138,18 +138,18 @@ export class IntegrationStore {
     private readonly masterKey: Buffer,
   ) {}
 
-  workspaceAccountType(organizationId: string): AccountType {
-    const row = this.db.get<{ account_type: string }>(`SELECT account_type FROM organizations WHERE id = ?`, organizationId);
+  async workspaceAccountType(organizationId: string): Promise<AccountType> {
+    const row = await this.db.get<{ account_type: string }>(`SELECT account_type FROM organizations WHERE id = ?`, organizationId);
     if (!row) throw new IntegrationError("workspace_missing", "Workspace not found.", 404);
     return normalizeAccountType(row.account_type);
   }
 
-  get(organizationId: string): IntegrationView | null {
-    const row = this.row(organizationId);
+  async get(organizationId: string): Promise<IntegrationView | null> {
+    const row = await this.row(organizationId);
     return row ? integrationView(row) : null;
   }
 
-  row(organizationId: string): IntegrationRow | undefined {
+  async row(organizationId: string): Promise<IntegrationRow | undefined> {
     return this.db.get<IntegrationRow>(
       `SELECT * FROM integrations WHERE organization_id = ? AND provider = 'vaultio'`,
       organizationId,
@@ -169,7 +169,7 @@ export class IntegrationStore {
         ? input.base_url.trim()
         : this.config.vaultioApiBaseUrl,
     );
-    const workspaceType = this.workspaceAccountType(organizationId);
+    const workspaceType = await this.workspaceAccountType(organizationId);
 
     const probe = new VaultioClient({ baseUrl, apiKey, maxRetries: 1, timeoutMs: 15_000 });
     let me;
@@ -229,14 +229,14 @@ export class IntegrationStore {
     }
 
     const timestamp = nowIso();
-    const existing = this.row(organizationId);
+    const existing = await this.row(organizationId);
     const id = existing?.id ?? newId();
     const credentialRef = existing?.credential_ref ?? `vaultio://integrations/${id}/api-key`;
     const ciphertext = encryptSecret(apiKey, this.masterKey);
 
-    this.db.transaction(() => {
+    await this.db.transaction(async () => {
       if (existing) {
-        this.db.run(
+        await this.db.run(
           `UPDATE integrations SET account_type = ?, external_account_id = ?, external_account_name = ?, base_url = ?, credential_ref = ?, scopes = ?,
              status = 'active', key_fingerprint = ?, last_verified_at = ?, last_error = NULL, last_error_code = NULL,
              connected_by = ?, updated_at = ? WHERE id = ? AND organization_id = ?`,
@@ -254,7 +254,7 @@ export class IntegrationStore {
           organizationId,
         );
       } else {
-        this.db.run(
+        await this.db.run(
           `INSERT INTO integrations (id, organization_id, provider, account_type, external_account_id, external_account_name, base_url,
              credential_ref, scopes, status, key_fingerprint, last_verified_at, connected_by, created_at, updated_at)
            VALUES (?, ?, 'vaultio', ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
@@ -273,7 +273,7 @@ export class IntegrationStore {
           timestamp,
         );
       }
-      this.db.run(
+      await this.db.run(
         `INSERT INTO integration_secrets (id, integration_id, ciphertext, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(integration_id) DO UPDATE SET ciphertext = excluded.ciphertext, updated_at = excluded.updated_at`,
@@ -283,7 +283,7 @@ export class IntegrationStore {
         timestamp,
         timestamp,
       );
-      this.audit(organizationId, userId, "integration.connected", "integration", id, "succeeded", {
+      await this.audit(organizationId, userId, "integration.connected", "integration", id, "succeeded", {
         account_type: workspaceType,
         external_account_id: externalAccountId,
         external_account_name: externalAccountName,
@@ -292,17 +292,17 @@ export class IntegrationStore {
       });
     });
 
-    return this.get(organizationId)!;
+    return (await this.get(organizationId))!;
   }
 
   async verify(organizationId: string, userId: string): Promise<IntegrationView> {
-    const row = this.row(organizationId);
+    const row = await this.row(organizationId);
     if (!row) throw new IntegrationError("integration_missing", "Connect Vaultio before verifying the connection.", 404);
     if (row.status === "revoked") {
       throw new IntegrationError("integration_revoked", "The Vaultio connection has been revoked. Connect again.", 409);
     }
     const workspaceType = normalizeAccountType(row.account_type);
-    const apiKey = this.decrypt(row);
+    const apiKey = await this.decrypt(row);
     const probe = new VaultioClient({
       baseUrl: row.base_url ?? this.config.vaultioApiBaseUrl,
       apiKey,
@@ -315,7 +315,7 @@ export class IntegrationStore {
       me = await probe.me();
     } catch (error) {
       if (error instanceof VaultioApiError && error.status === 401) {
-        this.markReauthorizationRequired(row.id, "invalid_credentials", "Vaultio rejected the stored API key.");
+        await this.markReauthorizationRequired(row.id, "invalid_credentials", "Vaultio rejected the stored API key.");
         throw new IntegrationError(
           "invalid_credentials",
           "Vaultio rejected the stored key. Reconnect with a new API key.",
@@ -326,7 +326,7 @@ export class IntegrationStore {
     }
     const keyType = vaultioAccountType(me);
     if ((workspaceType === "talent") !== (keyType === "talent")) {
-      this.markReauthorizationRequired(row.id, "account_type_mismatch", "The stored key no longer matches this workspace type.");
+      await this.markReauthorizationRequired(row.id, "account_type_mismatch", "The stored key no longer matches this workspace type.");
       throw new IntegrationError(
         "account_type_mismatch",
         "The stored Vaultio key is for a different account type. Reconnect with the right key for this workspace.",
@@ -341,8 +341,8 @@ export class IntegrationStore {
       ? me.talent_profile?.full_name?.trim() || row.external_account_name
       : me.organization?.name ?? row.external_account_name;
     const timestamp = nowIso();
-    this.db.transaction(() => {
-      this.db.run(
+    await this.db.transaction(async () => {
+      await this.db.run(
         `UPDATE integrations SET status = 'active', scopes = ?, external_account_id = ?, external_account_name = ?,
            last_verified_at = ?, last_error = NULL, last_error_code = NULL, updated_at = ? WHERE id = ?`,
         JSON.stringify(scopes),
@@ -352,12 +352,12 @@ export class IntegrationStore {
         timestamp,
         row.id,
       );
-      this.audit(organizationId, userId, "integration.verified", "integration", row.id, "succeeded", {
+      await this.audit(organizationId, userId, "integration.verified", "integration", row.id, "succeeded", {
         account_type: workspaceType,
         scopes,
       });
     });
-    return this.get(organizationId)!;
+    return (await this.get(organizationId))!;
   }
 
   // -------------------------------------------------------------------------
@@ -366,8 +366,8 @@ export class IntegrationStore {
   // it, so the callback (which arrives without an Xeera session cookie because
   // Vaultio redirects the browser) can finish the connection safely.
   // -------------------------------------------------------------------------
-  startOAuth(organizationId: string, userId: string, _input: Record<string, unknown> = {}): OAuthStartResult {
-    const accountType = this.workspaceAccountType(organizationId);
+  async startOAuth(organizationId: string, userId: string, _input: Record<string, unknown> = {}): Promise<OAuthStartResult> {
+    const accountType = await this.workspaceAccountType(organizationId);
     const scopes: string[] = accountType === "talent" ? [...TALENT_SCOPES] : [...ALL_SCOPES];
     const state = randomToken(32);
     const verifier = randomToken(48); // 64 chars, valid PKCE verifier alphabet
@@ -390,9 +390,9 @@ export class IntegrationStore {
     authorizeUrl.searchParams.set("state", state);
     authorizeUrl.searchParams.set("scope", scopes.join(" "));
 
-    this.db.transaction(() => {
-      this.db.run(`DELETE FROM integration_oauth_states WHERE expires_at <= ?`, createdAt);
-      this.db.run(
+    await this.db.transaction(async () => {
+      await this.db.run(`DELETE FROM integration_oauth_states WHERE expires_at <= ?`, createdAt);
+      await this.db.run(
         `INSERT INTO integration_oauth_states (state_hash, organization_id, user_id, account_type, verifier_ciphertext, redirect_uri, scopes, expires_at, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         sha256Hex(state),
@@ -405,7 +405,7 @@ export class IntegrationStore {
         expiresAt,
         createdAt,
       );
-      this.audit(organizationId, userId, "integration.oauth_started", "integration_oauth", sha256Hex(state).slice(0, 16), "started", {
+      await this.audit(organizationId, userId, "integration.oauth_started", "integration_oauth", sha256Hex(state).slice(0, 16), "started", {
         account_type: accountType,
         scopes,
         redirect_uri: redirectUri,
@@ -433,9 +433,9 @@ export class IntegrationStore {
       for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
       return url.toString();
     };
-    const fail = (code: string, message: string, context?: { organizationId?: string; userId?: string; accountType?: AccountType }): OAuthCallbackResult => {
+    const fail = async (code: string, message: string, context?: { organizationId?: string; userId?: string; accountType?: AccountType }): Promise<OAuthCallbackResult> => {
       if (context?.organizationId) {
-        this.audit(context.organizationId, context.userId ?? null, "integration.oauth_failed", "integration_oauth", context.accountType ?? "company", "failed", {
+        await this.audit(context.organizationId, context.userId ?? null, "integration.oauth_failed", "integration_oauth", context.accountType ?? "company", "failed", {
           reason: code,
         });
       }
@@ -451,14 +451,14 @@ export class IntegrationStore {
     const state = typeof input.state === "string" ? input.state.trim() : "";
     if (!state || state.length > 500) return fail("invalid_state", "The connection request is missing its state value.");
     const stateHash = sha256Hex(state);
-    const row = this.db.get<OAuthStateRow>(`SELECT * FROM integration_oauth_states WHERE state_hash = ?`, stateHash);
+    const row = await this.db.get<OAuthStateRow>(`SELECT * FROM integration_oauth_states WHERE state_hash = ?`, stateHash);
     if (!row) return fail("invalid_state", "This connection request is unknown or has already been used.");
 
     const context = { organizationId: row.organization_id, userId: row.user_id, accountType: normalizeAccountType(row.account_type) };
 
     // One-time state: consume it before any exchange so a replayed callback can
     // never reuse the stored verifier.
-    this.db.run(`DELETE FROM integration_oauth_states WHERE state_hash = ?`, stateHash);
+    await this.db.run(`DELETE FROM integration_oauth_states WHERE state_hash = ?`, stateHash);
     if (Date.parse(row.expires_at) <= Date.now()) {
       return fail("state_expired", "This connection request expired. Start Connect Vaultio again.", context);
     }
@@ -495,7 +495,7 @@ export class IntegrationStore {
           api_key: token.access_token,
           base_url: this.config.vaultioApiBaseUrl,
         });
-        this.audit(row.organization_id, row.user_id, "integration.oauth_connected", "integration", view.id, "succeeded", {
+        await this.audit(row.organization_id, row.user_id, "integration.oauth_connected", "integration", view.id, "succeeded", {
           account_type: view.account_type,
           external_account_id: view.external_account_id,
           scopes: view.scopes,
@@ -517,26 +517,26 @@ export class IntegrationStore {
     }
   }
 
-  revoke(organizationId: string, userId: string): IntegrationView {
-    const row = this.row(organizationId);
+  async revoke(organizationId: string, userId: string): Promise<IntegrationView> {
+    const row = await this.row(organizationId);
     if (!row) throw new IntegrationError("integration_missing", "No Vaultio connection exists.", 404);
     const timestamp = nowIso();
-    this.db.transaction(() => {
-      this.db.run(
+    await this.db.transaction(async () => {
+      await this.db.run(
         `UPDATE integrations SET status = 'revoked', last_error = 'Disconnected by a user.', last_error_code = 'revoked', updated_at = ? WHERE id = ?`,
         timestamp,
         row.id,
       );
-      this.db.run(`DELETE FROM integration_secrets WHERE integration_id = ?`, row.id);
-      this.audit(organizationId, userId, "integration.revoked", "integration", row.id, "succeeded", {
+      await this.db.run(`DELETE FROM integration_secrets WHERE integration_id = ?`, row.id);
+      await this.audit(organizationId, userId, "integration.revoked", "integration", row.id, "succeeded", {
         account_type: normalizeAccountType(row.account_type),
       });
     });
-    return this.get(organizationId)!;
+    return (await this.get(organizationId))!;
   }
 
-  markReauthorizationRequired(integrationId: string, code: string, message: string): void {
-    this.db.run(
+  async markReauthorizationRequired(integrationId: string, code: string, message: string): Promise<void> {
+    await this.db.run(
       `UPDATE integrations SET status = 'reauthorization_required', last_error = ?, last_error_code = ?, updated_at = ? WHERE id = ?`,
       message,
       code,
@@ -551,8 +551,8 @@ export class IntegrationStore {
    * never be silently used. Organisation keys send X-Organization-Id; talent
    * keys are scoped by Vaultio itself and never send one.
    */
-  clientFor(organizationId: string): { client: VaultioClient; row: IntegrationRow; scopes: AnyScope[] } {
-    const row = this.row(organizationId);
+  async clientFor(organizationId: string): Promise<{ client: VaultioClient; row: IntegrationRow; scopes: AnyScope[] }> {
+    const row = await this.row(organizationId);
     if (!row) {
       throw new IntegrationError("integration_missing", "Connect Vaultio before continuing.", 409);
     }
@@ -567,7 +567,7 @@ export class IntegrationStore {
         409,
       );
     }
-    const apiKey = this.decrypt(row);
+    const apiKey = await this.decrypt(row);
     const scopes = grantedScopes(accountType, parseJson<string[]>(row.scopes, []));
     return {
       client: new VaultioClient({
@@ -583,19 +583,19 @@ export class IntegrationStore {
     };
   }
 
-  private decrypt(row: IntegrationRow): string {
-    const secret = this.db.get<{ ciphertext: string }>(
+  private async decrypt(row: IntegrationRow): Promise<string> {
+    const secret = await this.db.get<{ ciphertext: string }>(
       `SELECT ciphertext FROM integration_secrets WHERE integration_id = ?`,
       row.id,
     );
     if (!secret) {
-      this.markReauthorizationRequired(row.id, "credential_missing", "The stored credential is missing. Reconnect Vaultio.");
+      await this.markReauthorizationRequired(row.id, "credential_missing", "The stored credential is missing. Reconnect Vaultio.");
       throw new IntegrationError("reauthorization_required", "The stored credential is missing. Reconnect Vaultio.", 409);
     }
     try {
       return decryptSecret(secret.ciphertext, this.masterKey);
     } catch {
-      this.markReauthorizationRequired(row.id, "credential_unreadable", "The stored credential could not be decrypted.");
+      await this.markReauthorizationRequired(row.id, "credential_unreadable", "The stored credential could not be decrypted.");
       throw new IntegrationError(
         "reauthorization_required",
         "The stored credential could not be decrypted. Reconnect Vaultio.",
@@ -633,7 +633,7 @@ export class IntegrationStore {
     return new IntegrationError("vaultio_unreachable", "Could not reach Vaultio to verify the key.", 502);
   }
 
-  private audit(
+  private async audit(
     organizationId: string,
     userId: string | null,
     action: string,
@@ -641,8 +641,8 @@ export class IntegrationStore {
     targetId: string,
     status: string,
     evidence: Record<string, unknown>,
-  ) {
-    this.db.run(
+  ): Promise<void> {
+    await this.db.run(
       `INSERT INTO action_ledger (id, organization_id, mission_id, actor_type, actor_id, action, target_type, target_id, status, explanation, evidence, created_at)
        VALUES (?, ?, NULL, 'user', ?, ?, ?, ?, ?, NULL, ?, ?)`,
       newId(),

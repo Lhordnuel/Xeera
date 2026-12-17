@@ -6,6 +6,8 @@ export interface XeeraConfig {
   nodeEnv: string;
   dataDir: string;
   dbPath: string;
+  /** Postgres connection string (e.g. Supabase). When set, Postgres is used instead of SQLite. */
+  databaseUrl: string | null;
   cookieSecure: boolean;
   masterKey: string | null;
   publicUrl: string;
@@ -105,6 +107,7 @@ export function loadConfig(overrides: Partial<XeeraConfig> = {}): XeeraConfig {
     nodeEnv,
     dataDir,
     dbPath: overrides.dbPath ?? process.env.XEERA_DB_PATH ?? path.join(dataDir, "xeera.db"),
+    databaseUrl: overrides.databaseUrl ?? process.env.DATABASE_URL ?? process.env.SUPABASE_DB_URL ?? null,
     cookieSecure: overrides.cookieSecure ?? nodeEnv === "production",
     masterKey: overrides.masterKey ?? process.env.XEERA_MASTER_KEY ?? null,
     publicUrl,

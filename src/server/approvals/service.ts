@@ -66,7 +66,7 @@ export class ApprovalService {
     private readonly integrations: IntegrationStore,
   ) {}
 
-  create(organizationId: string, userId: string, missionId: string, input: Record<string, unknown>): ApprovalView {
+  async create(organizationId: string, userId: string, missionId: string, input: Record<string, unknown>): Promise<ApprovalView> {
     const candidateId = typeof input.candidate_id === "string" ? input.candidate_id : "";
     if (!UUID_RE.test(candidateId)) throw new ApprovalError("validation_error", "candidate_id must be a UUID.");
     const customMessage = input.custom_message === undefined || input.custom_message === null
@@ -83,7 +83,7 @@ export class ApprovalService {
       deadlineAt = new Date(input.deadline_at).toISOString();
     }
 
-    const mission = this.db.get<{ id: string; organization_id: string; conversation_id: string | null; external_role_id: string | null; role_title: string | null; status: string }>(
+    const mission = await this.db.get<{ id: string; organization_id: string; conversation_id: string | null; external_role_id: string | null; role_title: string | null; status: string }>(
       `SELECT id, organization_id, conversation_id, external_role_id, role_title, status FROM missions WHERE id = ? AND organization_id = ?`,
       missionId,
       organizationId,
@@ -92,13 +92,13 @@ export class ApprovalService {
     if (mission.status !== "completed") {
       throw new ApprovalError("report_not_ready", "Invitations can only be prepared after the screening report is complete.", 409);
     }
-    const report = this.db.get<{ id: string }>(
+    const report = await this.db.get<{ id: string }>(
       `SELECT id FROM screening_reports WHERE mission_id = ? AND organization_id = ?`,
       missionId,
       organizationId,
     );
     const finding = report
-      ? this.db.get<{ candidate_name: string | null }>(
+      ? await this.db.get<{ candidate_name: string | null }>(
           `SELECT candidate_name FROM screening_findings WHERE report_id = ? AND organization_id = ? AND external_candidate_id = ?`,
           report.id,
           organizationId,
@@ -110,7 +110,7 @@ export class ApprovalService {
     }
 
     // Only keys carrying the separate invitation scope can propose this action.
-    const { scopes } = this.integrations.clientFor(organizationId);
+    const { scopes } = await this.integrations.clientFor(organizationId);
     if (!scopes.includes("assessment:invite")) {
       throw new ApprovalError(
         "missing_scope",
@@ -119,7 +119,7 @@ export class ApprovalService {
       );
     }
 
-    const existing = this.db.get<ApprovalRow>(
+    const existing = await this.db.get<ApprovalRow>(
       `SELECT * FROM approvals WHERE organization_id = ? AND mission_id = ? AND action_type = 'assessment_invitation'
          AND status IN ('pending','approved','executed')
          AND json_extract(action_payload, '$.candidate_id') = ?
@@ -147,8 +147,8 @@ export class ApprovalService {
         "Vaultio creates an invitation link only. It does not send email on Xeera's behalf, so delivery is not confirmed.",
     };
 
-    this.db.transaction(() => {
-      this.db.run(
+    await this.db.transaction(async () => {
+      await this.db.run(
         `INSERT INTO approvals (id, organization_id, mission_id, requested_from, action_type, action_payload, status, execution_status, idempotency_key, created_at, updated_at)
          VALUES (?, ?, ?, ?, 'assessment_invitation', ?, 'pending', 'not_started', ?, ?, ?)`,
         id,
@@ -160,12 +160,12 @@ export class ApprovalService {
         timestamp,
         timestamp,
       );
-      this.ledger(organizationId, missionId, "user", userId, "approval.requested", "approval", id, "pending", {
+      await this.ledger(organizationId, missionId, "user", userId, "approval.requested", "approval", id, "pending", {
         candidate_id: candidateId,
         role_id: mission.external_role_id,
       });
       if (mission.conversation_id) {
-        this.postMessage(
+        await this.postMessage(
           mission.conversation_id,
           `I prepared an assessment invitation for **${candidateName}** (${mission.role_title ?? "role"}). It will only be created after you approve it and confirm the candidate has consented.`,
           { mission_id: missionId, actions: [{ label: "Review approval", kind: "open_approvals" }] },
@@ -173,27 +173,27 @@ export class ApprovalService {
         );
       }
     });
-    return this.get(organizationId, id)!;
+    return (await this.get(organizationId, id))!;
   }
 
-  list(organizationId: string, status?: string | null): ApprovalView[] {
+  async list(organizationId: string, status?: string | null): Promise<ApprovalView[]> {
     const base = `SELECT a.*, COALESCE(req.display_name, req.email) AS requested_by_name, COALESCE(dec.display_name, dec.email) AS decided_by_name
       FROM approvals a
       LEFT JOIN users req ON req.id = a.requested_from
       LEFT JOIN users dec ON dec.id = a.decided_by
       WHERE a.organization_id = ?`;
     const rows = status === "pending"
-      ? this.db.all<ApprovalRow>(`${base} AND a.status = 'pending' ORDER BY a.created_at DESC LIMIT 100`, organizationId)
-      : this.db.all<ApprovalRow>(`${base} ORDER BY a.created_at DESC LIMIT 100`, organizationId);
+      ? await this.db.all<ApprovalRow>(`${base} AND a.status = 'pending' ORDER BY a.created_at DESC LIMIT 100`, organizationId)
+      : await this.db.all<ApprovalRow>(`${base} ORDER BY a.created_at DESC LIMIT 100`, organizationId);
     return rows.map((row) => this.approvalView(row));
   }
 
-  get(organizationId: string, id: string): ApprovalView | null {
-    const row = this.row(organizationId, id);
+  async get(organizationId: string, id: string): Promise<ApprovalView | null> {
+    const row = await this.row(organizationId, id);
     return row ? this.approvalView(row) : null;
   }
 
-  private row(organizationId: string, id: string): ApprovalRow | undefined {
+  private async row(organizationId: string, id: string): Promise<ApprovalRow | undefined> {
     return this.db.get<ApprovalRow>(
       `SELECT a.*, COALESCE(req.display_name, req.email) AS requested_by_name, COALESCE(dec.display_name, dec.email) AS decided_by_name
        FROM approvals a
@@ -205,7 +205,7 @@ export class ApprovalService {
     );
   }
 
-  approve(organizationId: string, userId: string, id: string, input: Record<string, unknown>): ApprovalView {
+  async approve(organizationId: string, userId: string, id: string, input: Record<string, unknown>): Promise<ApprovalView> {
     const parsed = approveSchema.safeParse(input);
     if (!parsed.success) {
       if (input?.consent_confirmed !== true) {
@@ -221,7 +221,7 @@ export class ApprovalService {
         400,
       );
     }
-    const row = this.row(organizationId, id);
+    const row = await this.row(organizationId, id);
     if (!row) throw new ApprovalError("not_found", "Approval not found.", 404);
     if (row.status !== "pending") {
       throw new ApprovalError("approval_not_pending", `This approval is already ${row.status}.`, 409);
@@ -234,8 +234,8 @@ export class ApprovalService {
       confirmed_at: timestamp,
       text: CONSENT_TEXT,
     };
-    this.db.transaction(() => {
-      const update = this.db.run(
+    await this.db.transaction(async () => {
+      const update = await this.db.run(
         `UPDATE approvals SET status = 'approved', execution_status = 'queued', decided_by = ?, decided_at = ?, consent = ?, updated_at = ?
          WHERE id = ? AND organization_id = ? AND status = 'pending'`,
         userId,
@@ -246,12 +246,12 @@ export class ApprovalService {
         organizationId,
       );
       if (update.changes !== 1) throw new ApprovalError("approval_not_pending", "This approval was already decided.", 409);
-      this.ledger(organizationId, row.mission_id, "user", userId, "approval.approved", "approval", id, "approved", {
+      await this.ledger(organizationId, row.mission_id, "user", userId, "approval.approved", "approval", id, "approved", {
         candidate_id: parseJson<{ candidate_id?: string }>(row.action_payload, {}).candidate_id,
         consent_basis: parsed.data.consent_basis,
         consent_confirmed: true,
       });
-      enqueueEvent(this.db, {
+      await enqueueEvent(this.db, {
         organizationId,
         aggregateType: "approval",
         aggregateId: id,
@@ -261,18 +261,18 @@ export class ApprovalService {
         maxAttempts: this.config.worker.maxAttempts,
       });
     });
-    return this.get(organizationId, id)!;
+    return (await this.get(organizationId, id))!;
   }
 
-  reject(organizationId: string, userId: string, id: string, reason?: string): ApprovalView {
-    const row = this.row(organizationId, id);
+  async reject(organizationId: string, userId: string, id: string, reason?: string): Promise<ApprovalView> {
+    const row = await this.row(organizationId, id);
     if (!row) throw new ApprovalError("not_found", "Approval not found.", 404);
     if (row.status !== "pending") {
       throw new ApprovalError("approval_not_pending", `This approval is already ${row.status}.`, 409);
     }
     const timestamp = nowIso();
-    this.db.transaction(() => {
-      const update = this.db.run(
+    await this.db.transaction(async () => {
+      const update = await this.db.run(
         `UPDATE approvals SET status = 'rejected', decided_by = ?, decided_at = ?, last_error = ?, updated_at = ?
          WHERE id = ? AND organization_id = ? AND status = 'pending'`,
         userId,
@@ -283,16 +283,16 @@ export class ApprovalService {
         organizationId,
       );
       if (update.changes !== 1) throw new ApprovalError("approval_not_pending", "This approval was already decided.", 409);
-      this.ledger(organizationId, row.mission_id, "user", userId, "approval.rejected", "approval", id, "rejected", {
+      await this.ledger(organizationId, row.mission_id, "user", userId, "approval.rejected", "approval", id, "rejected", {
         reason: typeof reason === "string" ? reason.trim().slice(0, 500) : null,
       });
     });
-    return this.get(organizationId, id)!;
+    return (await this.get(organizationId, id))!;
   }
 
   /** Re-enqueue execution for an approved action that was blocked or failed. Safe: same idempotency key. */
-  retryExecution(organizationId: string, userId: string, id: string): ApprovalView {
-    const row = this.row(organizationId, id);
+  async retryExecution(organizationId: string, userId: string, id: string): Promise<ApprovalView> {
+    const row = await this.row(organizationId, id);
     if (!row) throw new ApprovalError("not_found", "Approval not found.", 404);
     if (row.status !== "approved") {
       throw new ApprovalError("approval_not_retryable", "Only approved actions can be retried.", 409);
@@ -301,16 +301,16 @@ export class ApprovalService {
       throw new ApprovalError("approval_not_retryable", `This action is ${row.execution_status}; it cannot be retried.`, 409);
     }
     // Fail fast with an explicit connection error if Vaultio is not usable.
-    this.integrations.clientFor(organizationId);
+    await this.integrations.clientFor(organizationId);
     const timestamp = nowIso();
-    this.db.transaction(() => {
-      this.db.run(
+    await this.db.transaction(async () => {
+      await this.db.run(
         `UPDATE approvals SET execution_status = 'queued', last_error = NULL, updated_at = ? WHERE id = ? AND organization_id = ?`,
         timestamp,
         id,
         organizationId,
       );
-      enqueueEvent(this.db, {
+      await enqueueEvent(this.db, {
         organizationId,
         aggregateType: "approval",
         aggregateId: id,
@@ -319,11 +319,11 @@ export class ApprovalService {
         dedupeKey: `approval:${id}:retry:${newId()}`,
         maxAttempts: this.config.worker.maxAttempts,
       });
-      this.ledger(organizationId, row.mission_id, "user", userId, "approval.execution_retried", "approval", id, "queued", {
+      await this.ledger(organizationId, row.mission_id, "user", userId, "approval.execution_retried", "approval", id, "queued", {
         previous_execution_status: row.execution_status,
       });
     });
-    return this.get(organizationId, id)!;
+    return (await this.get(organizationId, id))!;
   }
 
   /**
@@ -333,7 +333,7 @@ export class ApprovalService {
    * the outbox retries with the same key.
    */
   async execute(id: string): Promise<void> {
-    const row = this.db.get<ApprovalRow>(`SELECT * FROM approvals WHERE id = ?`, id);
+    const row = await this.db.get<ApprovalRow>(`SELECT * FROM approvals WHERE id = ?`, id);
     if (!row) return;
     if (row.status !== "approved") return;
     if (["succeeded", "blocked", "failed"].includes(row.execution_status)) return;
@@ -348,7 +348,7 @@ export class ApprovalService {
     }>(row.action_payload, {} as any);
     const consent = parseJson<{ confirmed: boolean; basis: string }>(row.consent, { confirmed: false, basis: "" });
 
-    this.db.run(
+    await this.db.run(
       `UPDATE approvals SET execution_status = 'started', updated_at = ? WHERE id = ?`,
       nowIso(),
       id,
@@ -356,17 +356,17 @@ export class ApprovalService {
 
     let clientBundle;
     try {
-      clientBundle = this.integrations.clientFor(row.organization_id);
+      clientBundle = await this.integrations.clientFor(row.organization_id);
     } catch (error) {
       if (error instanceof IntegrationError) {
-        this.block(row, error.code, error.message, "Reconnect Vaultio, then retry execution from the approvals queue.");
+        await this.block(row, error.code, error.message, "Reconnect Vaultio, then retry execution from the approvals queue.");
         return;
       }
       throw error;
     }
     const { client, scopes } = clientBundle;
     if (!scopes.includes("assessment:invite")) {
-      this.block(
+      await this.block(
         row,
         "missing_scope",
         "The connected Vaultio key does not include the assessment:invite scope.",
@@ -435,23 +435,23 @@ export class ApprovalService {
         delivery: "link_only_not_sent",
         delivery_note: verified.delivery_note,
       };
-      this.db.transaction(() => {
-        this.db.run(
+      await this.db.transaction(async () => {
+        await this.db.run(
           `UPDATE approvals SET status = 'executed', execution_status = 'succeeded', result = ?, last_error = NULL, updated_at = ? WHERE id = ?`,
           JSON.stringify(result),
           timestamp,
           id,
         );
-        this.ledger(row.organization_id, row.mission_id, "integration", null, "invitation.created_and_verified", "invitation", verified.id, "succeeded", {
+        await this.ledger(row.organization_id, row.mission_id, "integration", null, "invitation.created_and_verified", "invitation", verified.id, "succeeded", {
           approval_id: id,
           role_id: verified.role_id,
           candidate_id: payload.candidate_id,
           verified: true,
           delivery: "link_only_not_sent",
         });
-        const mission = this.db.get<{ conversation_id: string | null }>(`SELECT conversation_id FROM missions WHERE id = ?`, row.mission_id);
+        const mission = await this.db.get<{ conversation_id: string | null }>(`SELECT conversation_id FROM missions WHERE id = ?`, row.mission_id);
         if (mission?.conversation_id) {
-          this.postMessage(
+          await this.postMessage(
             mission.conversation_id,
             `The assessment invitation for **${payload.candidate_name}** (${payload.role_title}) is ready: ${verified.invite_url}\n\nVaultio created the link and I verified it is active. **Vaultio has not sent or confirmed delivery** — share it with the candidate yourself and keep their consent on file.`,
             {
@@ -465,53 +465,53 @@ export class ApprovalService {
       });
     } catch (error) {
       if (error instanceof IntegrationError) {
-        this.block(row, error.code, error.message, "Reconnect Vaultio, then retry execution.");
+        await this.block(row, error.code, error.message, "Reconnect Vaultio, then retry execution.");
         return;
       }
       if (error instanceof PolicyError) {
-        this.failPermanent(row, error.code, error.message, payload);
+        await this.failPermanent(row, error.code, error.message, payload);
         return;
       }
       if (error instanceof VerificationError) {
         // Safe to retry: creating again with the same key returns the same
         // invite, and then the verification read is repeated.
-        this.retryLater(row, error.code, error.message);
+        await this.retryLater(row, error.code, error.message);
         throw error;
       }
       if (error instanceof VaultioApiError) {
         if (error.status === 401) {
-          const integration = this.integrations.row(row.organization_id);
+          const integration = await this.integrations.row(row.organization_id);
           if (integration) {
-            this.integrations.markReauthorizationRequired(integration.id, "invalid_credentials", error.message);
+            await this.integrations.markReauthorizationRequired(integration.id, "invalid_credentials", error.message);
           }
-          this.block(row, "reauthorization_required", "Vaultio rejected the connected key while creating the invitation.", "Reconnect Vaultio, then retry execution. The same idempotency key is reused.");
+          await this.block(row, "reauthorization_required", "Vaultio rejected the connected key while creating the invitation.", "Reconnect Vaultio, then retry execution. The same idempotency key is reused.");
           return;
         }
         if (error.status === 403) {
-          this.block(row, "missing_scope", error.message, "Reconnect with a key that grants assessment:invite, then retry execution.");
+          await this.block(row, "missing_scope", error.message, "Reconnect with a key that grants assessment:invite, then retry execution.");
           return;
         }
         if (error.status === 409) {
-          this.failPermanent(row, error.code, error.message, payload);
+          await this.failPermanent(row, error.code, error.message, payload);
           return;
         }
         if (error.status === 0 || error.status === 408 || error.status === 429 || error.status >= 500) {
-          this.retryLater(row, error.code, error.message);
+          await this.retryLater(row, error.code, error.message);
           throw error;
         }
-        this.failPermanent(row, error.code, error.message, payload);
+        await this.failPermanent(row, error.code, error.message, payload);
         return;
       }
-      this.failPermanent(row, "execution_error", error instanceof Error ? error.message : "The invitation action failed.", payload);
+      await this.failPermanent(row, "execution_error", error instanceof Error ? error.message : "The invitation action failed.", payload);
     }
   }
 
-  failRetryExhausted(approvalId: string, error: unknown): void {
-    const row = this.db.get<ApprovalRow>(`SELECT * FROM approvals WHERE id = ?`, approvalId);
+  async failRetryExhausted(approvalId: string, error: unknown): Promise<void> {
+    const row = await this.db.get<ApprovalRow>(`SELECT * FROM approvals WHERE id = ?`, approvalId);
     if (!row || row.status !== "approved" || ["succeeded", "blocked", "failed"].includes(row.execution_status)) return;
     const message = error instanceof Error ? error.message : "Vaultio did not respond.";
     const timestamp = nowIso();
-    this.db.run(
+    await this.db.run(
       `UPDATE approvals SET execution_status = 'failed', last_error = ?, updated_at = ? WHERE id = ?`,
       JSON.stringify({
         code: "retry_exhausted",
@@ -521,52 +521,52 @@ export class ApprovalService {
       approvalId,
     );
     const payload = parseJson<Record<string, unknown>>(row.action_payload, {});
-    this.ledger(row.organization_id, row.mission_id, "system", null, "invitation.execution_failed", "approval", approvalId, "failed", {
+    await this.ledger(row.organization_id, row.mission_id, "system", null, "invitation.execution_failed", "approval", approvalId, "failed", {
       code: "retry_exhausted",
       candidate_id: payload.candidate_id,
     });
   }
 
-  private retryLater(row: ApprovalRow, code: string, message: string): void {
-    this.db.run(
+  private async retryLater(row: ApprovalRow, code: string, message: string): Promise<void> {
+    await this.db.run(
       `UPDATE approvals SET execution_status = 'retrying', last_error = ?, updated_at = ? WHERE id = ?`,
       JSON.stringify({ code, message }),
       nowIso(),
       row.id,
     );
-    this.ledger(row.organization_id, row.mission_id, "system", null, "invitation.execution_retrying", "approval", row.id, "retrying", {
+    await this.ledger(row.organization_id, row.mission_id, "system", null, "invitation.execution_retrying", "approval", row.id, "retrying", {
       code,
     });
   }
 
-  private block(row: ApprovalRow, code: string, message: string, recovery: string): void {
-    this.db.run(
+  private async block(row: ApprovalRow, code: string, message: string, recovery: string): Promise<void> {
+    await this.db.run(
       `UPDATE approvals SET execution_status = 'blocked', last_error = ?, updated_at = ? WHERE id = ?`,
       JSON.stringify({ code, message, recovery }),
       nowIso(),
       row.id,
     );
-    this.ledger(row.organization_id, row.mission_id, "system", null, "invitation.execution_blocked", "approval", row.id, "blocked", {
+    await this.ledger(row.organization_id, row.mission_id, "system", null, "invitation.execution_blocked", "approval", row.id, "blocked", {
       code,
     });
   }
 
-  private failPermanent(row: ApprovalRow, code: string, message: string, payload: Record<string, unknown>): void {
-    this.db.run(
+  private async failPermanent(row: ApprovalRow, code: string, message: string, payload: Record<string, unknown>): Promise<void> {
+    await this.db.run(
       `UPDATE approvals SET execution_status = 'failed', last_error = ?, updated_at = ? WHERE id = ?`,
       JSON.stringify({ code, message, recovery: `Vaultio reported: ${message}` }),
       nowIso(),
       row.id,
     );
-    this.ledger(row.organization_id, row.mission_id, "system", null, "invitation.execution_failed", "approval", row.id, "failed", {
+    await this.ledger(row.organization_id, row.mission_id, "system", null, "invitation.execution_failed", "approval", row.id, "failed", {
       code,
       candidate_id: payload.candidate_id ?? null,
     });
   }
 
-  private postMessage(conversationId: string, content: string, metadata: Record<string, unknown>, dedupeKey: string): void {
+  private async postMessage(conversationId: string, content: string, metadata: Record<string, unknown>, dedupeKey: string): Promise<void> {
     const timestamp = nowIso();
-    this.db.run(
+    await this.db.run(
       `INSERT INTO messages (id, conversation_id, role, content, metadata, dedupe_key, created_at)
        VALUES (?, ?, 'assistant', ?, ?, ?, ?) ON CONFLICT(dedupe_key) DO NOTHING`,
       newId(),
@@ -576,10 +576,10 @@ export class ApprovalService {
       dedupeKey,
       timestamp,
     );
-    this.db.run(`UPDATE conversations SET updated_at = ? WHERE id = ?`, timestamp, conversationId);
+    await this.db.run(`UPDATE conversations SET updated_at = ? WHERE id = ?`, timestamp, conversationId);
   }
 
-  private ledger(
+  private async ledger(
     organizationId: string,
     missionId: string | null,
     actorType: "user" | "agent" | "system" | "integration",
@@ -589,8 +589,8 @@ export class ApprovalService {
     targetId: string,
     status: string,
     evidence: Record<string, unknown>,
-  ): void {
-    this.db.run(
+  ): Promise<void> {
+    await this.db.run(
       `INSERT INTO action_ledger (id, organization_id, mission_id, actor_type, actor_id, action, target_type, target_id, status, explanation, evidence, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
       newId(),

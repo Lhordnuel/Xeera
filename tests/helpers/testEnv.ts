@@ -6,6 +6,27 @@ import type { XeeraConfig } from "../../src/server/config";
 import { createApp } from "../../src/server/app";
 import { createServices, type AppServices } from "../../src/server/context";
 import { startFakeVaultio, type FakeVaultio } from "./fakeVaultio";
+import pg from "pg";
+
+/** When set, the whole suite runs against this Postgres database instead of in-memory SQLite. */
+const TEST_DATABASE_URL = process.env.XEERA_TEST_DATABASE_URL ?? null;
+const XEERA_TABLES = [
+  "activity_events", "action_ledger", "tool_executions", "outbox_events", "approvals", "screening_findings",
+  "screening_reports", "candidate_refs", "missions", "messages", "conversations", "schedules", "pitch_drafts",
+  "research_reports", "sourced_jobs", "job_sourcing_runs", "talent_reports", "talent_profiles",
+  "integration_oauth_states", "integration_secrets", "integrations", "sessions", "organization_members", "users",
+  "organizations", "webhook_events", "incidents",
+];
+
+async function resetPostgres(connectionString: string): Promise<void> {
+  const client = new pg.Client({ connectionString, ssl: /localhost|127\.0\.0\.1/.test(connectionString) ? undefined : { rejectUnauthorized: false } });
+  await client.connect();
+  try {
+    await client.query(`TRUNCATE TABLE ${XEERA_TABLES.map((t) => `public.${t}`).join(", ")} RESTART IDENTITY CASCADE`);
+  } finally {
+    await client.end();
+  }
+}
 
 export const ACME_ORG_ID = "a1b2c3d4-0001-4000-8000-000000000001";
 export const BETA_ORG_ID = "a1b2c3d4-0002-4000-8000-000000000002";
@@ -47,6 +68,7 @@ export async function createTestEnv(options: {
     nodeEnv: "test",
     dataDir,
     dbPath: ":memory:",
+    databaseUrl: null,
     cookieSecure: false,
     masterKey: "xeera-test-master-key-not-for-production",
     publicUrl: "http://localhost:8787",
@@ -80,7 +102,8 @@ export async function createTestEnv(options: {
     worker: { ...defaults.worker, ...(overrides.worker ?? {}) },
     search: { ...defaults.search, ...(overrides.search ?? {}) },
   };
-  const services = createServices({ config, seed: true, startWorker: false });
+  if (TEST_DATABASE_URL) await resetPostgres(TEST_DATABASE_URL);
+  const services = await createServices({ config: { ...config, ...(TEST_DATABASE_URL ? { databaseUrl: TEST_DATABASE_URL } : {}) }, seed: true, startWorker: false });
   const app = createApp(services);
 
   async function login(email: string, password = TEST_PASSWORD, organizationId?: string): Promise<string> {
@@ -125,7 +148,7 @@ export async function createTestEnv(options: {
   }
 
   async function cleanup(): Promise<void> {
-    try { services.dispose(); } catch { /* ignore */ }
+    try { await services.dispose(); } catch { /* ignore */ }
     await new Promise<void>((resolve) => setTimeout(resolve, 5));
     try { await fake.close(); } catch { /* ignore */ }
     try { fs.rmSync(dataDir, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -148,7 +171,7 @@ export function sleep(ms: number): Promise<void> {
 
 /** Force all pending outbox events due, then process one batch. */
 export async function tickDue(env: TestEnv, limit = 20): Promise<number> {
-  env.services.db.run(
+  await env.services.db.run(
     `UPDATE outbox_events SET available_at = ? WHERE status = 'pending'`,
     new Date(0).toISOString(),
   );

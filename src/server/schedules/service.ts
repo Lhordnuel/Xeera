@@ -141,9 +141,9 @@ export class ScheduleService {
     this.runner = runner;
   }
 
-  private requireRow(organizationId: string, userId: string, scheduleId: string): ScheduleRow {
+  private async requireRow(organizationId: string, userId: string, scheduleId: string): Promise<ScheduleRow> {
     if (!UUID_LOOSE_RE.test(scheduleId)) throw new ScheduleError("not_found", "Schedule not found.", 404);
-    const row = this.db.get<ScheduleRow>(
+    const row = await this.db.get<ScheduleRow>(
       `SELECT * FROM schedules WHERE id = ? AND organization_id = ? AND user_id = ?`,
       scheduleId,
       organizationId,
@@ -153,17 +153,16 @@ export class ScheduleService {
     return row;
   }
 
-  list(organizationId: string, userId: string): ScheduleView[] {
-    return this.db
-      .all<ScheduleRow>(`SELECT * FROM schedules WHERE organization_id = ? AND user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 100`, organizationId, userId)
-      .map(view);
+  async list(organizationId: string, userId: string): Promise<ScheduleView[]> {
+    const rows = await this.db.all<ScheduleRow>(`SELECT * FROM schedules WHERE organization_id = ? AND user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 100`, organizationId, userId);
+    return rows.map(view);
   }
 
-  get(organizationId: string, userId: string, scheduleId: string): ScheduleView {
-    return view(this.requireRow(organizationId, userId, scheduleId));
+  async get(organizationId: string, userId: string, scheduleId: string): Promise<ScheduleView> {
+    return view(await this.requireRow(organizationId, userId, scheduleId));
   }
 
-  create(organizationId: string, userId: string, input: Record<string, unknown>): ScheduleView {
+  async create(organizationId: string, userId: string, input: Record<string, unknown>): Promise<ScheduleView> {
     const kind = String(input.kind ?? "job_scan") as ScheduleKind;
     if (!KINDS.includes(kind)) throw new ScheduleError("validation_error", `kind must be one of: ${KINDS.join(", ")}`, 400);
     const cadence = String(input.cadence ?? "weekly") as ScheduleCadence;
@@ -192,7 +191,7 @@ export class ScheduleService {
     const timestamp = now.toISOString();
     const nextRunAt = computeNextRunAt(now, cadence, timeOfDay, dayOfWeek, dayOfMonth, offset);
     const id = newId();
-    this.db.run(
+    await this.db.run(
       `INSERT INTO schedules (id, organization_id, user_id, title, prompt, kind, cadence, time_of_day, day_of_week, day_of_month,
          timezone_offset_minutes, next_run_at, status, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
@@ -211,7 +210,7 @@ export class ScheduleService {
       timestamp,
       timestamp,
     );
-    this.activity.record({
+    await this.activity.record({
       organizationId,
       userId,
       kind: "schedule.created",
@@ -223,8 +222,8 @@ export class ScheduleService {
     return this.get(organizationId, userId, id);
   }
 
-  update(organizationId: string, userId: string, scheduleId: string, input: Record<string, unknown>): ScheduleView {
-    const row = this.requireRow(organizationId, userId, scheduleId);
+  async update(organizationId: string, userId: string, scheduleId: string, input: Record<string, unknown>): Promise<ScheduleView> {
+    const row = await this.requireRow(organizationId, userId, scheduleId);
     const cadence = input.cadence !== undefined ? String(input.cadence) as ScheduleCadence : row.cadence;
     if (!CADENCES.includes(cadence)) throw new ScheduleError("validation_error", `cadence must be one of: ${CADENCES.join(", ")}`, 400);
     const title = input.title !== undefined ? String(input.title).trim().slice(0, 120) : row.title;
@@ -254,7 +253,7 @@ export class ScheduleService {
     const nextRunAt = status === "active"
       ? (scheduleChanged || row.status !== "active" ? computeNextRunAt(now, cadence, timeOfDay, dayOfWeek, dayOfMonth, offset) : row.next_run_at)
       : row.next_run_at;
-    this.db.run(
+    await this.db.run(
       `UPDATE schedules SET title = ?, prompt = ?, cadence = ?, time_of_day = ?, day_of_week = ?, day_of_month = ?,
          timezone_offset_minutes = ?, next_run_at = ?, status = ?, updated_at = ? WHERE id = ? AND organization_id = ?`,
       title,
@@ -270,7 +269,7 @@ export class ScheduleService {
       row.id,
       organizationId,
     );
-    this.activity.record({
+    await this.activity.record({
       organizationId,
       userId,
       kind: "schedule.updated",
@@ -282,10 +281,10 @@ export class ScheduleService {
     return this.get(organizationId, userId, row.id);
   }
 
-  delete(organizationId: string, userId: string, scheduleId: string): { deleted: true; id: string } {
-    const row = this.requireRow(organizationId, userId, scheduleId);
-    this.db.run(`DELETE FROM schedules WHERE id = ? AND organization_id = ?`, row.id, organizationId);
-    this.activity.record({
+  async delete(organizationId: string, userId: string, scheduleId: string): Promise<{ deleted: true; id: string }> {
+    const row = await this.requireRow(organizationId, userId, scheduleId);
+    await this.db.run(`DELETE FROM schedules WHERE id = ? AND organization_id = ?`, row.id, organizationId);
+    await this.activity.record({
       organizationId,
       userId,
       kind: "schedule.deleted",
@@ -298,7 +297,7 @@ export class ScheduleService {
 
   /** Run every active schedule whose next_run_at is due. */
   async runDue(now: Date = new Date(), limit = 10): Promise<{ processed: number; results: Array<{ schedule_id: string; status: string }> }> {
-    const rows = this.db.all<ScheduleRow>(
+    const rows = await this.db.all<ScheduleRow>(
       `SELECT * FROM schedules WHERE status = 'active' AND next_run_at <= ? ORDER BY next_run_at ASC LIMIT ?`,
       now.toISOString(),
       limit,
@@ -313,7 +312,7 @@ export class ScheduleService {
 
   /** Manual "Run now" for one schedule (also works while paused). */
   async runNow(organizationId: string, userId: string, scheduleId: string, now: Date = new Date()): Promise<ScheduleView> {
-    const row = this.requireRow(organizationId, userId, scheduleId);
+    const row = await this.requireRow(organizationId, userId, scheduleId);
     await this.runRow(row, now);
     return this.get(organizationId, userId, scheduleId);
   }
@@ -342,7 +341,7 @@ export class ScheduleService {
     const nextRunAt = row.cadence === "once"
       ? row.next_run_at
       : computeNextRunAt(now, row.cadence, row.time_of_day, row.day_of_week, row.day_of_month, row.timezone_offset_minutes);
-    this.db.run(
+    await this.db.run(
       `UPDATE schedules SET last_run_at = ?, last_status = ?, last_result = ?, next_run_at = ?, status = ?, updated_at = ? WHERE id = ?`,
       startedAt,
       status,
@@ -352,7 +351,7 @@ export class ScheduleService {
       nowIso(),
       row.id,
     );
-    this.activity.record({
+    await this.activity.record({
       organizationId: row.organization_id,
       userId: row.user_id,
       kind: status === "ok" ? "schedule.ran" : "schedule.failed",

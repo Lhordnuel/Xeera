@@ -9,7 +9,7 @@ interface UserRow {
   auth_subject: string;
   email: string;
   display_name: string | null;
-  password_hash: string;
+  password_hash: string | null;
   created_at: string;
 }
 
@@ -92,14 +92,14 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
  * Seed local development accounts. Created once, only when the database is
  * empty, and never recreated after a password change. Disabled by default.
  */
-export function seedLocalAccounts(db: XeeraDb, password: string): void {
-  const count = db.get<{ count: number }>(`SELECT COUNT(*) AS count FROM users`);
+export async function seedLocalAccounts(db: XeeraDb, password: string): Promise<void> {
+  const count = await db.get<{ count: number }>(`SELECT COUNT(*) AS count FROM users`);
   if ((count?.count ?? 0) > 0) return;
   const createdAt = nowIso();
   const passwordHash = hashPassword(password);
-  db.transaction(() => {
+  await db.transaction(async () => {
     for (const org of SEED_ORGS) {
-      db.run(
+      await db.run(
         `INSERT INTO organizations (id, name, account_type, created_at) VALUES (?, ?, ?, ?)`,
         org.id,
         org.name,
@@ -108,7 +108,7 @@ export function seedLocalAccounts(db: XeeraDb, password: string): void {
       );
     }
     for (const user of SEED_USERS) {
-      db.run(
+      await db.run(
         `INSERT INTO users (id, auth_subject, email, display_name, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
         user.id,
         `local:${user.id}`,
@@ -117,7 +117,7 @@ export function seedLocalAccounts(db: XeeraDb, password: string): void {
         passwordHash,
         createdAt,
       );
-      db.run(
+      await db.run(
         `INSERT INTO organization_members (organization_id, user_id, role, created_at) VALUES (?, ?, ?, ?)`,
         user.organization_id,
         user.id,
@@ -143,29 +143,28 @@ function normalizeAccountType(value: unknown): AccountType {
   return value === "talent" ? "talent" : "company";
 }
 
-export function membershipsForUser(db: XeeraDb, userId: string): MembershipRow[] {
-  return db
-    .all<Omit<MembershipRow, "account_type"> & { account_type: string }>(
-      `SELECT o.id, o.name, o.account_type, m.role FROM organization_members m
-       JOIN organizations o ON o.id = m.organization_id
-       WHERE m.user_id = ? ORDER BY o.name`,
-      userId,
-    )
-    .map((row) => ({ ...row, account_type: normalizeAccountType(row.account_type) }));
+export async function membershipsForUser(db: XeeraDb, userId: string): Promise<MembershipRow[]> {
+  const rows = await db.all<Omit<MembershipRow, "account_type"> & { account_type: string }>(
+    `SELECT o.id, o.name, o.account_type, m.role FROM organization_members m
+     JOIN organizations o ON o.id = m.organization_id
+     WHERE m.user_id = ? ORDER BY o.name`,
+    userId,
+  );
+  return rows.map((row) => ({ ...row, account_type: normalizeAccountType(row.account_type) }));
 }
 
-function createSession(
+async function createSession(
   db: XeeraDb,
   user: Pick<UserRow, "id" | "email" | "display_name">,
   memberships: MembershipRow[],
   active: MembershipRow,
   ttlDays: number,
-): { token: string; session: AuthSession } {
+): Promise<{ token: string; session: AuthSession }> {
   const token = randomToken(32);
   const sessionId = newId();
   const createdAt = nowIso();
   const expiresAt = new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000).toISOString();
-  db.run(
+  await db.run(
     `INSERT INTO sessions (id, user_id, organization_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
     sessionId,
     user.id,
@@ -191,21 +190,23 @@ function createSession(
   };
 }
 
-export function login(
+export async function login(
   db: XeeraDb,
   input: { email?: unknown; password?: unknown; organization_id?: unknown },
   ttlDays: number,
-): { token: string; session: AuthSession } {
+): Promise<{ token: string; session: AuthSession }> {
   const email = typeof input.email === "string" ? input.email.trim().toLowerCase() : "";
   const password = typeof input.password === "string" ? input.password : "";
   if (!email || !password) throw new AuthError("invalid_credentials", "Enter your email and password.", 400);
 
-  const user = db.get<UserRow>(`SELECT * FROM users WHERE email = ?`, email);
+  const user = await db.get<UserRow>(`SELECT * FROM users WHERE email = ?`, email);
   // Always run a password comparison to avoid a trivial timing oracle.
-  const valid = user ? verifyPassword(password, user.password_hash) : verifyPassword(password, hashPassword("not-a-real-password"));
+  const valid = user && user.password_hash
+    ? verifyPassword(password, user.password_hash)
+    : verifyPassword(password, hashPassword("not-a-real-password"));
   if (!user || !valid) throw new AuthError("invalid_credentials", "Email or password is incorrect.", 401);
 
-  const memberships = membershipsForUser(db, user.id);
+  const memberships = await membershipsForUser(db, user.id);
   if (!memberships.length) throw new AuthError("no_organization", "This account has no workspace access.", 403);
   const requested = typeof input.organization_id === "string" ? input.organization_id : null;
   const active = requested ? memberships.find((m) => m.id === requested) : memberships[0];
@@ -213,7 +214,7 @@ export function login(
   return createSession(db, user, memberships, active, ttlDays);
 }
 
-export function register(
+export async function register(
   db: XeeraDb,
   input: {
     email?: unknown;
@@ -223,7 +224,7 @@ export function register(
     company_name?: unknown;
   },
   ttlDays: number,
-): { token: string; session: AuthSession } {
+): Promise<{ token: string; session: AuthSession }> {
   const email = typeof input.email === "string" ? input.email.trim().toLowerCase() : "";
   const password = typeof input.password === "string" ? input.password : "";
   const displayName = typeof input.display_name === "string" ? input.display_name.trim() : "";
@@ -242,7 +243,7 @@ export function register(
   if (accountType === "company" && (companyName.length < 2 || companyName.length > 120)) {
     throw new AuthError("validation_error", "Enter your company name (2–120 characters).", 400);
   }
-  if (db.get<{ id: string }>(`SELECT id FROM users WHERE email = ?`, email)) {
+  if (await db.get<{ id: string }>(`SELECT id FROM users WHERE email = ?`, email)) {
     throw new AuthError("email_taken", "An account with that email already exists. Sign in instead.", 409);
   }
 
@@ -253,9 +254,9 @@ export function register(
   const role = accountType === "talent" ? "talent" : "owner";
   const passwordHash = hashPassword(password);
 
-  db.transaction(() => {
-    db.run(`INSERT INTO organizations (id, name, account_type, created_at) VALUES (?, ?, ?, ?)`, organizationId, organizationName, accountType, createdAt);
-    db.run(
+  await db.transaction(async () => {
+    await db.run(`INSERT INTO organizations (id, name, account_type, created_at) VALUES (?, ?, ?, ?)`, organizationId, organizationName, accountType, createdAt);
+    await db.run(
       `INSERT INTO users (id, auth_subject, email, display_name, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
       userId,
       `local:${userId}`,
@@ -264,7 +265,7 @@ export function register(
       passwordHash,
       createdAt,
     );
-    db.run(
+    await db.run(
       `INSERT INTO organization_members (organization_id, user_id, role, created_at) VALUES (?, ?, ?, ?)`,
       organizationId,
       userId,
@@ -277,9 +278,9 @@ export function register(
   return createSession(db, { id: userId, email, display_name: displayName }, memberships, memberships[0], ttlDays);
 }
 
-export function readSession(db: XeeraDb, token: string | undefined | null): AuthSession | null {
+export async function readSession(db: XeeraDb, token: string | undefined | null): Promise<AuthSession | null> {
   if (!token) return null;
-  const row = db.get<SessionRow & { email: string; display_name: string | null }>(
+  const row = await db.get<SessionRow & { email: string; display_name: string | null }>(
     `SELECT s.id, s.user_id, s.organization_id, s.expires_at, u.email, u.display_name
      FROM sessions s JOIN users u ON u.id = s.user_id
      WHERE s.token_hash = ?`,
@@ -287,14 +288,14 @@ export function readSession(db: XeeraDb, token: string | undefined | null): Auth
   );
   if (!row) return null;
   if (Date.parse(row.expires_at) <= Date.now()) {
-    db.run(`DELETE FROM sessions WHERE id = ?`, row.id);
+    await db.run(`DELETE FROM sessions WHERE id = ?`, row.id);
     return null;
   }
-  const memberships = membershipsForUser(db, row.user_id);
+  const memberships = await membershipsForUser(db, row.user_id);
   const active = memberships.find((m) => m.id === row.organization_id);
   if (!active) {
     // Membership removed while the session was alive: fail closed.
-    db.run(`DELETE FROM sessions WHERE id = ?`, row.id);
+    await db.run(`DELETE FROM sessions WHERE id = ?`, row.id);
     return null;
   }
   return {
@@ -311,11 +312,11 @@ export function readSession(db: XeeraDb, token: string | undefined | null): Auth
   };
 }
 
-export function switchOrganization(db: XeeraDb, session: AuthSession, organizationId: unknown): AuthSession {
+export async function switchOrganization(db: XeeraDb, session: AuthSession, organizationId: unknown): Promise<AuthSession> {
   if (typeof organizationId !== "string") throw new AuthError("validation_error", "organization_id is required.", 400);
   const membership = session.memberships.find((m) => m.id === organizationId);
   if (!membership) throw new AuthError("forbidden", "You do not have access to that workspace.", 403);
-  db.run(`UPDATE sessions SET organization_id = ? WHERE id = ?`, membership.id, session.sessionId);
+  await db.run(`UPDATE sessions SET organization_id = ? WHERE id = ?`, membership.id, session.sessionId);
   return {
     ...session,
     organization: { id: membership.id, name: membership.name },
@@ -323,16 +324,16 @@ export function switchOrganization(db: XeeraDb, session: AuthSession, organizati
   };
 }
 
-export function logout(db: XeeraDb, sessionId: string): void {
-  db.run(`DELETE FROM sessions WHERE id = ?`, sessionId);
+export async function logout(db: XeeraDb, sessionId: string): Promise<void> {
+  await db.run(`DELETE FROM sessions WHERE id = ?`, sessionId);
 }
 
-export function updateDisplayName(db: XeeraDb, userId: string, displayName: unknown): string {
+export async function updateDisplayName(db: XeeraDb, userId: string, displayName: unknown): Promise<string> {
   const clean = typeof displayName === "string" ? displayName.trim() : "";
   if (clean.length < 1 || clean.length > 120) {
     throw new AuthError("validation_error", "Enter your name (up to 120 characters).", 400);
   }
-  db.run(`UPDATE users SET display_name = ? WHERE id = ?`, clean, userId);
+  await db.run(`UPDATE users SET display_name = ? WHERE id = ?`, clean, userId);
   return clean;
 }
 
@@ -341,26 +342,26 @@ export function updateDisplayName(db: XeeraDb, userId: string, displayName: unkn
  * the new scrypt hash, and revokes every other session for that user while
  * keeping the current session alive.
  */
-export function changePassword(
+export async function changePassword(
   db: XeeraDb,
   userId: string,
   sessionId: string,
   input: { current_password?: unknown; new_password?: unknown },
-): void {
+): Promise<void> {
   const current = typeof input.current_password === "string" ? input.current_password : "";
   const next = typeof input.new_password === "string" ? input.new_password : "";
   if (!current) throw new AuthError("validation_error", "Enter your current password.", 400);
   if (next.length < 8 || next.length > 200) {
     throw new AuthError("validation_error", "New password must be between 8 and 200 characters.", 400);
   }
-  const user = db.get<UserRow>(`SELECT * FROM users WHERE id = ?`, userId);
+  const user = await db.get<UserRow>(`SELECT * FROM users WHERE id = ?`, userId);
   if (!user) throw new AuthError("unauthorized", "Sign in to continue.", 401);
-  if (!verifyPassword(current, user.password_hash)) {
+  if (!user.password_hash || !verifyPassword(current, user.password_hash)) {
     throw new AuthError("invalid_credentials", "Current password is incorrect.", 401);
   }
   const passwordHash = hashPassword(next);
-  db.transaction(() => {
-    db.run(`UPDATE users SET password_hash = ? WHERE id = ?`, passwordHash, userId);
-    db.run(`DELETE FROM sessions WHERE user_id = ? AND id <> ?`, userId, sessionId);
+  await db.transaction(async () => {
+    await db.run(`UPDATE users SET password_hash = ? WHERE id = ?`, passwordHash, userId);
+    await db.run(`DELETE FROM sessions WHERE user_id = ? AND id <> ?`, userId, sessionId);
   });
 }

@@ -181,7 +181,7 @@ describe("account types, registration and connection validation", () => {
     });
     expect(connected.body.data.scopes).toEqual([...TALENT_SCOPES]);
     expect(JSON.stringify(connected.body)).not.toContain(TALENT_API_KEY);
-    const row = env.services.db.get<any>(`SELECT * FROM integrations WHERE organization_id = ?`, TALENT_ORG_ID);
+    const row = await env.services.db.get<any>(`SELECT * FROM integrations WHERE organization_id = ?`, TALENT_ORG_ID);
     expect(row.account_type).toBe("talent");
   });
 
@@ -219,7 +219,7 @@ describe("Connect Vaultio via OAuth-style PKCE", () => {
     expect(state.length).toBeGreaterThan(20);
 
     // The state row stores a hash + encrypted verifier, never the raw state/verifier.
-    const stateRow = env.services.db.get<any>(`SELECT * FROM integration_oauth_states`);
+    const stateRow = await env.services.db.get<any>(`SELECT * FROM integration_oauth_states`);
     expect(stateRow.state_hash).not.toBe(state);
     expect(stateRow.verifier_ciphertext).toMatch(/^v1\./);
     expect(JSON.stringify(stateRow)).not.toContain(state);
@@ -235,7 +235,7 @@ describe("Connect Vaultio via OAuth-style PKCE", () => {
 
     const view = await env.json("/api/integrations/vaultio", { cookie: owner });
     expect(view.body.data).toMatchObject({ status: "active", account_type: "company", external_account_id: env.fake.state.organization.id });
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM integration_oauth_states`).count).toBe(0);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM integration_oauth_states`))!.count).toBe(0);
     // Token exchange actually went through the fake token endpoint with PKCE.
     const tokenRequest = env.fake.requests.find((request) => request.route === "POST /oauth/token")!;
     expect(tokenRequest.body).toMatchObject({ grant_type: "authorization_code", client_id: "xeera", redirect_uri: authorize.get("redirect_uri") });
@@ -284,7 +284,7 @@ describe("Connect Vaultio via OAuth-style PKCE", () => {
     // Expired state.
     const startExpired = await env.json("/api/integrations/vaultio/oauth/start", { method: "POST", cookie: maya, body: {} });
     const expiredParams = paramsOfAuthorizeUrl(startExpired.body.data.authorize_url);
-    env.services.db.run(`UPDATE integration_oauth_states SET expires_at = ?`, new Date(Date.now() - 1000).toISOString());
+    await env.services.db.run(`UPDATE integration_oauth_states SET expires_at = ?`, new Date(Date.now() - 1000).toISOString());
     const expired = await env.request(`/api/integrations/vaultio/oauth/callback?code=abc&state=${encodeURIComponent(expiredParams.get("state")!)}`);
     expect(expired.headers.get("location")).toBe("http://localhost:8787/?vaultio=error&reason=state_expired");
 
@@ -391,7 +391,7 @@ describe("talent flow through chat", () => {
     const talentCalls = env.fake.requests.filter((request) => request.route === "GET /talent/profile" || request.route === "GET /talent/evidence");
     expect(talentCalls.length).toBeGreaterThanOrEqual(2);
     for (const call of talentCalls) expect(call.headers["x-organization-id"]).toBeUndefined();
-    const toolNames = env.services.db.all<any>(`SELECT DISTINCT tool_name FROM tool_executions WHERE organization_id = ?`, TALENT_ORG_ID).map((row) => row.tool_name);
+    const toolNames = (await env.services.db.all<any>(`SELECT DISTINCT tool_name FROM tool_executions WHERE organization_id = ?`, TALENT_ORG_ID))!.map((row) => row.tool_name);
     expect(toolNames).toEqual(expect.arrayContaining(["vaultio.talent_profile", "vaultio.talent_evidence"]));
 
     // Jobs: Vaultio first, web not configured.
@@ -520,7 +520,7 @@ describe("talent flow through chat", () => {
     expect(JSON.stringify(ledger.body.data)).not.toContain(TALENT_API_KEY);
 
     // The pitch was never marked "sent".
-    const pitchRow = env.services.db.get<any>(`SELECT status, draft FROM pitch_drafts WHERE id = ?`, pitch.id);
+    const pitchRow = await env.services.db.get<any>(`SELECT status, draft FROM pitch_drafts WHERE id = ?`, pitch.id);
     expect(pitchRow.status).toBe("approved");
     expect(JSON.parse(pitchRow.draft).sent_by_xeera).toBe(false);
 
@@ -689,14 +689,14 @@ describe("schedules", () => {
     const paused = await env.json(`/api/schedules/${scheduleId}`, { method: "PATCH", cookie: maya, body: { status: "paused" } });
     expect(paused.body.data.status).toBe("paused");
     // Paused schedules are not picked up as due.
-    env.services.db.run(`UPDATE schedules SET next_run_at = ? WHERE id = ?`, new Date(Date.now() - 60_000).toISOString(), scheduleId);
+    await env.services.db.run(`UPDATE schedules SET next_run_at = ? WHERE id = ?`, new Date(Date.now() - 60_000).toISOString(), scheduleId);
     expect(await env.services.worker.tickSchedules(new Date())).toBe(0);
     expect((await env.json("/api/schedules", { cookie: maya })).body.data[0].last_run_at).toBeNull();
 
     const resumed = await env.json(`/api/schedules/${scheduleId}`, { method: "PATCH", cookie: maya, body: { status: "active" } });
     expect(resumed.body.data.status).toBe("active");
     expect(Date.parse(resumed.body.data.next_run_at)).toBeGreaterThan(Date.now());
-    env.services.db.run(`UPDATE schedules SET next_run_at = ? WHERE id = ?`, new Date(Date.now() - 60_000).toISOString(), scheduleId);
+    await env.services.db.run(`UPDATE schedules SET next_run_at = ? WHERE id = ?`, new Date(Date.now() - 60_000).toISOString(), scheduleId);
 
     const processed = await env.services.worker.tickSchedules(new Date());
     expect(processed).toBe(1);

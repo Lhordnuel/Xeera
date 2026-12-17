@@ -239,8 +239,8 @@ export class ChatService {
     private readonly activity: ActivityLog,
   ) {}
 
-  listConversations(organizationId: string, userId: string): ConversationSummary[] {
-    const rows = this.db.all<ConversationRow>(
+  async listConversations(organizationId: string, userId: string): Promise<ConversationSummary[]> {
+    const rows = await this.db.all<ConversationRow>(
       `SELECT c.*, (SELECT m.content FROM messages m WHERE m.conversation_id = c.id ORDER BY m.rowid DESC LIMIT 1) AS last_message
        FROM conversations c
        WHERE c.organization_id = ? AND c.user_id = ?
@@ -251,11 +251,11 @@ export class ChatService {
     return rows.map((row) => this.conversationSummary(row));
   }
 
-  createConversation(organizationId: string, userId: string, title?: unknown): ConversationSummary {
+  async createConversation(organizationId: string, userId: string, title?: unknown): Promise<ConversationSummary> {
     const cleanTitle = typeof title === "string" && title.trim() ? title.trim().slice(0, 120) : null;
     const id = newId();
     const timestamp = nowIso();
-    this.db.run(
+    await this.db.run(
       `INSERT INTO conversations (id, organization_id, user_id, channel, title, created_at, updated_at) VALUES (?, ?, ?, 'web', ?, ?, ?)`,
       id,
       organizationId,
@@ -264,19 +264,20 @@ export class ChatService {
       timestamp,
       timestamp,
     );
-    return this.conversationSummary(this.requireConversationRow(organizationId, userId, id));
+    return this.conversationSummary(await this.requireConversationRow(organizationId, userId, id));
   }
 
-  getConversation(organizationId: string, userId: string, conversationId: string): { conversation: ConversationSummary; messages: MessageView[] } {
-    const row = this.requireConversationRow(organizationId, userId, conversationId);
-    return { conversation: this.conversationSummary(row), messages: this.messages(conversationId) };
+  async getConversation(organizationId: string, userId: string, conversationId: string): Promise<{ conversation: ConversationSummary; messages: MessageView[] }> {
+    const row = await this.requireConversationRow(organizationId, userId, conversationId);
+    return { conversation: this.conversationSummary(row), messages: await this.messages(conversationId) };
   }
 
-  messages(conversationId: string): MessageView[] {
-    return this.db.all<MessageRow>(
+  async messages(conversationId: string): Promise<MessageView[]> {
+    const rows = await this.db.all<MessageRow>(
       `SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 500`,
       conversationId,
-    ).filter((row) => row.role !== "tool" && row.role !== "system").map((row) => ({
+    );
+    return rows.filter((row) => row.role !== "tool" && row.role !== "system").map((row) => ({
       id: row.id,
       conversation_id: row.conversation_id,
       role: row.role as MessageView["role"],
@@ -291,7 +292,7 @@ export class ChatService {
    * orchestration (same guardrails). Returns a short summary for the schedule.
    */
   async runPrompt(organizationId: string, userId: string, prompt: string, title: string): Promise<{ conversation_id: string; summary: string }> {
-    const conversation = this.createConversation(organizationId, userId, `Scheduled: ${title}`.slice(0, 120));
+    const conversation = await this.createConversation(organizationId, userId, `Scheduled: ${title}`.slice(0, 120));
     const result = await this.postMessage(organizationId, userId, conversation.id, { content: prompt });
     const lastAssistant = [...result.messages].reverse().find((message) => message.role === "assistant");
     return {
@@ -310,14 +311,14 @@ export class ChatService {
     if (!parsed.success) {
       throw new ChatError("validation_error", parsed.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; "), 400);
     }
-    const conversation = this.requireConversationRow(organizationId, userId, conversationId);
+    const conversation = await this.requireConversationRow(organizationId, userId, conversationId);
     const dedupeKey = parsed.data.client_message_id ? `client:${conversationId}:${parsed.data.client_message_id}` : null;
     if (dedupeKey) {
-      const existing = this.db.get<{ id: string }>(`SELECT id FROM messages WHERE dedupe_key = ?`, dedupeKey);
+      const existing = await this.db.get<{ id: string }>(`SELECT id FROM messages WHERE dedupe_key = ?`, dedupeKey);
       if (existing) {
         return {
-          conversation: this.conversationSummary(this.requireConversationRow(organizationId, userId, conversationId)),
-          messages: this.messages(conversationId),
+          conversation: this.conversationSummary(await this.requireConversationRow(organizationId, userId, conversationId)),
+          messages: await this.messages(conversationId),
           mission: null,
         };
       }
@@ -325,8 +326,8 @@ export class ChatService {
 
     const timestamp = nowIso();
     const userMessageId = newId();
-    this.db.transaction(() => {
-      this.db.run(
+    await this.db.transaction(async () => {
+      await this.db.run(
         `INSERT INTO messages (id, conversation_id, role, content, metadata, dedupe_key, created_at) VALUES (?, ?, 'user', ?, '{}', ?, ?)`,
         userMessageId,
         conversationId,
@@ -334,7 +335,7 @@ export class ChatService {
         dedupeKey,
         timestamp,
       );
-      this.db.run(
+      await this.db.run(
         `UPDATE conversations SET updated_at = ?, title = COALESCE(title, ?) WHERE id = ?`,
         timestamp,
         parsed.data.content.slice(0, 80),
@@ -344,8 +345,8 @@ export class ChatService {
 
     const mission = await this.respond(organizationId, userId, conversation, parsed.data, userMessageId);
     return {
-      conversation: this.conversationSummary(this.requireConversationRow(organizationId, userId, conversationId)),
-      messages: this.messages(conversationId),
+      conversation: this.conversationSummary(await this.requireConversationRow(organizationId, userId, conversationId)),
+      messages: await this.messages(conversationId),
       mission,
     };
   }
@@ -357,7 +358,7 @@ export class ChatService {
     input: z.infer<typeof postMessageSchema>,
     userMessageId: string,
   ): Promise<MissionView | null> {
-    const accountType: AccountType = this.integrations.workspaceAccountType(organizationId);
+    const accountType: AccountType = await this.integrations.workspaceAccountType(organizationId);
     if (accountType === "talent") {
       await this.respondTalent(organizationId, userId, conversation, input, userMessageId);
       return null;
@@ -386,22 +387,22 @@ export class ChatService {
     input: z.infer<typeof postMessageSchema>,
     userMessageId: string,
   ): Promise<MissionView | null> {
-    const integration = this.integrations.get(organizationId);
+    const integration = await this.integrations.get(organizationId);
     if (!integration) {
-      this.assistant(conversation.id, "I'm Xeera, your recruiting work partner. Connect Vaultio first so I can read the roles, applicants and verified evidence I need. I never see or store more than the key needs.", [
+      await this.assistant(conversation.id, "I'm Xeera, your recruiting work partner. Connect Vaultio first so I can read the roles, applicants and verified evidence I need. I never see or store more than the key needs.", [
         { label: "Connect Vaultio", kind: "connect" },
       ], { cards: [this.connectCard("company", integration)] });
       return null;
     }
     if (integration.status === "reauthorization_required") {
-      this.assistant(conversation.id, "Your Vaultio connection needs attention before I can read anything. Vaultio rejected the stored key or it could not be decrypted. Reconnect with a current API key and I'll pick up where we left off.", [
+      await this.assistant(conversation.id, "Your Vaultio connection needs attention before I can read anything. Vaultio rejected the stored key or it could not be decrypted. Reconnect with a current API key and I'll pick up where we left off.", [
         { label: "Reconnect Vaultio", kind: "connect" },
         { label: "Open approvals", kind: "open_approvals" },
       ], { cards: [this.connectCard("company", integration)] });
       return null;
     }
     if (integration.status !== "active") {
-      this.assistant(conversation.id, "The Vaultio connection is not active. Connect a Vaultio API key in Settings to continue.", [
+      await this.assistant(conversation.id, "The Vaultio connection is not active. Connect a Vaultio API key in Settings to continue.", [
         { label: "Connect Vaultio", kind: "connect" },
       ], { cards: [this.connectCard("company", integration)] });
       return null;
@@ -418,11 +419,11 @@ export class ChatService {
         try {
           roles = await this.listRoles(organizationId, userId, conversation.id, userMessageId);
         } catch (error) {
-          this.assistant(conversation.id, this.describeProviderFailure(error), this.failureActions(error));
+          await this.assistant(conversation.id, this.describeProviderFailure(error), this.failureActions(error));
           return null;
         }
         if (!roles.length) {
-          this.assistant(conversation.id, "The connected Vaultio organisation has no roles visible to this key, so there is nothing to screen yet.", [
+          await this.assistant(conversation.id, "The connected Vaultio organisation has no roles visible to this key, so there is nothing to screen yet.", [
             { label: "Open settings", kind: "open_profile" },
           ]);
           return null;
@@ -433,7 +434,7 @@ export class ChatService {
           roleTitle = matches[0].title;
         } else {
           const options = matches.length > 1 ? matches : roles;
-          this.assistant(
+          await this.assistant(
             conversation.id,
             matches.length > 1
               ? "More than one role matches. Which role should I screen?"
@@ -444,7 +445,7 @@ export class ChatService {
         }
       } else {
         try {
-          const { client, scopes } = this.integrations.clientFor(organizationId);
+          const { client, scopes } = await this.integrations.clientFor(organizationId);
           const executor = new ToolExecutor(this.db, { organizationId, missionId: null, userId, scopes, client });
           const role = await executor.run<VaultioRole>("vaultio.get_role", { role_id: roleId }, {
             idempotencyKey: `chat:${conversation.id}:${userMessageId}:role:${roleId}`,
@@ -457,14 +458,14 @@ export class ChatService {
       }
 
       try {
-        const mission = this.missions.create({
+        const mission = await this.missions.create({
           organizationId,
           userId,
           roleId,
           conversationId: conversation.id,
           idempotencyKey: `chat:${userMessageId}:mission:${roleId}`,
         });
-        this.assistant(
+        await this.assistant(
           conversation.id,
           "I've queued an evidence-backed screening mission. I'll retrieve the role's applicants, their Vaultio profiles and verified evidence, label every requirement honestly, and post the report here when it is saved. Nothing is sent to candidates and no one is rejected.",
           [{ label: "Open mission status", kind: "open_mission", mission_id: mission.id }],
@@ -484,17 +485,17 @@ export class ChatService {
         return mission;
       } catch (error) {
         if (error instanceof IntegrationError) {
-          this.assistant(conversation.id, error.message, [{ label: "Reconnect Vaultio", kind: "connect" }], { cards: [this.connectCard("company", integration)] });
+          await this.assistant(conversation.id, error.message, [{ label: "Reconnect Vaultio", kind: "connect" }], { cards: [this.connectCard("company", integration)] });
           return null;
         }
         const message = error instanceof Error ? error.message : "The mission could not be created.";
-        this.assistant(conversation.id, `I couldn't start that screening: ${message}`, []);
+        await this.assistant(conversation.id, `I couldn't start that screening: ${message}`, []);
         return null;
       }
     }
 
     if (INVITE_INTENT.test(content)) {
-      this.assistant(
+      await this.assistant(
         conversation.id,
         "Assessment invitations are only prepared from a completed screening report, one candidate at a time. When you open a report, choose **Prepare invitation** on a finding. The action stays pending until you approve it and confirm the candidate has consented, and Vaultio creates a link only — it does not send the message for me.",
         [{ label: "Open approvals", kind: "open_approvals" }],
@@ -503,7 +504,7 @@ export class ChatService {
     }
 
     const greetings = /\b(hi|hello|hey|help|what can you do)\b/i.test(content);
-    this.assistant(
+    await this.assistant(
       conversation.id,
       greetings || content.length < 3
         ? "I'm Xeera. Tell me which role to screen — for example, “Screen the applicants for Appointment Sitter” — and I'll retrieve Vaultio records, produce an evidence-labelled report and flag anything that needs your judgement. I can prepare assessment invitations too, but only with your approval and confirmed candidate consent."
@@ -514,7 +515,7 @@ export class ChatService {
   }
 
   private async listRoles(organizationId: string, userId: string, conversationId: string, messageId: string): Promise<VaultioRole[]> {
-    const { client, scopes } = this.integrations.clientFor(organizationId);
+    const { client, scopes } = await this.integrations.clientFor(organizationId);
     const executor = new ToolExecutor(this.db, {
       organizationId,
       missionId: null,
@@ -595,14 +596,14 @@ export class ChatService {
     ].join("\n");
   }
 
-  private postConnectPrompt(conversationId: string, integration: IntegrationView | null, active: boolean, withIntro: boolean): void {
+  private async postConnectPrompt(conversationId: string, integration: IntegrationView | null, active: boolean, withIntro: boolean): Promise<void> {
     const reauth = integration && (integration.status === "reauthorization_required" || integration.status === "error");
     const text = active
       ? "Your Vaultio talent account is connected. Just tell me what you'd like to do next — for example “find jobs”, “refresh my report”, or “research job 1”."
       : reauth
         ? "Your Vaultio connection needs attention before I can read your verified evidence. Reconnect your talent account — approve it in Vaultio or paste a fresh talent key from Vaultio Settings → API access."
         : `${withIntro ? `${this.talentIntro()}\n\n` : ""}Connect your Vaultio talent account next. Choose **Connect Vaultio** to approve read-only access in Vaultio, or paste a talent API key from Vaultio → Settings → API access (scopes: talent:profile:read, talent:evidence:read, talent:jobs:read). I never see your Vaultio password or store more than the key needs.`;
-    this.assistant(conversationId, text, active ? [] : [{ label: reauth ? "Reconnect Vaultio" : "Connect Vaultio", kind: "connect" }], {
+    await this.assistant(conversationId, text, active ? [] : [{ label: reauth ? "Reconnect Vaultio" : "Connect Vaultio", kind: "connect" }], {
       cards: active ? [] : [this.connectCard("talent", integration)],
     });
   }
@@ -616,33 +617,33 @@ export class ChatService {
   ): Promise<void> {
     const content = input.content.trim();
     const action = input.action ?? null;
-    let view = this.talent.profileView(organizationId, userId);
-    const integration = this.integrations.get(organizationId);
+    let view = await this.talent.profileView(organizationId, userId);
+    const integration = await this.integrations.get(organizationId);
     const active = Boolean(integration && integration.status === "active" && integration.account_type === "talent");
 
     // Explicit connect/reconnect request.
     if (action === "connect" || CONNECT_RE.test(content)) {
-      this.postConnectPrompt(conversation.id, integration, active, false);
+      await this.postConnectPrompt(conversation.id, integration, active, false);
       return;
     }
 
     // 1. Intake comes first — before Vaultio is connected.
     if (view.next_field) {
       if (TALENT_HELP_RE.test(content) || TALENT_HELP_TEXT_RE.test(content)) {
-        this.assistant(conversation.id, `${this.talentIntro()}\n\nLet's start with your search. ${view.next_question}`, [], {
+        await this.assistant(conversation.id, `${this.talentIntro()}\n\nLet's start with your search. ${view.next_question}`, [], {
           cards: [this.intakeCard(view)],
         });
         return;
       }
       const field = view.next_field;
-      view = this.talent.saveIntakeAnswer(organizationId, userId, field, content);
+      view = await this.talent.saveIntakeAnswer(organizationId, userId, field, content);
       if (view.next_field) {
-        this.assistant(conversation.id, `Got it — saved under **${FIELD_LABEL[field]}**.\n\n${view.next_question}`, [], {
+        await this.assistant(conversation.id, `Got it — saved under **${FIELD_LABEL[field]}**.\n\n${view.next_question}`, [], {
           cards: [this.intakeCard(view)],
         });
         return;
       }
-      this.activity.record({
+      await this.activity.record({
         organizationId,
         userId,
         kind: "talent.intake_completed",
@@ -650,14 +651,14 @@ export class ChatService {
         detail: "Talent intake complete; next step is connecting Vaultio.",
         status: "ok",
       });
-      view = this.talent.profileView(organizationId, userId);
-      const afterIntake = this.integrations.get(organizationId);
+      view = await this.talent.profileView(organizationId, userId);
+      const afterIntake = await this.integrations.get(organizationId);
       const afterIntakeActive = Boolean(afterIntake && afterIntake.status === "active" && afterIntake.account_type === "talent");
       if (afterIntakeActive) {
         await this.talentRefreshReport(organizationId, userId, conversation.id, view);
         return;
       }
-      this.assistant(
+      await this.assistant(
         conversation.id,
         `Thanks — I've got your search brief: **${view.intake.desired_role}**${view.intake.locations ? ` · ${view.intake.locations}` : ""}.\n\nNext, connect your Vaultio talent account. I only get read access to your own profile, verified evidence and job matches — nothing else. You can approve the connection in Vaultio or paste a talent key from Vaultio → Settings → API access.`,
         [{ label: "Connect Vaultio", kind: "connect" }],
@@ -669,10 +670,10 @@ export class ChatService {
     // 2. Not connected yet.
     if (!active) {
       if (TALENT_HELP_RE.test(content)) {
-        this.postConnectPrompt(conversation.id, integration, false, true);
+        await this.postConnectPrompt(conversation.id, integration, false, true);
         return;
       }
-      this.postConnectPrompt(conversation.id, integration, false, false);
+      await this.postConnectPrompt(conversation.id, integration, false, false);
       return;
     }
 
@@ -680,11 +681,11 @@ export class ChatService {
     try {
       const parsedSchedule = parseScheduleRequest(content);
       if (parsedSchedule) {
-        const schedule = this.schedules.create(organizationId, userId, {
+        const schedule = await this.schedules.create(organizationId, userId, {
           ...parsedSchedule,
           timezone_offset_minutes: input.timezone_offset_minutes ?? 0,
         });
-        this.assistant(
+        await this.assistant(
           conversation.id,
           `Scheduled — I'll run “${schedule.prompt}” ${schedule.cadence === "daily" ? "every day" : schedule.cadence === "weekly" ? "every week" : schedule.cadence === "monthly" ? "every month" : "once"} at ${schedule.time_of_day}. Next run: ${schedule.next_run_at}. Each run starts a new conversation here with the result.`,
           [{ label: "Open schedules", kind: "open_schedules" }],
@@ -700,15 +701,15 @@ export class ChatService {
 
       const changes = CHANGES_RE.exec(content);
       if (changes) {
-        const latest = this.talent.latestPitch(organizationId);
+        const latest = await this.talent.latestPitch(organizationId);
         if (!latest) {
-          this.assistant(conversation.id, "There's no pitch draft to change yet. Pick a job to research and I'll draft one first.", [
+          await this.assistant(conversation.id, "There's no pitch draft to change yet. Pick a job to research and I'll draft one first.", [
             { label: "Find jobs", kind: "source_jobs" },
           ]);
           return;
         }
-        const pitch = this.talent.requestPitchChanges(organizationId, userId, latest.id, changes[1]);
-        this.assistant(conversation.id, this.pitchIntro(pitch), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(pitch)] });
+        const pitch = await this.talent.requestPitchChanges(organizationId, userId, latest.id, changes[1]);
+        await this.assistant(conversation.id, this.pitchIntro(pitch), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(pitch)] });
         return;
       }
 
@@ -718,10 +719,10 @@ export class ChatService {
       }
 
       if (action === "research_job" || input.job_id || RESEARCH_RE.test(content)) {
-        const run = this.talent.latestRun(organizationId);
+        const run = await this.talent.latestRun(organizationId);
         const jobId = input.job_id ?? pickJobFromText(content, run) ?? undefined;
         if (!jobId && run && run.jobs.length > 1 && !view.intake.selected_job_id) {
-          this.assistant(
+          await this.assistant(
             conversation.id,
             "Which job should I research? Pick one below, or say “research job 1”.",
             run.jobs.slice(0, 8).map((job, index) => ({
@@ -743,16 +744,16 @@ export class ChatService {
       }
 
       if (APPROVE_RE.test(content)) {
-        const latest = this.talent.latestPitch(organizationId);
+        const latest = await this.talent.latestPitch(organizationId);
         if (latest && latest.status !== "approved") {
-          const pitch = this.talent.approvePitch(organizationId, userId, latest.id);
-          this.assistant(conversation.id, this.pitchIntro(pitch), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(pitch)] });
+          const pitch = await this.talent.approvePitch(organizationId, userId, latest.id);
+          await this.assistant(conversation.id, this.pitchIntro(pitch), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(pitch)] });
           return;
         }
       }
 
       if (action === "open_schedules" || SCHEDULE_RE.test(content)) {
-        this.assistant(
+        await this.assistant(
           conversation.id,
           "Open the **Schedules** tab to create, pause or delete recurring check-ins. You can also tell me in chat, for example: “every Monday at 09:00 find new jobs” or “every day at 18:00 remind me to refresh my evidence report”.",
           [{ label: "Open schedules", kind: "open_schedules" }],
@@ -761,9 +762,9 @@ export class ChatService {
       }
 
       if (action === "open_research") {
-        const latest = this.talent.latestResearch(organizationId);
+        const latest = await this.talent.latestResearch(organizationId);
         if (latest) {
-          this.assistant(conversation.id, `Here's your latest company research for **${latest.job.title}**${latest.job.company ? ` at ${latest.job.company}` : ""}.`, [
+          await this.assistant(conversation.id, `Here's your latest company research for **${latest.job.title}**${latest.job.company ? ` at ${latest.job.company}` : ""}.`, [
             { label: "Draft pitch", kind: "draft_pitch" },
           ], { cards: [this.researchCard(latest)] });
           return;
@@ -771,23 +772,23 @@ export class ChatService {
       }
 
       if (action === "open_pitch") {
-        const latest = this.talent.latestPitch(organizationId);
+        const latest = await this.talent.latestPitch(organizationId);
         if (latest) {
-          this.assistant(conversation.id, this.pitchIntro(latest), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(latest)] });
+          await this.assistant(conversation.id, this.pitchIntro(latest), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(latest)] });
           return;
         }
       }
 
       if (action === "open_profile") {
-        view = this.talent.profileView(organizationId, userId);
-        this.assistant(conversation.id, `Here's where your search stands. Step: **${view.step}**. ${view.next_question ?? ""}`.trim(), [], {
+        view = await this.talent.profileView(organizationId, userId);
+        await this.assistant(conversation.id, `Here's where your search stands. Step: **${view.step}**. ${view.next_question ?? ""}`.trim(), [], {
           cards: [this.intakeCard(view)],
         });
         return;
       }
 
       if (action === "open_computer") {
-        this.assistant(conversation.id, "The **Xeera's computer** tab shows everything I've done for you — activity, counts, and your Vaultio connection status.", [
+        await this.assistant(conversation.id, "The **Xeera's computer** tab shows everything I've done for you — activity, counts, and your Vaultio connection status.", [
           { label: "Open Xeera's computer", kind: "open_computer" },
         ]);
         return;
@@ -810,8 +811,8 @@ export class ChatService {
           await this.talentResearch(organizationId, userId, conversation.id, input.job_id);
           return;
         }
-        const run = this.talent.latestRun(organizationId);
-        this.assistant(
+        const run = await this.talent.latestRun(organizationId);
+        await this.assistant(
           conversation.id,
           "Your verified report is ready. Pick a job below and I'll research the company with cited sources and a concrete solution angle.",
           run ? run.jobs.slice(0, 8).map((job, index) => ({
@@ -825,21 +826,21 @@ export class ChatService {
       }
 
       if (view.step === "pitch" || view.step === "ready") {
-        const latest = this.talent.latestPitch(organizationId);
+        const latest = await this.talent.latestPitch(organizationId);
         if (latest && latest.status === "approved") {
-          this.assistant(conversation.id, this.pitchIntro(latest), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(latest)] });
+          await this.assistant(conversation.id, this.pitchIntro(latest), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(latest)] });
           return;
         }
         if (latest) {
-          this.assistant(conversation.id, this.pitchIntro(latest), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(latest)] });
+          await this.assistant(conversation.id, this.pitchIntro(latest), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(latest)] });
           return;
         }
         if (nextish) {
           await this.talentDraftPitch(organizationId, userId, conversation.id, input.research_report_id);
           return;
         }
-        const research = this.talent.latestResearch(organizationId);
-        this.assistant(
+        const research = await this.talent.latestResearch(organizationId);
+        await this.assistant(
           conversation.id,
           "I've researched the company — next I can draft your pitch using only your Vaultio-labelled evidence and the cited research. You'll approve it before anything is exportable, and I never send it myself.",
           [{ label: "Draft pitch", kind: "draft_pitch" }, ...(research ? [{ label: "Open research", kind: "open_research" as const }] : [])],
@@ -849,11 +850,11 @@ export class ChatService {
       }
 
       // Fallback guidance for any other message.
-      this.assistant(conversation.id, this.talentStatusText(view), this.talentStatusActions(view), {
+      await this.assistant(conversation.id, this.talentStatusText(view), this.talentStatusActions(view), {
         cards: [this.intakeCard(view)],
       });
     } catch (error) {
-      this.respondTalentFailure(organizationId, conversation.id, error);
+      await this.respondTalentFailure(organizationId, conversation.id, error);
     }
   }
 
@@ -919,8 +920,8 @@ export class ChatService {
         : null,
       `When you're ready, say **“find jobs”** and I'll source matches from Vaultio${this.talent.searchProviderName() ? " and the web" : ""}.`,
     ].filter(Boolean) as string[];
-    const refreshed = this.talent.profileView(organizationId, userId);
-    this.assistant(conversationId, lines.join("\n\n"), [
+    const refreshed = await this.talent.profileView(organizationId, userId);
+    await this.assistant(conversationId, lines.join("\n\n"), [
       { label: "Find jobs", kind: "source_jobs" },
       { label: "Refresh report", kind: "refresh_evidence" },
     ], {
@@ -950,7 +951,7 @@ export class ChatService {
       kind: "research_job",
       job_id: job.id,
     }));
-    this.assistant(conversationId, lines.join("\n\n"), actions, { cards: [this.jobsCard(run)] });
+    await this.assistant(conversationId, lines.join("\n\n"), actions, { cards: [this.jobsCard(run)] });
   }
 
   private async talentResearch(
@@ -972,7 +973,7 @@ export class ChatService {
       `**Solution angle:** ${research.solution_angle.summary}`,
       "Next: I can draft your pitch using only your Vaultio-labelled evidence and these citations.",
     ].join("\n\n");
-    this.assistant(conversationId, text, [
+    await this.assistant(conversationId, text, [
       { label: "Draft pitch", kind: "draft_pitch" },
       { label: "Open research", kind: "open_research" },
     ], { cards: [this.researchCard(research)] });
@@ -985,7 +986,7 @@ export class ChatService {
     researchReportId?: string,
   ): Promise<void> {
     const pitch = await this.talent.draftPitch(organizationId, userId, researchReportId ? { research_report_id: researchReportId } : {});
-    this.assistant(conversationId, this.pitchIntro(pitch), [{ label: "Open pitch", kind: "open_pitch" }], {
+    await this.assistant(conversationId, this.pitchIntro(pitch), [{ label: "Open pitch", kind: "open_pitch" }], {
       cards: [this.pitchCard(pitch)],
     });
   }
@@ -1000,23 +1001,23 @@ export class ChatService {
     return "Your pitch draft is ready — **draft ready, not sent by Xeera**. It uses only your Vaultio-labelled evidence and the cited research. Review it, then approve it in the card (or reply “approve”), or reply “changes: …” with edits. Nothing leaves Xeera without your approval — and even then, Xeera never sends it.";
   }
 
-  private respondTalentFailure(organizationId: string, conversationId: string, error: unknown): void {
-    const integration = this.integrations.get(organizationId);
+  private async respondTalentFailure(organizationId: string, conversationId: string, error: unknown): Promise<void> {
+    const integration = await this.integrations.get(organizationId);
     const connectionCodes = ["integration_missing", "integration_revoked", "reauthorization_required", "missing_scope", "talent_account_required", "invalid_credentials"];
     if (error instanceof TalentError) {
       if (connectionCodes.includes(error.code)) {
-        this.assistant(conversationId, error.message, [{ label: "Reconnect Vaultio", kind: "connect" }], {
+        await this.assistant(conversationId, error.message, [{ label: "Reconnect Vaultio", kind: "connect" }], {
           cards: [this.connectCard("talent", integration)],
         });
         return;
       }
-      this.assistant(conversationId, error.message, [], {
+      await this.assistant(conversationId, error.message, [], {
         cards: [{ type: "notice", tone: error.status >= 500 ? "error" : "warning", title: "That didn't work", detail: error.message }],
       });
       return;
     }
     if (error instanceof IntegrationError) {
-      this.assistant(conversationId, error.message, [{ label: "Reconnect Vaultio", kind: "connect" }], {
+      await this.assistant(conversationId, error.message, [{ label: "Reconnect Vaultio", kind: "connect" }], {
         cards: [this.connectCard("talent", integration)],
       });
       return;
@@ -1029,14 +1030,14 @@ export class ChatService {
           : error.isTransient
             ? "Vaultio did not respond just now. Nothing was changed — try again in a moment."
             : `Vaultio couldn't complete that: ${error.message}`;
-      this.assistant(conversationId, message, [{ label: "Reconnect Vaultio", kind: "connect" }], {
+      await this.assistant(conversationId, message, [{ label: "Reconnect Vaultio", kind: "connect" }], {
         cards: [this.connectCard("talent", integration)],
       });
       return;
     }
     console.error("[xeera] talent chat failure", error);
     const message = error instanceof Error ? error.message : "Something went wrong.";
-    this.assistant(conversationId, `I couldn't finish that: ${message}`, [], {
+    await this.assistant(conversationId, `I couldn't finish that: ${message}`, [], {
       cards: [{ type: "notice", tone: "error", title: "Something went wrong", detail: message }],
     });
   }
@@ -1044,10 +1045,10 @@ export class ChatService {
   // =========================================================================
   // Shared message helpers
   // =========================================================================
-  private assistant(conversationId: string, content: string, actions: MessageAction[], extra: Record<string, unknown> = {}): void {
+  private async assistant(conversationId: string, content: string, actions: MessageAction[], extra: Record<string, unknown> = {}): Promise<void> {
     const timestamp = nowIso();
-    this.db.transaction(() => {
-      this.db.run(
+    await this.db.transaction(async () => {
+      await this.db.run(
         `INSERT INTO messages (id, conversation_id, role, content, metadata, created_at) VALUES (?, ?, 'assistant', ?, ?, ?)`,
         newId(),
         conversationId,
@@ -1055,12 +1056,12 @@ export class ChatService {
         JSON.stringify({ ...extra, actions }),
         timestamp,
       );
-      this.db.run(`UPDATE conversations SET updated_at = ? WHERE id = ?`, timestamp, conversationId);
+      await this.db.run(`UPDATE conversations SET updated_at = ? WHERE id = ?`, timestamp, conversationId);
     });
   }
 
-  private requireConversationRow(organizationId: string, userId: string, conversationId: string): ConversationRow {
-    const row = this.db.get<ConversationRow>(
+  private async requireConversationRow(organizationId: string, userId: string, conversationId: string): Promise<ConversationRow> {
+    const row = await this.db.get<ConversationRow>(
       `SELECT * FROM conversations WHERE id = ? AND organization_id = ? AND user_id = ?`,
       conversationId,
       organizationId,

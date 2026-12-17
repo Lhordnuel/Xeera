@@ -143,11 +143,11 @@ export class TalentService {
     return this.searchProvider?.name ?? null;
   }
 
-  private ensureProfile(organizationId: string, userId: string): TalentProfileRow {
-    const existing = this.db.get<TalentProfileRow>(`SELECT * FROM talent_profiles WHERE organization_id = ?`, organizationId);
+  private async ensureProfile(organizationId: string, userId: string): Promise<TalentProfileRow> {
+    const existing = await this.db.get<TalentProfileRow>(`SELECT * FROM talent_profiles WHERE organization_id = ?`, organizationId);
     if (existing) return existing;
     const timestamp = nowIso();
-    this.db.run(
+    await this.db.run(
       `INSERT INTO talent_profiles (organization_id, user_id, step, intake, created_at, updated_at)
        VALUES (?, ?, 'intake', '{}', ?, ?)
        ON CONFLICT(organization_id) DO NOTHING`,
@@ -156,16 +156,16 @@ export class TalentService {
       timestamp,
       timestamp,
     );
-    return this.db.get<TalentProfileRow>(`SELECT * FROM talent_profiles WHERE organization_id = ?`, organizationId)!;
+    return (await this.db.get<TalentProfileRow>(`SELECT * FROM talent_profiles WHERE organization_id = ?`, organizationId))!;
   }
 
-  getIntake(organizationId: string, userId: string): TalentIntake {
-    const row = this.ensureProfile(organizationId, userId);
+  async getIntake(organizationId: string, userId: string): Promise<TalentIntake> {
+    const row = await this.ensureProfile(organizationId, userId);
     return normalizeIntake(parseJson(row.intake, {}));
   }
 
-  private writeIntake(organizationId: string, intake: TalentIntake): void {
-    this.db.run(
+  private async writeIntake(organizationId: string, intake: TalentIntake): Promise<void> {
+    await this.db.run(
       `UPDATE talent_profiles SET intake = ?, updated_at = ? WHERE organization_id = ?`,
       JSON.stringify(intake),
       nowIso(),
@@ -173,10 +173,10 @@ export class TalentService {
     );
   }
 
-  profileView(organizationId: string, userId: string): TalentIntakeView {
-    const row = this.ensureProfile(organizationId, userId);
+  async profileView(organizationId: string, userId: string): Promise<TalentIntakeView> {
+    const row = await this.ensureProfile(organizationId, userId);
     const intake = normalizeIntake(parseJson(row.intake, {}));
-    const step = this.refreshStep(organizationId, userId);
+    const step = await this.refreshStep(organizationId, userId);
     const nextField = nextIntakeField(intake);
     return {
       step,
@@ -185,46 +185,46 @@ export class TalentService {
       next_question: nextField ? TALENT_INTAKE_QUESTIONS[nextField] : null,
       answered: answeredIntakeCount(intake),
       total: TALENT_INTAKE_FIELDS.length,
-      updated_at: this.db.get<{ updated_at: string }>(`SELECT updated_at FROM talent_profiles WHERE organization_id = ?`, organizationId)?.updated_at ?? row.updated_at,
+      updated_at: (await this.db.get<{ updated_at: string }>(`SELECT updated_at FROM talent_profiles WHERE organization_id = ?`, organizationId))?.updated_at ?? row.updated_at,
     };
   }
 
-  saveIntakeAnswer(organizationId: string, userId: string, field: unknown, value: unknown): TalentIntakeView {
+  async saveIntakeAnswer(organizationId: string, userId: string, field: unknown, value: unknown): Promise<TalentIntakeView> {
     if (typeof field !== "string" || !(TALENT_INTAKE_FIELDS as readonly string[]).includes(field)) {
       throw new TalentError("validation_error", `field must be one of: ${TALENT_INTAKE_FIELDS.join(", ")}`, 400);
     }
     if (typeof value !== "string" || !value.trim()) {
       throw new TalentError("validation_error", "Enter an answer for that question.", 400);
     }
-    const intake = this.getIntake(organizationId, userId);
-    this.writeIntake(organizationId, applyIntakeAnswer(intake, field as TalentIntakeField, value));
+    const intake = await this.getIntake(organizationId, userId);
+    await this.writeIntake(organizationId, applyIntakeAnswer(intake, field as TalentIntakeField, value));
     return this.profileView(organizationId, userId);
   }
 
-  private countRows(table: "talent_reports" | "job_sourcing_runs" | "research_reports" | "pitch_drafts" | "sourced_jobs", organizationId: string): number {
-    return this.db.get<{ count: number }>(`SELECT COUNT(*) AS count FROM ${table} WHERE organization_id = ?`, organizationId)?.count ?? 0;
+  private async countRows(table: "talent_reports" | "job_sourcing_runs" | "research_reports" | "pitch_drafts" | "sourced_jobs", organizationId: string): Promise<number> {
+    return (await this.db.get<{ count: number }>(`SELECT COUNT(*) AS count FROM ${table} WHERE organization_id = ?`, organizationId))?.count ?? 0;
   }
 
   /** Recompute and persist the talent step from what actually exists. */
-  refreshStep(organizationId: string, userId: string): TalentStep {
-    this.ensureProfile(organizationId, userId);
-    const intake = normalizeIntake(parseJson(this.db.get<{ intake: string }>(`SELECT intake FROM talent_profiles WHERE organization_id = ?`, organizationId)?.intake, {}));
-    const integration = this.integrations.get(organizationId);
+  async refreshStep(organizationId: string, userId: string): Promise<TalentStep> {
+    await this.ensureProfile(organizationId, userId);
+    const intake = normalizeIntake(parseJson((await this.db.get<{ intake: string }>(`SELECT intake FROM talent_profiles WHERE organization_id = ?`, organizationId))?.intake, {}));
+    const integration = await this.integrations.get(organizationId);
     const connected = Boolean(integration && integration.status === "active" && integration.account_type === "talent");
-    const latestPitch = this.db.get<{ status: string }>(
+    const latestPitch = await this.db.get<{ status: string }>(
       `SELECT status FROM pitch_drafts WHERE organization_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
       organizationId,
     );
     const step = deriveTalentStep({
       intake,
       connected,
-      reportCount: this.countRows("talent_reports", organizationId),
-      jobRunCount: this.countRows("job_sourcing_runs", organizationId),
-      researchCount: this.countRows("research_reports", organizationId),
-      pitchCount: this.countRows("pitch_drafts", organizationId),
+      reportCount: await this.countRows("talent_reports", organizationId),
+      jobRunCount: await this.countRows("job_sourcing_runs", organizationId),
+      researchCount: await this.countRows("research_reports", organizationId),
+      pitchCount: await this.countRows("pitch_drafts", organizationId),
       latestPitchApproved: latestPitch?.status === "approved",
     });
-    this.db.run(`UPDATE talent_profiles SET step = ?, updated_at = ? WHERE organization_id = ? AND step <> ?`, step, nowIso(), organizationId, step);
+    await this.db.run(`UPDATE talent_profiles SET step = ?, updated_at = ? WHERE organization_id = ? AND step <> ?`, step, nowIso(), organizationId, step);
     return step;
   }
 
@@ -234,7 +234,7 @@ export class TalentService {
   private async runTalentTool<T>(organizationId: string, userId: string, toolName: string, input: unknown, keySuffix: string): Promise<T> {
     let ctx;
     try {
-      ctx = this.integrations.clientFor(organizationId);
+      ctx = await this.integrations.clientFor(organizationId);
     } catch (error) {
       if (error instanceof IntegrationError) throw new TalentError(error.code, error.message, error.status, error.details);
       throw error;
@@ -258,7 +258,7 @@ export class TalentService {
       if (error instanceof PolicyError) throw new TalentError(error.code === "approval_required" ? "missing_scope" : error.code, error.message, 409);
       if (error instanceof VaultioApiError) {
         if (error.status === 401) {
-          this.integrations.markReauthorizationRequired(ctx.row.id, "invalid_credentials", "Vaultio rejected the stored talent key.");
+          await this.integrations.markReauthorizationRequired(ctx.row.id, "invalid_credentials", "Vaultio rejected the stored talent key.");
           throw new TalentError("reauthorization_required", "Vaultio rejected the connected key. Reconnect Vaultio to continue.", 409);
         }
         if (error.status === 403) {
@@ -273,25 +273,24 @@ export class TalentService {
   // -------------------------------------------------------------------------
   // Verification report
   // -------------------------------------------------------------------------
-  latestReport(organizationId: string): TalentVerificationReport | null {
-    const row = this.db.get<TalentReportRow>(
+  async latestReport(organizationId: string): Promise<TalentVerificationReport | null> {
+    const row = await this.db.get<TalentReportRow>(
       `SELECT * FROM talent_reports WHERE organization_id = ? ORDER BY generated_at DESC, rowid DESC LIMIT 1`,
       organizationId,
     );
     return row ? parseJson<TalentVerificationReport | null>(row.report, null) : null;
   }
 
-  listReports(organizationId: string): TalentVerificationReport[] {
-    return this.db
-      .all<TalentReportRow>(`SELECT * FROM talent_reports WHERE organization_id = ? ORDER BY generated_at DESC, rowid DESC LIMIT 20`, organizationId)
-      .map((row) => parseJson<TalentVerificationReport>(row.report, {} as TalentVerificationReport));
+  async listReports(organizationId: string): Promise<TalentVerificationReport[]> {
+    const rows = await this.db.all<TalentReportRow>(`SELECT * FROM talent_reports WHERE organization_id = ? ORDER BY generated_at DESC, rowid DESC LIMIT 20`, organizationId);
+    return rows.map((row) => parseJson<TalentVerificationReport>(row.report, {} as TalentVerificationReport));
   }
 
   async generateVerificationReport(organizationId: string, userId: string): Promise<TalentVerificationReport> {
-    this.ensureProfile(organizationId, userId);
+    await this.ensureProfile(organizationId, userId);
     const profile = await this.runTalentTool<VaultioTalentProfile>(organizationId, userId, "vaultio.talent_profile", {}, "profile");
     const evidence = await this.runTalentTool<VaultioTalentEvidence>(organizationId, userId, "vaultio.talent_evidence", {}, "evidence");
-    const intake = this.getIntake(organizationId, userId);
+    const intake = await this.getIntake(organizationId, userId);
     const report = buildTalentVerificationReport({
       organizationId,
       reportId: newId(),
@@ -301,7 +300,7 @@ export class TalentService {
       evidence,
       intake,
     });
-    this.db.run(
+    await this.db.run(
       `INSERT INTO talent_reports (id, organization_id, user_id, provider, report, generated_at) VALUES (?, ?, ?, 'vaultio', ?, ?)`,
       report.id,
       organizationId,
@@ -310,7 +309,7 @@ export class TalentService {
       report.generated_at,
     );
     const proven = report.verified_skills.filter((item) => item.status === "proven").length;
-    this.activity.record({
+    await this.activity.record({
       organizationId,
       userId,
       kind: "talent.report_generated",
@@ -319,7 +318,7 @@ export class TalentService {
       status: "ok",
       refs: { report_id: report.id },
     });
-    this.refreshStep(organizationId, userId);
+    await this.refreshStep(organizationId, userId);
     return report;
   }
 
@@ -337,8 +336,8 @@ export class TalentService {
   }
 
   async sourceJobs(organizationId: string, userId: string): Promise<JobSourcingRun> {
-    this.ensureProfile(organizationId, userId);
-    const intake = this.getIntake(organizationId, userId);
+    await this.ensureProfile(organizationId, userId);
+    const intake = await this.getIntake(organizationId, userId);
     const matches = await this.runTalentTool<VaultioTalentMatches>(organizationId, userId, "vaultio.talent_job_matches", { limit: 20 }, "job_matches");
     const now = nowIso();
     const jobs: SourcedJob[] = [];
@@ -461,8 +460,8 @@ export class TalentService {
       ...(webMessage ? [webMessage] : []),
       "Vaultio recommendations and cached listings are the primary sources; web results are unverified leads.",
     ];
-    this.db.transaction(() => {
-      this.db.run(
+    await this.db.transaction(async () => {
+      await this.db.run(
         `INSERT INTO job_sourcing_runs (id, organization_id, user_id, provider, meta, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         runId,
         organizationId,
@@ -472,8 +471,8 @@ export class TalentService {
         JSON.stringify(notes),
         now,
       );
-      jobs.forEach((job, index) => {
-        this.db.run(
+      for (const [index, job] of jobs.entries()) {
+        await this.db.run(
           `INSERT INTO sourced_jobs (id, run_id, organization_id, position, job, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
           job.id,
           runId,
@@ -482,9 +481,9 @@ export class TalentService {
           JSON.stringify(job),
           now,
         );
-      });
+      }
     });
-    this.activity.record({
+    await this.activity.record({
       organizationId,
       userId,
       kind: "talent.jobs_sourced",
@@ -493,7 +492,7 @@ export class TalentService {
       status: webStatus === "error" ? "warning" : "ok",
       refs: { run_id: runId },
     });
-    this.refreshStep(organizationId, userId);
+    await this.refreshStep(organizationId, userId);
     return {
       id: runId,
       organization_id: organizationId,
@@ -510,20 +509,19 @@ export class TalentService {
     };
   }
 
-  latestRun(organizationId: string): JobSourcingRun | null {
-    const row = this.db.get<JobRunRow>(
+  async latestRun(organizationId: string): Promise<JobSourcingRun | null> {
+    const row = await this.db.get<JobRunRow>(
       `SELECT * FROM job_sourcing_runs WHERE organization_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
       organizationId,
     );
     if (!row) return null;
-    return this.runView(row);
+    return await this.runView(row);
   }
 
-  private runView(row: JobRunRow): JobSourcingRun {
+  private async runView(row: JobRunRow): Promise<JobSourcingRun> {
     const meta = parseJson<Partial<RunMeta>>(row.meta, {});
-    const jobs = this.db
-      .all<SourcedJobRow>(`SELECT * FROM sourced_jobs WHERE run_id = ? AND organization_id = ? ORDER BY position ASC`, row.id, row.organization_id)
-      .map((item) => ({ ...parseJson<SourcedJob>(item.job, {} as SourcedJob), id: item.id }));
+    const jobRows = await this.db.all<SourcedJobRow>(`SELECT * FROM sourced_jobs WHERE run_id = ? AND organization_id = ? ORDER BY position ASC`, row.id, row.organization_id);
+    const jobs = jobRows.map((item) => ({ ...parseJson<SourcedJob>(item.job, {} as SourcedJob), id: item.id }));
     return {
       id: row.id,
       organization_id: row.organization_id,
@@ -540,9 +538,9 @@ export class TalentService {
     };
   }
 
-  getJob(organizationId: string, jobId: string): SourcedJob {
+  async getJob(organizationId: string, jobId: string): Promise<SourcedJob> {
     if (!UUID_RE.test(jobId)) throw new TalentError("not_found", "Job not found.", 404);
-    const row = this.db.get<SourcedJobRow>(
+    const row = await this.db.get<SourcedJobRow>(
       `SELECT * FROM sourced_jobs WHERE id = ? AND organization_id = ?`,
       jobId,
       organizationId,
@@ -554,9 +552,9 @@ export class TalentService {
   // -------------------------------------------------------------------------
   // Company research
   // -------------------------------------------------------------------------
-  getResearch(organizationId: string, reportId: string): CompanyResearchReport {
+  async getResearch(organizationId: string, reportId: string): Promise<CompanyResearchReport> {
     if (!UUID_RE.test(reportId)) throw new TalentError("not_found", "Research report not found.", 404);
-    const row = this.db.get<ResearchRow>(
+    const row = await this.db.get<ResearchRow>(
       `SELECT * FROM research_reports WHERE id = ? AND organization_id = ?`,
       reportId,
       organizationId,
@@ -565,23 +563,22 @@ export class TalentService {
     return parseJson<CompanyResearchReport>(row.report, {} as CompanyResearchReport);
   }
 
-  latestResearch(organizationId: string): CompanyResearchReport | null {
-    const row = this.db.get<ResearchRow>(
+  async latestResearch(organizationId: string): Promise<CompanyResearchReport | null> {
+    const row = await this.db.get<ResearchRow>(
       `SELECT * FROM research_reports WHERE organization_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
       organizationId,
     );
     return row ? parseJson<CompanyResearchReport | null>(row.report, null) : null;
   }
 
-  listResearch(organizationId: string): CompanyResearchReport[] {
-    return this.db
-      .all<ResearchRow>(`SELECT * FROM research_reports WHERE organization_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 30`, organizationId)
-      .map((row) => parseJson<CompanyResearchReport>(row.report, {} as CompanyResearchReport));
+  async listResearch(organizationId: string): Promise<CompanyResearchReport[]> {
+    const rows = await this.db.all<ResearchRow>(`SELECT * FROM research_reports WHERE organization_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 30`, organizationId);
+    return rows.map((row) => parseJson<CompanyResearchReport>(row.report, {} as CompanyResearchReport));
   }
 
   async researchJob(organizationId: string, userId: string, input: { sourced_job_id?: unknown; job_id?: unknown } = {}): Promise<CompanyResearchReport> {
-    this.ensureProfile(organizationId, userId);
-    const intake = this.getIntake(organizationId, userId);
+    await this.ensureProfile(organizationId, userId);
+    const intake = await this.getIntake(organizationId, userId);
     const requested = typeof input.sourced_job_id === "string" && input.sourced_job_id
       ? input.sourced_job_id
       : typeof input.job_id === "string" && input.job_id
@@ -589,11 +586,11 @@ export class TalentService {
         : null;
     let jobId = requested ?? intake.selected_job_id;
     if (!jobId) {
-      const latest = this.latestRun(organizationId);
+      const latest = await this.latestRun(organizationId);
       jobId = latest?.jobs[0]?.id ?? null;
     }
     if (!jobId) throw new TalentError("job_required", "Pick a job first — I can source jobs from Vaultio and the web.", 409);
-    const job = this.getJob(organizationId, jobId);
+    const job = await this.getJob(organizationId, jobId);
 
     // Web leads arrive as search snippets only. Try to fetch the listing page
     // so the research can quote real listing text; degrade honestly if not.
@@ -611,7 +608,7 @@ export class TalentService {
           job.snippet = text.slice(0, 240);
           job.retrieved_at = page.fetched_at;
           job.listing_kind = "web_page";
-          this.db.run(`UPDATE sourced_jobs SET job = ? WHERE id = ? AND organization_id = ?`, JSON.stringify(job), job.id, organizationId);
+          await this.db.run(`UPDATE sourced_jobs SET job = ? WHERE id = ? AND organization_id = ?`, JSON.stringify(job), job.id, organizationId);
         } else {
           job.listing_kind = "search_result";
           extraNotices.push("The listing page was fetched but had too little readable text, so the listing citation uses the search-result snippet.");
@@ -627,7 +624,7 @@ export class TalentService {
       }
     }
 
-    let talentReport = this.latestReport(organizationId);
+    let talentReport = await this.latestReport(organizationId);
     if (!talentReport) talentReport = await this.generateVerificationReport(organizationId, userId);
 
     const research = await buildCompanyResearch({
@@ -639,7 +636,7 @@ export class TalentService {
       model: { provider: this.config.model.provider, model: this.config.model.name ?? "deterministic" },
       extraNotices,
     });
-    this.db.run(
+    await this.db.run(
       `INSERT INTO research_reports (id, organization_id, user_id, sourced_job_id, company, role_title, report, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       research.id,
@@ -651,12 +648,12 @@ export class TalentService {
       JSON.stringify(research),
       research.generated_at,
     );
-    this.writeIntake(organizationId, {
+    await this.writeIntake(organizationId, {
       ...intake,
       selected_job_id: job.id,
       selected_research_id: research.id,
     });
-    this.activity.record({
+    await this.activity.record({
       organizationId,
       userId,
       kind: "talent.research_completed",
@@ -665,7 +662,7 @@ export class TalentService {
       status: research.web_research_status === "completed" ? "ok" : "info",
       refs: { research_report_id: research.id, sourced_job_id: job.id },
     });
-    this.refreshStep(organizationId, userId);
+    await this.refreshStep(organizationId, userId);
     return research;
   }
 
@@ -694,9 +691,9 @@ export class TalentService {
     };
   }
 
-  private requirePitchRow(organizationId: string, pitchId: string): PitchRow {
+  private async requirePitchRow(organizationId: string, pitchId: string): Promise<PitchRow> {
     if (!UUID_RE.test(pitchId)) throw new TalentError("not_found", "Pitch draft not found.", 404);
-    const row = this.db.get<PitchRow>(
+    const row = await this.db.get<PitchRow>(
       `SELECT * FROM pitch_drafts WHERE id = ? AND organization_id = ?`,
       pitchId,
       organizationId,
@@ -705,50 +702,49 @@ export class TalentService {
     return row;
   }
 
-  getPitch(organizationId: string, pitchId: string): PitchDraft {
-    return this.pitchView(this.requirePitchRow(organizationId, pitchId));
+  async getPitch(organizationId: string, pitchId: string): Promise<PitchDraft> {
+    return this.pitchView(await this.requirePitchRow(organizationId, pitchId));
   }
 
-  latestPitch(organizationId: string): PitchDraft | null {
-    const row = this.db.get<PitchRow>(
+  async latestPitch(organizationId: string): Promise<PitchDraft | null> {
+    const row = await this.db.get<PitchRow>(
       `SELECT * FROM pitch_drafts WHERE organization_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
       organizationId,
     );
     return row ? this.pitchView(row) : null;
   }
 
-  listPitches(organizationId: string): PitchDraft[] {
-    return this.db
-      .all<PitchRow>(`SELECT * FROM pitch_drafts WHERE organization_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 30`, organizationId)
-      .map((row) => this.pitchView(row));
+  async listPitches(organizationId: string): Promise<PitchDraft[]> {
+    const rows = await this.db.all<PitchRow>(`SELECT * FROM pitch_drafts WHERE organization_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 30`, organizationId);
+    return rows.map((row) => this.pitchView(row));
   }
 
   async draftPitch(organizationId: string, userId: string, input: { research_report_id?: unknown; sourced_job_id?: unknown } = {}): Promise<PitchDraft> {
-    this.ensureProfile(organizationId, userId);
-    let intake = this.getIntake(organizationId, userId);
+    await this.ensureProfile(organizationId, userId);
+    let intake = await this.getIntake(organizationId, userId);
     let research: CompanyResearchReport | null = null;
     const requestedResearch = typeof input.research_report_id === "string" && input.research_report_id ? input.research_report_id : null;
     if (requestedResearch) {
-      research = this.getResearch(organizationId, requestedResearch);
+      research = await this.getResearch(organizationId, requestedResearch);
     } else if (intake.selected_research_id) {
       try {
-        research = this.getResearch(organizationId, intake.selected_research_id);
+        research = await this.getResearch(organizationId, intake.selected_research_id);
       } catch {
         research = null;
       }
     }
-    if (!research) research = this.latestResearch(organizationId);
+    if (!research) research = await this.latestResearch(organizationId);
     if (!research) {
       const jobId = typeof input.sourced_job_id === "string" && input.sourced_job_id ? input.sourced_job_id : intake.selected_job_id;
-      const latest = this.latestRun(organizationId);
+      const latest = await this.latestRun(organizationId);
       if (jobId || latest?.jobs.length) {
         research = await this.researchJob(organizationId, userId, { sourced_job_id: jobId ?? latest!.jobs[0].id });
       } else {
         throw new TalentError("research_required", "Research a job first — pick one from your sourced jobs and I'll build the company report.", 409);
       }
     }
-    intake = this.getIntake(organizationId, userId);
-    let talentReport = this.latestReport(organizationId);
+    intake = await this.getIntake(organizationId, userId);
+    let talentReport = await this.latestReport(organizationId);
     if (!talentReport) talentReport = await this.generateVerificationReport(organizationId, userId);
 
     const pitch = buildPitchDraft({
@@ -760,7 +756,7 @@ export class TalentService {
       talentName: talentReport.talent.full_name ?? "there",
     });
     const timestamp = nowIso();
-    this.db.run(
+    await this.db.run(
       `INSERT INTO pitch_drafts (id, organization_id, user_id, research_report_id, sourced_job_id, status, draft, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?)`,
       pitch.id,
@@ -772,13 +768,13 @@ export class TalentService {
       timestamp,
       timestamp,
     );
-    this.writeIntake(organizationId, {
+    await this.writeIntake(organizationId, {
       ...intake,
       selected_research_id: research.id,
       selected_job_id: research.job.sourced_job_id ?? intake.selected_job_id,
       selected_pitch_id: pitch.id,
     });
-    this.activity.record({
+    await this.activity.record({
       organizationId,
       userId,
       kind: "talent.pitch_drafted",
@@ -787,13 +783,13 @@ export class TalentService {
       status: "ok",
       refs: { pitch_id: pitch.id, research_report_id: research.id },
     });
-    this.refreshStep(organizationId, userId);
+    await this.refreshStep(organizationId, userId);
     return pitch;
   }
 
   /** Let the talent edit their own draft (subject/body) before approving. */
-  updatePitch(organizationId: string, userId: string, pitchId: string, input: { subject?: unknown; body?: unknown }): PitchDraft {
-    const row = this.requirePitchRow(organizationId, pitchId);
+  async updatePitch(organizationId: string, userId: string, pitchId: string, input: { subject?: unknown; body?: unknown }): Promise<PitchDraft> {
+    const row = await this.requirePitchRow(organizationId, pitchId);
     if (row.status === "approved") {
       throw new TalentError("pitch_already_approved", "This pitch is already approved. Request changes first if you want to edit it.", 409);
     }
@@ -817,21 +813,21 @@ export class TalentService {
       approved_by: null,
       updated_at: timestamp,
     };
-    this.db.transaction(() => {
-      this.db.run(
+    await this.db.transaction(async () => {
+      await this.db.run(
         `UPDATE pitch_drafts SET status = 'draft', draft = ?, updated_at = ? WHERE id = ? AND organization_id = ?`,
         JSON.stringify(updated),
         timestamp,
         row.id,
         organizationId,
       );
-      this.ledger(organizationId, userId, "pitch.edited", row.id, "succeeded", {
+      await this.ledger(organizationId, userId, "pitch.edited", row.id, "succeeded", {
         subject_changed: subject !== draft.subject,
         body_changed: body !== draft.body,
         delivery: "draft_ready_not_sent",
       });
     });
-    this.activity.record({
+    await this.activity.record({
       organizationId,
       userId,
       kind: "talent.pitch_edited",
@@ -840,30 +836,30 @@ export class TalentService {
       status: "info",
       refs: { pitch_id: row.id },
     });
-    this.refreshStep(organizationId, userId);
-    return this.getPitch(organizationId, row.id);
+    await this.refreshStep(organizationId, userId);
+    return await this.getPitch(organizationId, row.id);
   }
 
-  approvePitch(organizationId: string, userId: string, pitchId: string): PitchDraft {
-    const row = this.requirePitchRow(organizationId, pitchId);
+  async approvePitch(organizationId: string, userId: string, pitchId: string): Promise<PitchDraft> {
+    const row = await this.requirePitchRow(organizationId, pitchId);
     if (row.status === "approved") return this.pitchView(row);
     const timestamp = nowIso();
     const draft = parseJson<PitchDraft>(row.draft, {} as PitchDraft);
     const updated: PitchDraft = { ...draft, status: "approved", approved_at: timestamp, approved_by: userId, feedback: null, updated_at: timestamp };
-    this.db.transaction(() => {
-      this.db.run(
+    await this.db.transaction(async () => {
+      await this.db.run(
         `UPDATE pitch_drafts SET status = 'approved', draft = ?, updated_at = ? WHERE id = ? AND organization_id = ?`,
         JSON.stringify(updated),
         timestamp,
         row.id,
         organizationId,
       );
-      this.ledger(organizationId, userId, "pitch.approved", row.id, "succeeded", {
+      await this.ledger(organizationId, userId, "pitch.approved", row.id, "succeeded", {
         research_report_id: row.research_report_id,
         delivery: "draft_ready_not_sent",
       });
     });
-    this.activity.record({
+    await this.activity.record({
       organizationId,
       userId,
       kind: "talent.pitch_approved",
@@ -872,28 +868,28 @@ export class TalentService {
       status: "ok",
       refs: { pitch_id: row.id },
     });
-    this.refreshStep(organizationId, userId);
-    return this.getPitch(organizationId, row.id);
+    await this.refreshStep(organizationId, userId);
+    return await this.getPitch(organizationId, row.id);
   }
 
-  requestPitchChanges(organizationId: string, userId: string, pitchId: string, feedback: unknown): PitchDraft {
+  async requestPitchChanges(organizationId: string, userId: string, pitchId: string, feedback: unknown): Promise<PitchDraft> {
     const clean = typeof feedback === "string" ? feedback.trim().slice(0, 2000) : "";
     if (clean.length < 3) throw new TalentError("validation_error", "Tell Xeera what to change in the draft.", 400);
-    const row = this.requirePitchRow(organizationId, pitchId);
+    const row = await this.requirePitchRow(organizationId, pitchId);
     const timestamp = nowIso();
     const draft = parseJson<PitchDraft>(row.draft, {} as PitchDraft);
     const updated: PitchDraft = { ...draft, status: "changes_requested", feedback: clean, approved_at: null, approved_by: null, updated_at: timestamp };
-    this.db.transaction(() => {
-      this.db.run(
+    await this.db.transaction(async () => {
+      await this.db.run(
         `UPDATE pitch_drafts SET status = 'changes_requested', draft = ?, updated_at = ? WHERE id = ? AND organization_id = ?`,
         JSON.stringify(updated),
         timestamp,
         row.id,
         organizationId,
       );
-      this.ledger(organizationId, userId, "pitch.changes_requested", row.id, "succeeded", { feedback_length: clean.length });
+      await this.ledger(organizationId, userId, "pitch.changes_requested", row.id, "succeeded", { feedback_length: clean.length });
     });
-    this.activity.record({
+    await this.activity.record({
       organizationId,
       userId,
       kind: "talent.pitch_changes_requested",
@@ -902,25 +898,25 @@ export class TalentService {
       status: "info",
       refs: { pitch_id: row.id },
     });
-    return this.getPitch(organizationId, row.id);
+    return await this.getPitch(organizationId, row.id);
   }
 
-  exportPitch(organizationId: string, userId: string, pitchId: string, format: unknown): PitchExport {
+  async exportPitch(organizationId: string, userId: string, pitchId: string, format: unknown): Promise<PitchExport> {
     const allowed: PitchExport["format"][] = ["text", "markdown", "json", "mailto"];
     if (typeof format !== "string" || !(allowed as string[]).includes(format)) {
       throw new TalentError("validation_error", `format must be one of: ${allowed.join(", ")}`, 400);
     }
-    const pitch = this.getPitch(organizationId, pitchId);
+    const pitch = await this.getPitch(organizationId, pitchId);
     if (pitch.status !== "approved") {
       throw new TalentError("pitch_not_approved", "Approve the pitch draft before exporting it. The approval gate is deliberate.", 409);
     }
     const exported = renderPitchExport(pitch, format as PitchExport["format"]);
-    this.ledger(organizationId, userId, "pitch.exported", pitch.id, "succeeded", {
+    await this.ledger(organizationId, userId, "pitch.exported", pitch.id, "succeeded", {
       format,
       delivery: "draft_ready_not_sent",
       sent_by_xeera: false,
     });
-    this.activity.record({
+    await this.activity.record({
       organizationId,
       userId,
       kind: "talent.pitch_exported",
@@ -935,28 +931,28 @@ export class TalentService {
   // -------------------------------------------------------------------------
   // "Xeera's computer" snapshot
   // -------------------------------------------------------------------------
-  getComputerSnapshot(organizationId: string, accountType: AccountType): ComputerSnapshot {
-    const count = (sql: string) => this.db.get<{ count: number }>(sql, organizationId)?.count ?? 0;
+  async getComputerSnapshot(organizationId: string, accountType: AccountType): Promise<ComputerSnapshot> {
+    const count = async (sql: string) => (await this.db.get<{ count: number }>(sql, organizationId))?.count ?? 0;
     return {
       account_type: accountType,
-      integration: this.integrations.get(organizationId),
+      integration: await this.integrations.get(organizationId),
       counts: {
-        conversations: count(`SELECT COUNT(*) AS count FROM conversations WHERE organization_id = ?`),
-        missions: count(`SELECT COUNT(*) AS count FROM missions WHERE organization_id = ?`),
-        pending_approvals: count(`SELECT COUNT(*) AS count FROM approvals WHERE organization_id = ? AND status = 'pending'`),
-        activity: this.activity.count(organizationId),
-        research_reports: count(`SELECT COUNT(*) AS count FROM research_reports WHERE organization_id = ?`),
-        pitches: count(`SELECT COUNT(*) AS count FROM pitch_drafts WHERE organization_id = ?`),
-        schedules: count(`SELECT COUNT(*) AS count FROM schedules WHERE organization_id = ?`),
-        sourced_jobs: count(`SELECT COUNT(*) AS count FROM sourced_jobs WHERE organization_id = ?`),
+        conversations: await count(`SELECT COUNT(*) AS count FROM conversations WHERE organization_id = ?`),
+        missions: await count(`SELECT COUNT(*) AS count FROM missions WHERE organization_id = ?`),
+        pending_approvals: await count(`SELECT COUNT(*) AS count FROM approvals WHERE organization_id = ? AND status = 'pending'`),
+        activity: await this.activity.count(organizationId),
+        research_reports: await count(`SELECT COUNT(*) AS count FROM research_reports WHERE organization_id = ?`),
+        pitches: await count(`SELECT COUNT(*) AS count FROM pitch_drafts WHERE organization_id = ?`),
+        schedules: await count(`SELECT COUNT(*) AS count FROM schedules WHERE organization_id = ?`),
+        sourced_jobs: await count(`SELECT COUNT(*) AS count FROM sourced_jobs WHERE organization_id = ?`),
       },
-      activity: this.activity.list(organizationId, 40),
+      activity: await this.activity.list(organizationId, 40),
       generated_at: nowIso(),
     };
   }
 
-  private ledger(organizationId: string, userId: string | null, action: string, targetId: string, status: string, evidence: Record<string, unknown>) {
-    this.db.run(
+  private async ledger(organizationId: string, userId: string | null, action: string, targetId: string, status: string, evidence: Record<string, unknown>): Promise<void> {
+    await this.db.run(
       `INSERT INTO action_ledger (id, organization_id, mission_id, actor_type, actor_id, action, target_type, target_id, status, explanation, evidence, created_at)
        VALUES (?, ?, NULL, 'user', ?, ?, 'pitch', ?, ?, NULL, ?, ?)`,
       newId(),

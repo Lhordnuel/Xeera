@@ -8,14 +8,14 @@ import type {
 import type { XeeraDb } from "../db";
 import { parseJson } from "../db";
 
-export function loadReport(db: XeeraDb, organizationId: string, missionId: string): ReportView | null {
-  const report = db.get<Record<string, any>>(
+export async function loadReport(db: XeeraDb, organizationId: string, missionId: string): Promise<ReportView | null> {
+  const report = await db.get<Record<string, any>>(
     `SELECT * FROM screening_reports WHERE mission_id = ? AND organization_id = ?`,
     missionId,
     organizationId,
   );
   if (!report) return null;
-  const findings = db.all<Record<string, any>>(
+  const findings = await db.all<Record<string, any>>(
     `SELECT * FROM screening_findings WHERE report_id = ? AND organization_id = ? ORDER BY review_priority DESC, candidate_name ASC`,
     report.id,
     organizationId,

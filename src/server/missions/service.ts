@@ -104,17 +104,17 @@ export class MissionService {
     this.activityLog = activity;
   }
 
-  create(input: {
+  async create(input: {
     organizationId: string;
     userId: string;
     roleId: string;
     conversationId?: string | null;
     objective?: string;
     idempotencyKey?: string | null;
-  }): MissionView {
+  }): Promise<MissionView> {
     if (!UUID_RE.test(input.roleId)) throw new MissionError("validation_error", "role_id must be a UUID.");
     if (input.conversationId) {
-      const conversation = this.db.get<{ id: string }>(
+      const conversation = await this.db.get<{ id: string }>(
         `SELECT id FROM conversations WHERE id = ? AND organization_id = ?`,
         input.conversationId,
         input.organizationId,
@@ -122,7 +122,7 @@ export class MissionService {
       if (!conversation) throw new MissionError("not_found", "Conversation not found.", 404);
     }
     if (input.idempotencyKey) {
-      const existing = this.db.get<MissionRow>(
+      const existing = await this.db.get<MissionRow>(
         `SELECT * FROM missions WHERE organization_id = ? AND idempotency_key = ?`,
         input.organizationId,
         input.idempotencyKey,
@@ -132,7 +132,7 @@ export class MissionService {
 
     // Fail fast if the connection is missing, needs reauthorisation, or cannot
     // grant the reads a screening mission requires.
-    const { scopes } = this.integrations.clientFor(input.organizationId);
+    const { scopes } = await this.integrations.clientFor(input.organizationId);
     const missing = (["roles:read", "applicants:read", "candidates:read", "evidence:read"] as const).filter(
       (scope) => !scopes.includes(scope),
     );
@@ -149,8 +149,8 @@ export class MissionService {
     const timestamp = nowIso();
     const objective = input.objective?.trim() ||
       "Screen the role's applicants against its stated requirements and produce an evidence-backed report for human review.";
-    this.db.transaction(() => {
-      this.db.run(
+    await this.db.transaction(async () => {
+      await this.db.run(
         `INSERT INTO missions (id, organization_id, requested_by, conversation_id, mission_type, objective, status,
            input, progress, checkpoint, idempotency_key, created_at, updated_at)
          VALUES (?, ?, ?, ?, 'role_screening', ?, 'queued', ?, ?, '{}', ?, ?, ?)`,
@@ -165,7 +165,7 @@ export class MissionService {
         timestamp,
         timestamp,
       );
-      enqueueEvent(this.db, {
+      await enqueueEvent(this.db, {
         organizationId: input.organizationId,
         aggregateType: "mission",
         aggregateId: id,
@@ -174,11 +174,11 @@ export class MissionService {
         dedupeKey: `mission:${id}:run`,
         maxAttempts: this.config.worker.maxAttempts,
       });
-      this.ledger(input.organizationId, id, "user", input.userId, "mission.created", "mission", id, "queued", {
+      await this.ledger(input.organizationId, id, "user", input.userId, "mission.created", "mission", id, "queued", {
         role_id: input.roleId,
         objective,
       });
-      this.activityLog?.record({
+      await this.activityLog?.record({
         organizationId: input.organizationId,
         userId: input.userId,
         kind: "mission.created",
@@ -188,11 +188,11 @@ export class MissionService {
         refs: { mission_id: id, role_id: input.roleId },
       });
     });
-    return this.get(input.organizationId, id)!;
+    return (await this.get(input.organizationId, id))!;
   }
 
-  get(organizationId: string, missionId: string): MissionView | null {
-    const row = this.db.get<MissionRow>(
+  async get(organizationId: string, missionId: string): Promise<MissionView | null> {
+    const row = await this.db.get<MissionRow>(
       `SELECT * FROM missions WHERE id = ? AND organization_id = ?`,
       missionId,
       organizationId,
@@ -200,43 +200,43 @@ export class MissionService {
     return row ? this.view(row) : null;
   }
 
-  list(organizationId: string, conversationId?: string | null): MissionView[] {
+  async list(organizationId: string, conversationId?: string | null): Promise<MissionView[]> {
     const rows = conversationId
-      ? this.db.all<MissionRow>(
+      ? await this.db.all<MissionRow>(
           `SELECT * FROM missions WHERE organization_id = ? AND conversation_id = ? ORDER BY created_at DESC LIMIT 50`,
           organizationId,
           conversationId,
         )
-      : this.db.all<MissionRow>(
+      : await this.db.all<MissionRow>(
           `SELECT * FROM missions WHERE organization_id = ? ORDER BY created_at DESC LIMIT 50`,
           organizationId,
         );
-    return rows.map((row) => this.view(row));
+    return await Promise.all(rows.map((row) => this.view(row)));
   }
 
-  detail(organizationId: string, missionId: string): { mission: MissionView; report: ReportView | null } | null {
-    const mission = this.get(organizationId, missionId);
+  async detail(organizationId: string, missionId: string): Promise<{ mission: MissionView; report: ReportView | null } | null> {
+    const mission = await this.get(organizationId, missionId);
     if (!mission) return null;
-    return { mission, report: loadReport(this.db, organizationId, missionId) };
+    return { mission, report: await loadReport(this.db, organizationId, missionId) };
   }
 
   /** Worker entry point. Throws only when a retry should be scheduled. */
   async run(missionId: string): Promise<void> {
-    const mission = this.db.get<MissionRow>(`SELECT * FROM missions WHERE id = ?`, missionId);
+    const mission = await this.db.get<MissionRow>(`SELECT * FROM missions WHERE id = ?`, missionId);
     if (!mission) return;
     if (["completed", "cancelled", "awaiting_approval"].includes(mission.status)) return;
 
-    this.db.run(
+    await this.db.run(
       `UPDATE missions SET status = 'running', started_at = COALESCE(started_at, ?), error = NULL, updated_at = ? WHERE id = ?`,
       nowIso(),
       nowIso(),
       mission.id,
     );
-    this.updateProgress(mission.id, progress("starting", "Connecting to Vaultio"));
-    this.ledger(mission.organization_id, mission.id, "system", null, "mission.started", "mission", mission.id, "running", {});
+    await this.updateProgress(mission.id, progress("starting", "Connecting to Vaultio"));
+    await this.ledger(mission.organization_id, mission.id, "system", null, "mission.started", "mission", mission.id, "running", {});
 
     try {
-      const { client, scopes } = this.integrations.clientFor(mission.organization_id);
+      const { client, scopes } = await this.integrations.clientFor(mission.organization_id);
       const executor = new ToolExecutor(this.db, {
         organizationId: mission.organization_id,
         missionId: mission.id,
@@ -256,7 +256,7 @@ export class MissionService {
           input: { role_id: roleId },
         });
         checkpoint.role = role;
-        this.db.run(
+        await this.db.run(
           `UPDATE missions SET external_role_id = ?, role_title = ?, checkpoint = ?, updated_at = ? WHERE id = ?`,
           role.id,
           role.title,
@@ -265,7 +265,7 @@ export class MissionService {
           mission.id,
         );
       }
-      this.updateProgress(mission.id, progress("role_loaded", `Role loaded: ${role.title}`));
+      await this.updateProgress(mission.id, progress("role_loaded", `Role loaded: ${role.title}`));
 
       // 2. Applicants (cursor-checkpointed) ---------------------------------
       const applicants = checkpoint.applicants ?? [];
@@ -300,14 +300,14 @@ export class MissionService {
         if (!page.pagination.has_more) {
           checkpoint.applicantsComplete = true;
         } else if (!page.pagination.next_cursor) {
-          this.saveCheckpoint(mission.id, checkpoint);
+          await this.saveCheckpoint(mission.id, checkpoint);
           throw new MissionError("pagination_error", "Vaultio pagination did not return a cursor.");
         } else if (applicants.length >= this.config.screening.maxApplicants) {
           checkpoint.truncated = true;
           checkpoint.applicantsComplete = true;
         }
-        this.saveCheckpoint(mission.id, checkpoint);
-        this.updateProgress(mission.id, progress(
+        await this.saveCheckpoint(mission.id, checkpoint);
+        await this.updateProgress(mission.id, progress(
           "fetching_applicants",
           `Retrieved ${applicants.length} applicant${applicants.length === 1 ? "" : "s"}`,
           applicants.length,
@@ -316,7 +316,7 @@ export class MissionService {
         if (checkpoint.applicantsComplete) break;
       }
       checkpoint.applicants = applicants.slice(0, this.config.screening.maxApplicants);
-      this.saveCheckpoint(mission.id, checkpoint);
+      await this.saveCheckpoint(mission.id, checkpoint);
 
       // 3. Candidate profiles + evidence ------------------------------------
       const total = checkpoint.applicants.length;
@@ -353,9 +353,9 @@ export class MissionService {
               error: "candidate_not_found",
             };
           } else if (error instanceof VaultioApiError && error.status === 401) {
-            const integration = this.integrations.row(mission.organization_id);
+            const integration = await this.integrations.row(mission.organization_id);
             if (integration) {
-              this.integrations.markReauthorizationRequired(
+              await this.integrations.markReauthorizationRequired(
                 integration.id,
                 "invalid_credentials",
                 "Vaultio rejected the stored API key during the mission.",
@@ -369,8 +369,8 @@ export class MissionService {
           }
         }
         done += 1;
-        this.saveCheckpoint(mission.id, checkpoint);
-        this.updateProgress(mission.id, progress(
+        await this.saveCheckpoint(mission.id, checkpoint);
+        await this.updateProgress(mission.id, progress(
           "reviewing_candidates",
           `Reviewed ${done} of ${total} applicant${total === 1 ? "" : "s"}`,
           done,
@@ -379,7 +379,7 @@ export class MissionService {
       }
 
       // 4. Evaluate ---------------------------------------------------------
-      this.updateProgress(mission.id, progress("evaluating", "Matching evidence to role requirements", done, total));
+      await this.updateProgress(mission.id, progress("evaluating", "Matching evidence to role requirements", done, total));
       const snapshots = Object.values(checkpoint.results!);
       const candidates: Parameters<typeof evaluateScreening>[0]["candidates"] = [];
       const unreviewed: Array<{ candidate_id: string; reason: string }> = [];
@@ -432,31 +432,31 @@ export class MissionService {
       evaluation.summary.sources.model = narrative.model;
 
       // 5. Persist the report, then mark the mission complete ---------------
-      const reportId = this.persistReport(mission, role, evaluation, checkpoint);
-      this.completeMission(mission, role, reportId, evaluation.summary, narrative.narrative);
+      const reportId = await this.persistReport(mission, role, evaluation, checkpoint);
+      await this.completeMission(mission, role, reportId, evaluation.summary, narrative.narrative);
     } catch (error) {
       const classification = this.classify(error);
       if (classification.kind === "retry") {
         const checkpoint = parseJson<MissionCheckpoint>(
-          this.db.get<{ checkpoint: string }>(`SELECT checkpoint FROM missions WHERE id = ?`, mission.id)?.checkpoint ?? "{}",
+          (await this.db.get<{ checkpoint: string }>(`SELECT checkpoint FROM missions WHERE id = ?`, mission.id))?.checkpoint ?? "{}",
           {},
         );
         const total = checkpoint.applicants?.length ?? null;
         const done = Object.keys(checkpoint.results ?? {}).length;
-        this.db.run(
+        await this.db.run(
           `UPDATE missions SET status = 'queued', progress = ?, error = ?, updated_at = ? WHERE id = ?`,
           JSON.stringify(progress("retrying", "Temporary Vaultio problem — retrying automatically", done, total)),
           JSON.stringify({ ...classification, retryable: true }),
           nowIso(),
           mission.id,
         );
-        this.ledger(mission.organization_id, mission.id, "system", null, "mission.retry_scheduled", "mission", mission.id, "queued", {
+        await this.ledger(mission.organization_id, mission.id, "system", null, "mission.retry_scheduled", "mission", mission.id, "queued", {
           code: classification.code,
         });
         throw error;
       }
       const status: MissionStatus = classification.kind === "blocked" ? "blocked" : "failed";
-      this.db.run(
+      await this.db.run(
         `UPDATE missions SET status = ?, progress = ?, error = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
         status,
         JSON.stringify(progress(status, status === "blocked" ? "Blocked — human action needed" : "Mission failed", 0, null)),
@@ -465,18 +465,18 @@ export class MissionService {
         nowIso(),
         mission.id,
       );
-      this.ledger(mission.organization_id, mission.id, "system", null, "mission.failed", "mission", mission.id, status, {
+      await this.ledger(mission.organization_id, mission.id, "system", null, "mission.failed", "mission", mission.id, status, {
         code: classification.code,
         message: classification.message,
       });
     }
   }
 
-  failRetryExhausted(missionId: string, error: unknown): void {
-    const mission = this.db.get<MissionRow>(`SELECT * FROM missions WHERE id = ?`, missionId);
+  async failRetryExhausted(missionId: string, error: unknown): Promise<void> {
+    const mission = await this.db.get<MissionRow>(`SELECT * FROM missions WHERE id = ?`, missionId);
     if (!mission || ["completed", "cancelled"].includes(mission.status)) return;
     const message = error instanceof Error ? error.message : "Vaultio did not respond successfully.";
-    this.db.run(
+    await this.db.run(
       `UPDATE missions SET status = 'failed', progress = ?, error = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
       JSON.stringify(progress("failed", "Retries exhausted — the mission is not complete")),
       JSON.stringify({
@@ -489,8 +489,8 @@ export class MissionService {
       nowIso(),
       mission.id,
     );
-    this.ledger(mission.organization_id, mission.id, "system", null, "mission.retry_exhausted", "mission", mission.id, "failed", {});
-    this.activityLog?.record({
+    await this.ledger(mission.organization_id, mission.id, "system", null, "mission.retry_exhausted", "mission", mission.id, "failed", {});
+    await this.activityLog?.record({
       organizationId: mission.organization_id,
       userId: null,
       kind: "mission.failed",
@@ -501,8 +501,8 @@ export class MissionService {
     });
   }
 
-  resume(organizationId: string, missionId: string, userId: string): MissionView {
-    const mission = this.db.get<MissionRow>(
+  async resume(organizationId: string, missionId: string, userId: string): Promise<MissionView> {
+    const mission = await this.db.get<MissionRow>(
       `SELECT * FROM missions WHERE id = ? AND organization_id = ?`,
       missionId,
       organizationId,
@@ -511,16 +511,16 @@ export class MissionService {
     if (!["queued", "blocked", "failed"].includes(mission.status)) {
       throw new MissionError("mission_not_resumable", "Only queued, blocked or failed missions can be resumed.", 409);
     }
-    this.integrations.clientFor(organizationId);
+    await this.integrations.clientFor(organizationId);
     const timestamp = nowIso();
-    this.db.transaction(() => {
-      this.db.run(
+    await this.db.transaction(async () => {
+      await this.db.run(
         `UPDATE missions SET status = 'queued', error = NULL, finished_at = NULL, progress = ?, updated_at = ? WHERE id = ?`,
         JSON.stringify(progress("queued", "Resuming from the saved checkpoint")),
         timestamp,
         missionId,
       );
-      enqueueEvent(this.db, {
+      await enqueueEvent(this.db, {
         organizationId,
         aggregateType: "mission",
         aggregateId: missionId,
@@ -529,15 +529,15 @@ export class MissionService {
         dedupeKey: `mission:${missionId}:resume:${newId()}`,
         maxAttempts: this.config.worker.maxAttempts,
       });
-      this.ledger(organizationId, missionId, "user", userId, "mission.resumed", "mission", missionId, "queued", {
+      await this.ledger(organizationId, missionId, "user", userId, "mission.resumed", "mission", missionId, "queued", {
         previous_status: mission.status,
       });
     });
-    return this.get(organizationId, missionId)!;
+    return (await this.get(organizationId, missionId))!;
   }
 
-  cancel(organizationId: string, missionId: string, userId: string): MissionView {
-    const mission = this.db.get<MissionRow>(
+  async cancel(organizationId: string, missionId: string, userId: string): Promise<MissionView> {
+    const mission = await this.db.get<MissionRow>(
       `SELECT * FROM missions WHERE id = ? AND organization_id = ?`,
       missionId,
       organizationId,
@@ -546,16 +546,16 @@ export class MissionService {
     if (["completed", "cancelled"].includes(mission.status)) {
       throw new MissionError("mission_not_cancellable", "This mission has already finished.", 409);
     }
-    this.db.transaction(() => {
-      this.db.run(
+    await this.db.transaction(async () => {
+      await this.db.run(
         `UPDATE missions SET status = 'cancelled', progress = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
         JSON.stringify(progress("cancelled", "Cancelled by a recruiter")),
         nowIso(),
         nowIso(),
         missionId,
       );
-      this.ledger(organizationId, missionId, "user", userId, "mission.cancelled", "mission", missionId, "cancelled", {});
-      this.activityLog?.record({
+      await this.ledger(organizationId, missionId, "user", userId, "mission.cancelled", "mission", missionId, "cancelled", {});
+      await this.activityLog?.record({
         organizationId,
         userId,
         kind: "mission.cancelled",
@@ -565,29 +565,29 @@ export class MissionService {
         refs: { mission_id: missionId },
       });
     });
-    return this.get(organizationId, missionId)!;
+    return (await this.get(organizationId, missionId))!;
   }
 
   // -------------------------------------------------------------------------
-  private persistReport(
+  private async persistReport(
     mission: MissionRow,
     role: VaultioRole,
     evaluation: EvaluatorOutput,
     checkpoint: MissionCheckpoint,
-  ): string {
+  ): Promise<string> {
     const reportId = newId();
     const timestamp = nowIso();
-    this.db.transaction(() => {
-      const existing = this.db.get<{ id: string }>(
+    await this.db.transaction(async () => {
+      const existing = await this.db.get<{ id: string }>(
         `SELECT id FROM screening_reports WHERE mission_id = ?`,
         mission.id,
       );
       if (existing) {
-        this.db.run(`DELETE FROM screening_findings WHERE report_id = ?`, existing.id);
-        this.db.run(`DELETE FROM screening_reports WHERE id = ?`, existing.id);
+        await this.db.run(`DELETE FROM screening_findings WHERE report_id = ?`, existing.id);
+        await this.db.run(`DELETE FROM screening_reports WHERE id = ?`, existing.id);
       }
-      this.db.run(`DELETE FROM candidate_refs WHERE mission_id = ?`, mission.id);
-      this.db.run(
+      await this.db.run(`DELETE FROM candidate_refs WHERE mission_id = ?`, mission.id);
+      await this.db.run(
         `INSERT INTO screening_reports (id, mission_id, organization_id, external_role_id, criteria, summary, methodology_version, generated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         reportId,
@@ -600,7 +600,7 @@ export class MissionService {
         timestamp,
       );
       for (const finding of evaluation.findings) {
-        this.db.run(
+        await this.db.run(
           `INSERT INTO screening_findings (id, report_id, organization_id, external_candidate_id, candidate_name, evidence_status,
              strengths, gaps, evidence_refs, skills, profile_summary, assessment_attempts, confidence, confidence_label, human_review_required,
              review_priority, priority_explanation, uncertainty_notes, untrusted_content_flags, suggested_next_step, created_at)
@@ -628,7 +628,7 @@ export class MissionService {
           timestamp,
         );
         const snapshot = checkpoint.results?.[finding.candidate_id];
-        this.db.run(
+        await this.db.run(
           `INSERT INTO candidate_refs (id, organization_id, mission_id, provider, external_candidate_id, external_role_id,
              display_name, evidence_snapshot, source_updated_at, retrieved_at)
            VALUES (?, ?, ?, 'vaultio', ?, ?, ?, ?, ?, ?)`,
@@ -652,7 +652,7 @@ export class MissionService {
           timestamp,
         );
       }
-      this.ledger(mission.organization_id, mission.id, "agent", null, "report.created", "report", reportId, "succeeded", {
+      await this.ledger(mission.organization_id, mission.id, "agent", null, "report.created", "report", reportId, "succeeded", {
         reviewed: evaluation.findings.length,
         label_counts: evaluation.summary.label_counts,
       });
@@ -660,18 +660,18 @@ export class MissionService {
     return reportId;
   }
 
-  private completeMission(
+  private async completeMission(
     mission: MissionRow,
     role: VaultioRole,
     reportId: string,
     summary: EvaluatorOutput["summary"],
     narrative: string,
-  ): void {
-    const current = this.db.get<{ status: MissionStatus }>(`SELECT status FROM missions WHERE id = ?`, mission.id);
+  ): Promise<void> {
+    const current = await this.db.get<{ status: MissionStatus }>(`SELECT status FROM missions WHERE id = ?`, mission.id);
     if (current?.status === "cancelled") return;
     const timestamp = nowIso();
-    this.db.transaction(() => {
-      this.db.run(
+    await this.db.transaction(async () => {
+      await this.db.run(
         `UPDATE missions SET status = 'completed', result = ?, error = NULL, progress = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
         JSON.stringify({ report_id: reportId, reviewed: summary.reviewed, label_counts: summary.label_counts }),
         JSON.stringify(progress("completed", "Report ready for human review", summary.reviewed, summary.reviewed)),
@@ -679,11 +679,11 @@ export class MissionService {
         timestamp,
         mission.id,
       );
-      this.ledger(mission.organization_id, mission.id, "agent", null, "mission.completed", "mission", mission.id, "completed", {
+      await this.ledger(mission.organization_id, mission.id, "agent", null, "mission.completed", "mission", mission.id, "completed", {
         report_id: reportId,
         reviewed: summary.reviewed,
       });
-      this.activityLog?.record({
+      await this.activityLog?.record({
         organizationId: mission.organization_id,
         userId: null,
         kind: "mission.completed",
@@ -701,7 +701,7 @@ export class MissionService {
             : null,
           "Every finding is evidence-labelled for human review. Xeera has not rejected or contacted anyone.",
         ].filter(Boolean).join("\n\n");
-        this.db.run(
+        await this.db.run(
           `INSERT INTO messages (id, conversation_id, role, content, metadata, dedupe_key, created_at)
            VALUES (?, ?, 'assistant', ?, ?, ?, ?)
            ON CONFLICT(dedupe_key) DO NOTHING`,
@@ -718,13 +718,13 @@ export class MissionService {
           `mission:${mission.id}:completed`,
           timestamp,
         );
-        this.db.run(`UPDATE conversations SET updated_at = ? WHERE id = ?`, timestamp, mission.conversation_id);
+        await this.db.run(`UPDATE conversations SET updated_at = ? WHERE id = ?`, timestamp, mission.conversation_id);
       }
     });
   }
 
-  private saveCheckpoint(missionId: string, checkpoint: MissionCheckpoint): void {
-    this.db.run(
+  private async saveCheckpoint(missionId: string, checkpoint: MissionCheckpoint): Promise<void> {
+    await this.db.run(
       `UPDATE missions SET checkpoint = ?, updated_at = ? WHERE id = ?`,
       JSON.stringify(checkpoint),
       nowIso(),
@@ -732,8 +732,8 @@ export class MissionService {
     );
   }
 
-  private updateProgress(missionId: string, value: MissionProgress): void {
-    this.db.run(`UPDATE missions SET progress = ?, updated_at = ? WHERE id = ?`, JSON.stringify(value), nowIso(), missionId);
+  private async updateProgress(missionId: string, value: MissionProgress): Promise<void> {
+    await this.db.run(`UPDATE missions SET progress = ?, updated_at = ? WHERE id = ?`, JSON.stringify(value), nowIso(), missionId);
   }
 
   private classify(error: unknown): FailureClassification {
@@ -802,8 +802,8 @@ export class MissionService {
     };
   }
 
-  private view(row: MissionRow): MissionView {
-    const report = this.db.get<{ id: string }>(
+  private async view(row: MissionRow): Promise<MissionView> {
+    const report = await this.db.get<{ id: string }>(
       `SELECT id FROM screening_reports WHERE mission_id = ? AND organization_id = ?`,
       row.id,
       row.organization_id,
@@ -828,7 +828,7 @@ export class MissionService {
     };
   }
 
-  private ledger(
+  private async ledger(
     organizationId: string,
     missionId: string | null,
     actorType: "user" | "agent" | "system" | "integration",
@@ -838,8 +838,8 @@ export class MissionService {
     targetId: string,
     status: string,
     evidence: Record<string, unknown>,
-  ): void {
-    this.db.run(
+  ): Promise<void> {
+    await this.db.run(
       `INSERT INTO action_ledger (id, organization_id, mission_id, actor_type, actor_id, action, target_type, target_id, status, explanation, evidence, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
       newId(),

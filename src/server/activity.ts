@@ -47,11 +47,11 @@ function toEvent(row: ActivityRow): ActivityEvent {
 export class ActivityLog {
   constructor(private readonly db: XeeraDb) {}
 
-  record(input: ActivityInput): ActivityEvent {
+  async record(input: ActivityInput): Promise<ActivityEvent> {
     const id = newId();
     const createdAt = nowIso();
     const status = input.status ?? "info";
-    this.db.run(
+    await this.db.run(
       `INSERT INTO activity_events (id, organization_id, user_id, kind, title, detail, status, refs, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
@@ -77,18 +77,18 @@ export class ActivityLog {
     };
   }
 
-  list(organizationId: string, limit = 50): ActivityEvent[] {
+  async list(organizationId: string, limit = 50): Promise<ActivityEvent[]> {
     const bounded = Math.min(200, Math.max(1, Math.floor(limit)));
-    return this.db
-      .all<ActivityRow>(
-        `SELECT * FROM activity_events WHERE organization_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`,
-        organizationId,
-        bounded,
-      )
-      .map(toEvent);
+    const rows = await this.db.all<ActivityRow>(
+      `SELECT * FROM activity_events WHERE organization_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      organizationId,
+      bounded,
+    );
+    return rows.map(toEvent);
   }
 
-  count(organizationId: string): number {
-    return this.db.get<{ count: number }>(`SELECT COUNT(*) AS count FROM activity_events WHERE organization_id = ?`, organizationId)?.count ?? 0;
+  async count(organizationId: string): Promise<number> {
+    const row = await this.db.get<{ count: number }>(`SELECT COUNT(*) AS count FROM activity_events WHERE organization_id = ?`, organizationId);
+    return row?.count ?? 0;
   }
 }

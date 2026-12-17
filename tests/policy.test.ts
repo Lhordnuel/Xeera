@@ -162,7 +162,7 @@ describe("audited ToolExecutor", () => {
   it("executes reads, records durable tool_execution rows and ledger receipts", async () => {
     env = await createTestEnv();
     await connectVaultio(env);
-    const { client, scopes } = env.services.integrations.clientFor(ACME_ORG_ID);
+    const { client, scopes } = await env.services.integrations.clientFor(ACME_ORG_ID);
     const executor = new ToolExecutor(env.services.db, {
       organizationId: ACME_ORG_ID,
       missionId: null,
@@ -177,14 +177,14 @@ describe("audited ToolExecutor", () => {
     });
     expect(result.data).toHaveLength(2);
 
-    const execution = env.services.db.get<any>(`SELECT * FROM tool_executions WHERE idempotency_key = ?`, "test:roles:1");
+    const execution = await env.services.db.get<any>(`SELECT * FROM tool_executions WHERE idempotency_key = ?`, "test:roles:1");
     expect(execution.status).toBe("succeeded");
     expect(execution.tool_name).toBe("vaultio.list_roles");
     expect(execution.attempt_count).toBe(1);
     expect(execution.organization_id).toBe(ACME_ORG_ID);
     expect(JSON.parse(execution.result)).toMatchObject({ kind: "page", count: 2, has_more: false });
 
-    const ledger = env.services.db.all<any>(`SELECT * FROM action_ledger WHERE mission_id IS NULL ORDER BY rowid ASC`);
+    const ledger = await env.services.db.all<any>(`SELECT * FROM action_ledger WHERE mission_id IS NULL ORDER BY rowid ASC`);
     expect(ledger.map((row) => row.action)).toEqual([
       "integration.connected",
       "tool_call",
@@ -201,7 +201,7 @@ describe("audited ToolExecutor", () => {
   it("refuses idempotency-key reuse with different input before touching Vaultio", async () => {
     env = await createTestEnv();
     await connectVaultio(env);
-    const { client, scopes } = env.services.integrations.clientFor(ACME_ORG_ID);
+    const { client, scopes } = await env.services.integrations.clientFor(ACME_ORG_ID);
     const executor = new ToolExecutor(env.services.db, {
       organizationId: ACME_ORG_ID,
       missionId: null,
@@ -223,7 +223,7 @@ describe("audited ToolExecutor", () => {
   it("records blocked tool calls without calling the provider", async () => {
     env = await createTestEnv();
     await connectVaultio(env);
-    const { client } = env.services.integrations.clientFor(ACME_ORG_ID);
+    const { client } = await env.services.integrations.clientFor(ACME_ORG_ID);
     const executor = new ToolExecutor(env.services.db, {
       organizationId: ACME_ORG_ID,
       missionId: null,
@@ -247,10 +247,10 @@ describe("audited ToolExecutor", () => {
     ).rejects.toMatchObject({ code: "missing_scope", decision: "deny" });
     expect(env.fake.requests.length).toBe(before);
 
-    const rows = env.services.db.all<any>(`SELECT * FROM tool_executions ORDER BY started_at ASC, rowid ASC`);
+    const rows = await env.services.db.all<any>(`SELECT * FROM tool_executions ORDER BY started_at ASC, rowid ASC`);
     expect(rows.map((row) => row.status)).toEqual(["blocked", "blocked", "blocked"]);
     expect(rows.every((row) => row.attempt_count === 1)).toBe(true);
-    const blockedLedger = env.services.db.all<any>(`SELECT * FROM action_ledger WHERE action = 'tool_call_blocked'`);
+    const blockedLedger = await env.services.db.all<any>(`SELECT * FROM action_ledger WHERE action = 'tool_call_blocked'`);
     expect(blockedLedger).toHaveLength(3);
     expect(blockedLedger.every((entry) => entry.status === "denied")).toBe(true);
   });
@@ -258,7 +258,7 @@ describe("audited ToolExecutor", () => {
   it("blocks an unapproved write even when the key has the write scope (no automatic approval)", async () => {
     env = await createTestEnv();
     await connectVaultio(env);
-    const { client, scopes } = env.services.integrations.clientFor(ACME_ORG_ID);
+    const { client, scopes } = await env.services.integrations.clientFor(ACME_ORG_ID);
     const executor = new ToolExecutor(env.services.db, {
       organizationId: ACME_ORG_ID,
       missionId: null,
@@ -280,7 +280,7 @@ describe("audited ToolExecutor", () => {
     expect(caught).toBeInstanceOf(PolicyError);
     expect(caught).toMatchObject({ code: "approval_required", decision: "requires_approval" });
     expect(env.fake.requests.length).toBe(before);
-    const row = env.services.db.get<any>(`SELECT * FROM tool_executions WHERE idempotency_key = 'test:invite:unapproved'`);
+    const row = await env.services.db.get<any>(`SELECT * FROM tool_executions WHERE idempotency_key = 'test:invite:unapproved'`);
     expect(row.status).toBe("blocked");
     expect(tools["vaultio.create_invitation"].inputSchema.safeParse({ role_id: ROLE_UUID }).success).toBe(false);
   });

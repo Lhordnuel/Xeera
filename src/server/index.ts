@@ -2,7 +2,7 @@ import { serve } from "@hono/node-server";
 import { createApp } from "./app";
 import { createServices } from "./context";
 
-const services = createServices();
+const services = await createServices();
 const app = createApp(services);
 const { config } = services;
 
@@ -19,8 +19,8 @@ function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   services.worker.stop();
-  server.close(() => {
-    services.dispose();
+  server.close(async () => {
+    await services.dispose();
     process.exit(0);
   });
   setTimeout(() => process.exit(0), 3_000).unref();

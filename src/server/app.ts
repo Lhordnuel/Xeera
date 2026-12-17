@@ -182,7 +182,7 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     const limited = enforceRateLimit(c, `auth:${clientKey(c)}`, AUTH_RATE_LIMIT);
     if (limited) return limited;
     const body = await readJson(c);
-    const result = login(db, body, config.sessionTtlDays);
+    const result = await login(db, body, config.sessionTtlDays);
     setSessionCookie(c, result.token, config);
     return c.json({ data: sessionPayload(result.session) });
   });
@@ -191,7 +191,7 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     const limited = enforceRateLimit(c, `auth:${clientKey(c)}`, AUTH_RATE_LIMIT);
     if (limited) return limited;
     const body = await readJson(c);
-    const result = register(db, body, config.sessionTtlDays);
+    const result = await register(db, body, config.sessionTtlDays);
     setSessionCookie(c, result.token, config);
     return c.json({ data: sessionPayload(result.session) }, 201);
   });
@@ -223,7 +223,7 @@ export function createApp(services: AppServices): Hono<AppEnv> {
       return next();
     }
     const token = getCookie(c, SESSION_COOKIE);
-    const auth = readSession(db, token);
+    const auth = await readSession(db, token);
     if (!auth) {
       deleteCookie(c, SESSION_COOKIE, { path: "/" });
       return c.json({ error: { code: "unauthorized", message: "Sign in to continue." } }, 401);
@@ -232,13 +232,13 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     return next();
   });
 
-  app.get("/api/session", (c) => {
+  app.get("/api/session", async (c) => {
     const auth = c.get("auth");
     return c.json({ data: sessionPayload(auth) });
   });
 
-  app.post("/api/auth/logout", (c) => {
-    logout(db, c.get("auth").sessionId);
+  app.post("/api/auth/logout", async (c) => {
+    await logout(db, c.get("auth").sessionId);
     deleteCookie(c, SESSION_COOKIE, { path: "/" });
     return c.json({ data: { ok: true } });
   });
@@ -246,8 +246,8 @@ export function createApp(services: AppServices): Hono<AppEnv> {
   app.patch("/api/auth/profile", async (c) => {
     const auth = c.get("auth");
     const body = await readJson(c);
-    const displayName = updateDisplayName(db, auth.user.id, body.display_name);
-    services.activity.record({
+    const displayName = await updateDisplayName(db, auth.user.id, body.display_name);
+    await services.activity.record({
       organizationId: auth.organization.id,
       userId: auth.user.id,
       kind: "account.profile_updated",
@@ -260,11 +260,11 @@ export function createApp(services: AppServices): Hono<AppEnv> {
   app.post("/api/auth/password", async (c) => {
     const auth = c.get("auth");
     const body = await readJson(c);
-    changePassword(db, auth.user.id, auth.sessionId, {
+    await changePassword(db, auth.user.id, auth.sessionId, {
       current_password: body.current_password,
       new_password: body.new_password,
     });
-    services.activity.record({
+    await services.activity.record({
       organizationId: auth.organization.id,
       userId: auth.user.id,
       kind: "account.password_changed",
@@ -278,16 +278,16 @@ export function createApp(services: AppServices): Hono<AppEnv> {
   app.post("/api/session/organization", async (c) => {
     const auth = c.get("auth");
     const body = await readJson(c);
-    const updated = switchOrganization(db, auth, body.organization_id);
+    const updated = await switchOrganization(db, auth, body.organization_id);
     return c.json({ data: sessionPayload(updated) });
   });
 
   // ---------------------------------------------------------------------------
   // Vaultio connection (company + talent workspaces)
   // ---------------------------------------------------------------------------
-  app.get("/api/integrations/vaultio", (c) => {
+  app.get("/api/integrations/vaultio", async (c) => {
     const orgId = c.get("auth").organization.id;
-    return c.json({ data: services.integrations.get(orgId) });
+    return c.json({ data: await services.integrations.get(orgId) });
   });
 
   app.post("/api/integrations/vaultio/connect", async (c) => {
@@ -305,7 +305,7 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     const limited = enforceRateLimit(c, `oauth:${auth.user.id}`, OAUTH_RATE_LIMIT);
     if (limited) return limited;
     const body: Record<string, unknown> = await readJson(c).catch(() => ({}));
-    const result = services.integrations.startOAuth(auth.organization.id, auth.user.id, body);
+    const result = await services.integrations.startOAuth(auth.organization.id, auth.user.id, body);
     return c.json({ data: result });
   });
 
@@ -315,9 +315,9 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     return c.json({ data: view });
   });
 
-  app.delete("/api/integrations/vaultio", (c) => {
+  app.delete("/api/integrations/vaultio", async (c) => {
     const auth = c.get("auth");
-    const view = services.integrations.revoke(auth.organization.id, auth.user.id);
+    const view = await services.integrations.revoke(auth.organization.id, auth.user.id);
     return c.json({ data: view });
   });
 
@@ -326,7 +326,7 @@ export function createApp(services: AppServices): Hono<AppEnv> {
   app.get("/api/integrations/vaultio/roles", async (c) => {
     const auth = requireCompany(c);
     const orgId = auth.organization.id;
-    const { client, scopes, row } = services.integrations.clientFor(orgId);
+    const { client, scopes, row } = await services.integrations.clientFor(orgId);
     const executor = new ToolExecutor(db, {
       organizationId: orgId,
       missionId: null,
@@ -343,7 +343,7 @@ export function createApp(services: AppServices): Hono<AppEnv> {
       return c.json({ data: page.data, pagination: page.pagination });
     } catch (error) {
       if (error instanceof VaultioApiError && error.status === 401) {
-        services.integrations.markReauthorizationRequired(row.id, "invalid_credentials", error.message);
+        await services.integrations.markReauthorizationRequired(row.id, "invalid_credentials", error.message);
         throw new IntegrationError("reauthorization_required", "Vaultio rejected the connected key. Reconnect to continue.", 409);
       }
       if (error instanceof VaultioApiError && error.status === 403) {
@@ -356,20 +356,20 @@ export function createApp(services: AppServices): Hono<AppEnv> {
   // ---------------------------------------------------------------------------
   // Conversations & chat
   // ---------------------------------------------------------------------------
-  app.get("/api/conversations", (c) => {
+  app.get("/api/conversations", async (c) => {
     const auth = c.get("auth");
-    return c.json({ data: services.chat.listConversations(auth.organization.id, auth.user.id) });
+    return c.json({ data: await services.chat.listConversations(auth.organization.id, auth.user.id) });
   });
 
   app.post("/api/conversations", async (c) => {
     const auth = c.get("auth");
     const body = await readJson(c);
-    return c.json({ data: services.chat.createConversation(auth.organization.id, auth.user.id, body.title) }, 201);
+    return c.json({ data: await services.chat.createConversation(auth.organization.id, auth.user.id, body.title) }, 201);
   });
 
-  app.get("/api/conversations/:id", (c) => {
+  app.get("/api/conversations/:id", async (c) => {
     const auth = c.get("auth");
-    const detail = services.chat.getConversation(auth.organization.id, auth.user.id, c.req.param("id"));
+    const detail = await services.chat.getConversation(auth.organization.id, auth.user.id, c.req.param("id"));
     return c.json({ data: detail });
   });
 
@@ -385,9 +385,9 @@ export function createApp(services: AppServices): Hono<AppEnv> {
   // ---------------------------------------------------------------------------
   // Missions (company workspaces)
   // ---------------------------------------------------------------------------
-  app.get("/api/missions", (c) => {
+  app.get("/api/missions", async (c) => {
     const auth = c.get("auth");
-    const list = services.missions.list(auth.organization.id, c.req.query("conversation_id") ?? null);
+    const list = await services.missions.list(auth.organization.id, c.req.query("conversation_id") ?? null);
     return c.json({ data: list });
   });
 
@@ -398,7 +398,7 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     const roleId = typeof body.role_id === "string" ? body.role_id : "";
     const conversationId = typeof body.conversation_id === "string" && body.conversation_id ? body.conversation_id : null;
     if (conversationId) {
-      const owned = db.get<{ id: string }>(
+      const owned = await db.get<{ id: string }>(
         `SELECT id FROM conversations WHERE id = ? AND organization_id = ? AND user_id = ?`,
         conversationId,
         orgId,
@@ -407,7 +407,7 @@ export function createApp(services: AppServices): Hono<AppEnv> {
       if (!owned) throw new HttpError(404, "not_found", "Conversation not found.");
     }
     const idempotencyKey = c.req.header("idempotency-key") ?? null;
-    const mission = services.missions.create({
+    const mission = await services.missions.create({
       organizationId: orgId,
       userId: auth.user.id,
       roleId,
@@ -417,40 +417,40 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     return c.json({ data: mission }, 201);
   });
 
-  app.get("/api/missions/:id", (c) => {
+  app.get("/api/missions/:id", async (c) => {
     const auth = c.get("auth");
     const orgId = auth.organization.id;
-    const detail = services.missions.detail(orgId, c.req.param("id"));
+    const detail = await services.missions.detail(orgId, c.req.param("id"));
     if (!detail) throw new HttpError(404, "not_found", "Mission not found.");
-    const approvals = services.approvals.list(orgId).filter((approval) => approval.mission_id === detail.mission.id);
+    const approvals = (await services.approvals.list(orgId)).filter((approval) => approval.mission_id === detail.mission.id);
     return c.json({ data: { ...detail, approvals } });
   });
 
-  app.post("/api/missions/:id/resume", (c) => {
+  app.post("/api/missions/:id/resume", async (c) => {
     const auth = c.get("auth");
-    const mission = services.missions.resume(auth.organization.id, c.req.param("id"), auth.user.id);
+    const mission = await services.missions.resume(auth.organization.id, c.req.param("id"), auth.user.id);
     return c.json({ data: mission });
   });
 
-  app.post("/api/missions/:id/cancel", (c) => {
+  app.post("/api/missions/:id/cancel", async (c) => {
     const auth = c.get("auth");
-    const mission = services.missions.cancel(auth.organization.id, c.req.param("id"), auth.user.id);
+    const mission = await services.missions.cancel(auth.organization.id, c.req.param("id"), auth.user.id);
     return c.json({ data: mission });
   });
 
   app.post("/api/missions/:id/approvals", async (c) => {
     const auth = c.get("auth");
     const body = await readJson(c);
-    const approval = services.approvals.create(auth.organization.id, auth.user.id, c.req.param("id"), body);
+    const approval = await services.approvals.create(auth.organization.id, auth.user.id, c.req.param("id"), body);
     return c.json({ data: approval }, 201);
   });
 
-  app.get("/api/missions/:id/tool-executions", (c) => {
+  app.get("/api/missions/:id/tool-executions", async (c) => {
     const auth = c.get("auth");
     const orgId = auth.organization.id;
-    const mission = services.missions.get(orgId, c.req.param("id"));
+    const mission = await services.missions.get(orgId, c.req.param("id"));
     if (!mission) throw new HttpError(404, "not_found", "Mission not found.");
-    const rows = db.all<Record<string, any>>(
+    const rows = await db.all<Record<string, any>>(
       `SELECT * FROM tool_executions WHERE organization_id = ? AND mission_id = ? ORDER BY started_at ASC, rowid ASC LIMIT 500`,
       orgId,
       mission.id,
@@ -461,22 +461,22 @@ export function createApp(services: AppServices): Hono<AppEnv> {
   // ---------------------------------------------------------------------------
   // Approvals
   // ---------------------------------------------------------------------------
-  app.get("/api/approvals", (c) => {
+  app.get("/api/approvals", async (c) => {
     const auth = c.get("auth");
-    return c.json({ data: services.approvals.list(auth.organization.id, c.req.query("status") ?? null) });
+    return c.json({ data: await services.approvals.list(auth.organization.id, c.req.query("status") ?? null) });
   });
 
   app.post("/api/approvals/:id/approve", async (c) => {
     const auth = c.get("auth");
     const body = await readJson(c);
-    const approval = services.approvals.approve(auth.organization.id, auth.user.id, c.req.param("id"), body);
+    const approval = await services.approvals.approve(auth.organization.id, auth.user.id, c.req.param("id"), body);
     return c.json({ data: approval });
   });
 
   app.post("/api/approvals/:id/reject", async (c) => {
     const auth = c.get("auth");
     const body: Record<string, unknown> = await readJson(c).catch(() => ({}));
-    const approval = services.approvals.reject(
+    const approval = await services.approvals.reject(
       auth.organization.id,
       auth.user.id,
       c.req.param("id"),
@@ -485,30 +485,30 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     return c.json({ data: approval });
   });
 
-  app.post("/api/approvals/:id/retry", (c) => {
+  app.post("/api/approvals/:id/retry", async (c) => {
     const auth = c.get("auth");
-    const approval = services.approvals.retryExecution(auth.organization.id, auth.user.id, c.req.param("id"));
+    const approval = await services.approvals.retryExecution(auth.organization.id, auth.user.id, c.req.param("id"));
     return c.json({ data: approval });
   });
 
   // ---------------------------------------------------------------------------
   // Talent workspace: intake, verification report, job sourcing, research, pitch
   // ---------------------------------------------------------------------------
-  app.get("/api/talent/profile", (c) => {
+  app.get("/api/talent/profile", async (c) => {
     const auth = requireTalent(c);
-    return c.json({ data: services.talent.profileView(auth.organization.id, auth.user.id) });
+    return c.json({ data: await services.talent.profileView(auth.organization.id, auth.user.id) });
   });
 
   app.put("/api/talent/intake", async (c) => {
     const auth = requireTalent(c);
     const body = await readJson(c);
-    const view = services.talent.saveIntakeAnswer(auth.organization.id, auth.user.id, body.field, body.value);
+    const view = await services.talent.saveIntakeAnswer(auth.organization.id, auth.user.id, body.field, body.value);
     return c.json({ data: view });
   });
 
-  app.get("/api/talent/report", (c) => {
+  app.get("/api/talent/report", async (c) => {
     const auth = requireTalent(c);
-    return c.json({ data: services.talent.latestReport(auth.organization.id) });
+    return c.json({ data: await services.talent.latestReport(auth.organization.id) });
   });
 
   app.post("/api/talent/report", async (c) => {
@@ -517,9 +517,9 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     return c.json({ data: report });
   });
 
-  app.get("/api/talent/jobs", (c) => {
+  app.get("/api/talent/jobs", async (c) => {
     const auth = requireTalent(c);
-    return c.json({ data: services.talent.latestRun(auth.organization.id) });
+    return c.json({ data: await services.talent.latestRun(auth.organization.id) });
   });
 
   app.post("/api/talent/jobs/source", async (c) => {
@@ -528,19 +528,19 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     return c.json({ data: run });
   });
 
-  app.get("/api/talent/jobs/:id", (c) => {
+  app.get("/api/talent/jobs/:id", async (c) => {
     const auth = requireTalent(c);
-    return c.json({ data: services.talent.getJob(auth.organization.id, c.req.param("id")) });
+    return c.json({ data: await services.talent.getJob(auth.organization.id, c.req.param("id")) });
   });
 
-  app.get("/api/talent/research", (c) => {
+  app.get("/api/talent/research", async (c) => {
     const auth = requireTalent(c);
-    return c.json({ data: services.talent.listResearch(auth.organization.id) });
+    return c.json({ data: await services.talent.listResearch(auth.organization.id) });
   });
 
-  app.get("/api/talent/research/:id", (c) => {
+  app.get("/api/talent/research/:id", async (c) => {
     const auth = requireTalent(c);
-    return c.json({ data: services.talent.getResearch(auth.organization.id, c.req.param("id")) });
+    return c.json({ data: await services.talent.getResearch(auth.organization.id, c.req.param("id")) });
   });
 
   app.post("/api/talent/research", async (c) => {
@@ -553,14 +553,14 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     return c.json({ data: report }, 201);
   });
 
-  app.get("/api/talent/pitches", (c) => {
+  app.get("/api/talent/pitches", async (c) => {
     const auth = requireTalent(c);
-    return c.json({ data: services.talent.listPitches(auth.organization.id) });
+    return c.json({ data: await services.talent.listPitches(auth.organization.id) });
   });
 
-  app.get("/api/talent/pitches/:id", (c) => {
+  app.get("/api/talent/pitches/:id", async (c) => {
     const auth = requireTalent(c);
-    return c.json({ data: services.talent.getPitch(auth.organization.id, c.req.param("id")) });
+    return c.json({ data: await services.talent.getPitch(auth.organization.id, c.req.param("id")) });
   });
 
   app.post("/api/talent/pitches", async (c) => {
@@ -576,54 +576,54 @@ export function createApp(services: AppServices): Hono<AppEnv> {
   app.patch("/api/talent/pitches/:id", async (c) => {
     const auth = requireTalent(c);
     const body = await readJson(c);
-    const pitch = services.talent.updatePitch(auth.organization.id, auth.user.id, c.req.param("id"), body);
+    const pitch = await services.talent.updatePitch(auth.organization.id, auth.user.id, c.req.param("id"), body);
     return c.json({ data: pitch });
   });
 
-  app.post("/api/talent/pitches/:id/approve", (c) => {
+  app.post("/api/talent/pitches/:id/approve", async (c) => {
     const auth = requireTalent(c);
-    const pitch = services.talent.approvePitch(auth.organization.id, auth.user.id, c.req.param("id"));
+    const pitch = await services.talent.approvePitch(auth.organization.id, auth.user.id, c.req.param("id"));
     return c.json({ data: pitch });
   });
 
   app.post("/api/talent/pitches/:id/request-changes", async (c) => {
     const auth = requireTalent(c);
     const body = await readJson(c);
-    const pitch = services.talent.requestPitchChanges(auth.organization.id, auth.user.id, c.req.param("id"), body.feedback);
+    const pitch = await services.talent.requestPitchChanges(auth.organization.id, auth.user.id, c.req.param("id"), body.feedback);
     return c.json({ data: pitch });
   });
 
-  app.get("/api/talent/pitches/:id/export", (c) => {
+  app.get("/api/talent/pitches/:id/export", async (c) => {
     const auth = requireTalent(c);
-    const exported = services.talent.exportPitch(auth.organization.id, auth.user.id, c.req.param("id"), c.req.query("format") ?? "text");
+    const exported = await services.talent.exportPitch(auth.organization.id, auth.user.id, c.req.param("id"), c.req.query("format") ?? "text");
     return c.json({ data: exported });
   });
 
   // ---------------------------------------------------------------------------
   // Schedules, activity, and "Xeera's computer"
   // ---------------------------------------------------------------------------
-  app.get("/api/schedules", (c) => {
+  app.get("/api/schedules", async (c) => {
     const auth = c.get("auth");
-    return c.json({ data: services.schedules.list(auth.organization.id, auth.user.id) });
+    return c.json({ data: await services.schedules.list(auth.organization.id, auth.user.id) });
   });
 
   app.post("/api/schedules", async (c) => {
     const auth = c.get("auth");
     const body = await readJson(c);
-    const schedule = services.schedules.create(auth.organization.id, auth.user.id, body);
+    const schedule = await services.schedules.create(auth.organization.id, auth.user.id, body);
     return c.json({ data: schedule }, 201);
   });
 
   app.patch("/api/schedules/:id", async (c) => {
     const auth = c.get("auth");
     const body = await readJson(c);
-    const schedule = services.schedules.update(auth.organization.id, auth.user.id, c.req.param("id"), body);
+    const schedule = await services.schedules.update(auth.organization.id, auth.user.id, c.req.param("id"), body);
     return c.json({ data: schedule });
   });
 
-  app.delete("/api/schedules/:id", (c) => {
+  app.delete("/api/schedules/:id", async (c) => {
     const auth = c.get("auth");
-    return c.json({ data: services.schedules.delete(auth.organization.id, auth.user.id, c.req.param("id")) });
+    return c.json({ data: await services.schedules.delete(auth.organization.id, auth.user.id, c.req.param("id")) });
   });
 
   app.post("/api/schedules/:id/run", async (c) => {
@@ -632,29 +632,29 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     return c.json({ data: schedule });
   });
 
-  app.get("/api/activity", (c) => {
+  app.get("/api/activity", async (c) => {
     const auth = c.get("auth");
     const limitRaw = Number(c.req.query("limit") ?? 50);
     const limit = Number.isFinite(limitRaw) ? Math.min(200, Math.max(1, Math.floor(limitRaw))) : 50;
-    return c.json({ data: services.activity.list(auth.organization.id, limit) });
+    return c.json({ data: await services.activity.list(auth.organization.id, limit) });
   });
 
-  app.get("/api/computer", (c) => {
+  app.get("/api/computer", async (c) => {
     const auth = c.get("auth");
-    return c.json({ data: services.talent.getComputerSnapshot(auth.organization.id, auth.accountType) });
+    return c.json({ data: await services.talent.getComputerSnapshot(auth.organization.id, auth.accountType) });
   });
 
   // ---------------------------------------------------------------------------
   // Audit ledger
   // ---------------------------------------------------------------------------
-  app.get("/api/ledger", (c) => {
+  app.get("/api/ledger", async (c) => {
     const auth = c.get("auth");
     const orgId = auth.organization.id;
     const missionId = c.req.query("mission_id") || null;
     const limitRaw = Number(c.req.query("limit") ?? 100);
     const limit = Number.isFinite(limitRaw) ? Math.min(200, Math.max(1, Math.floor(limitRaw))) : 100;
     const rows = missionId
-      ? db.all<Record<string, any>>(
+      ? await db.all<Record<string, any>>(
           `SELECT l.*, COALESCE(u.display_name, u.email) AS actor_name FROM action_ledger l
            LEFT JOIN users u ON u.id = l.actor_id
            WHERE l.organization_id = ? AND l.mission_id = ? ORDER BY l.created_at DESC, l.rowid DESC LIMIT ?`,
@@ -662,7 +662,7 @@ export function createApp(services: AppServices): Hono<AppEnv> {
           missionId,
           limit,
         )
-      : db.all<Record<string, any>>(
+      : await db.all<Record<string, any>>(
           `SELECT l.*, COALESCE(u.display_name, u.email) AS actor_name FROM action_ledger l
            LEFT JOIN users u ON u.id = l.actor_id
            WHERE l.organization_id = ? ORDER BY l.created_at DESC, l.rowid DESC LIMIT ?`,

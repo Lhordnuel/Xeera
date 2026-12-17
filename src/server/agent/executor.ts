@@ -82,7 +82,7 @@ export class ToolExecutor {
       approval: this.context.approval ?? null,
     });
 
-    const existing = this.db.get<ToolExecutionRow>(
+    const existing = await this.db.get<ToolExecutionRow>(
       `SELECT id, input_hash, status, attempt_count FROM tool_executions WHERE idempotency_key = ?`,
       options.idempotencyKey,
     );
@@ -98,9 +98,9 @@ export class ToolExecutor {
     if (decision.decision !== "allow") {
       const id = existing?.id ?? newId();
       const timestamp = nowIso();
-      this.db.transaction(() => {
+      await this.db.transaction(async () => {
         if (existing) {
-          this.db.run(
+          await this.db.run(
             `UPDATE tool_executions SET status = 'blocked', error = ?, attempt_count = attempt_count + 1, finished_at = ?, updated_at = ? WHERE id = ?`,
             JSON.stringify({ code: decision.code, message: decision.reason }),
             timestamp,
@@ -108,7 +108,7 @@ export class ToolExecutor {
             id,
           );
         } else {
-          this.db.run(
+          await this.db.run(
             `INSERT INTO tool_executions (id, organization_id, mission_id, tool_name, idempotency_key, input_hash, input, status, error, attempt_count, actor_type, actor_id, started_at, finished_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, 'blocked', ?, 1, 'agent', ?, ?, ?, ?)`,
             id,
@@ -125,23 +125,23 @@ export class ToolExecutor {
             timestamp,
           );
         }
-        this.ledger("tool_call_blocked", name, "denied", decision.reason, { code: decision.code });
+        await this.ledger("tool_call_blocked", name, "denied", decision.reason, { code: decision.code });
       });
       throw new PolicyError(decision);
     }
 
     const id = existing?.id ?? newId();
     const startedAt = nowIso();
-    this.db.transaction(() => {
+    await this.db.transaction(async () => {
       if (existing) {
-        this.db.run(
+        await this.db.run(
           `UPDATE tool_executions SET status = 'started', attempt_count = attempt_count + 1, error = NULL, started_at = ?, finished_at = NULL, updated_at = ? WHERE id = ?`,
           startedAt,
           startedAt,
           id,
         );
       } else {
-        this.db.run(
+        await this.db.run(
           `INSERT INTO tool_executions (id, organization_id, mission_id, tool_name, idempotency_key, input_hash, input, status, attempt_count, actor_type, actor_id, started_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, 'started', 1, 'agent', ?, ?, ?)`,
           id,
@@ -156,7 +156,7 @@ export class ToolExecutor {
           startedAt,
         );
       }
-      this.ledger("tool_call", name, "started", decision.reason, { idempotency_key: options.idempotencyKey });
+      await this.ledger("tool_call", name, "started", decision.reason, { idempotency_key: options.idempotencyKey });
     });
 
     try {
@@ -170,37 +170,37 @@ export class ToolExecutor {
           : undefined,
       });
       const finishedAt = nowIso();
-      this.db.transaction(() => {
-        this.db.run(
+      await this.db.transaction(async () => {
+        await this.db.run(
           `UPDATE tool_executions SET status = 'succeeded', result = ?, error = NULL, finished_at = ?, updated_at = ? WHERE id = ?`,
           JSON.stringify(summarizeResult(result)),
           finishedAt,
           finishedAt,
           id,
         );
-        this.ledger("tool_result", name, "succeeded", null, summarizeResult(result));
+        await this.ledger("tool_result", name, "succeeded", null, summarizeResult(result));
       });
       return result as T;
     } catch (error) {
       const finishedAt = nowIso();
       const code = (error as any)?.code ?? "tool_error";
       const message = error instanceof Error ? error.message : "Tool call failed";
-      this.db.transaction(() => {
-        this.db.run(
+      await this.db.transaction(async () => {
+        await this.db.run(
           `UPDATE tool_executions SET status = 'failed', error = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
           JSON.stringify({ code, message }),
           finishedAt,
           finishedAt,
           id,
         );
-        this.ledger("tool_result", name, "failed", message, { code });
+        await this.ledger("tool_result", name, "failed", message, { code });
       });
       throw error;
     }
   }
 
-  private ledger(action: string, targetId: string, status: string, explanation: string | null, evidence: Record<string, unknown>) {
-    this.db.run(
+  private async ledger(action: string, targetId: string, status: string, explanation: string | null, evidence: Record<string, unknown>): Promise<void> {
+    await this.db.run(
       `INSERT INTO action_ledger (id, organization_id, mission_id, actor_type, actor_id, action, target_type, target_id, status, explanation, evidence, created_at)
        VALUES (?, ?, ?, 'agent', ?, ?, 'tool', ?, ?, ?, ?, ?)`,
       newId(),

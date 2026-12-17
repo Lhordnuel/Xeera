@@ -391,9 +391,34 @@ export interface RunResult {
   lastInsertRowid: number;
 }
 
-export class XeeraDb {
+export type DbParam = string | number | null | boolean | undefined;
+
+/**
+ * Async database contract. Two drivers implement it:
+ * - `SqliteXeeraDb` (node:sqlite) for local development and the in-memory test harness;
+ * - `PostgresDb` (src/server/pgDb.ts, `pg`) for the hosted Supabase Postgres database.
+ */
+export interface XeeraDb {
+  readonly dialect: "sqlite" | "postgres";
+  run(sql: string, ...params: DbParam[]): Promise<RunResult>;
+  get<T = Record<string, unknown>>(sql: string, ...params: DbParam[]): Promise<T | undefined>;
+  all<T = Record<string, unknown>>(sql: string, ...params: DbParam[]): Promise<T[]>;
+  /** Run a function inside a transaction. Nested calls are flattened. */
+  transaction<T>(fn: () => T | Promise<T>): Promise<T>;
+  close(): Promise<void> | void;
+}
+
+function sqliteParam(value: DbParam): string | number | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "boolean") return value ? 1 : 0;
+  return value;
+}
+
+export class SqliteXeeraDb implements XeeraDb {
+  readonly dialect = "sqlite" as const;
   readonly sqlite: DatabaseSync;
   readonly filePath: string;
+  private txDepth = 0;
 
   constructor(filePath: string) {
     this.filePath = filePath;
@@ -417,25 +442,26 @@ export class XeeraDb {
     }
   }
 
-  run(sql: string, ...params: Array<string | number | null>): RunResult {
-    const result = this.sqlite.prepare(sql).run(...params);
+  async run(sql: string, ...params: DbParam[]): Promise<RunResult> {
+    const result = this.sqlite.prepare(sql).run(...params.map(sqliteParam));
     return { changes: Number(result.changes), lastInsertRowid: Number(result.lastInsertRowid) };
   }
 
-  get<T = Record<string, unknown>>(sql: string, ...params: Array<string | number | null>): T | undefined {
-    return this.sqlite.prepare(sql).get(...params) as T | undefined;
+  async get<T = Record<string, unknown>>(sql: string, ...params: DbParam[]): Promise<T | undefined> {
+    return this.sqlite.prepare(sql).get(...params.map(sqliteParam)) as T | undefined;
   }
 
-  all<T = Record<string, unknown>>(sql: string, ...params: Array<string | number | null>): T[] {
-    return this.sqlite.prepare(sql).all(...params) as T[];
+  async all<T = Record<string, unknown>>(sql: string, ...params: DbParam[]): Promise<T[]> {
+    return this.sqlite.prepare(sql).all(...params.map(sqliteParam)) as T[];
   }
 
   /** Run a function inside a write transaction. Nested calls are flattened. */
-  transaction<T>(fn: () => T): T {
-    if (this.sqlite.isTransaction) return fn();
+  async transaction<T>(fn: () => T | Promise<T>): Promise<T> {
+    if (this.txDepth > 0) return await fn();
     this.sqlite.exec("BEGIN IMMEDIATE");
+    this.txDepth += 1;
     try {
-      const result = fn();
+      const result = await fn();
       this.sqlite.exec("COMMIT");
       return result;
     } catch (error) {
@@ -445,6 +471,8 @@ export class XeeraDb {
         // ignore rollback failures
       }
       throw error;
+    } finally {
+      this.txDepth -= 1;
     }
   }
 
@@ -454,7 +482,10 @@ export class XeeraDb {
 }
 
 export function parseJson<T>(value: unknown, fallback: T): T {
-  if (typeof value !== "string" || value.length === 0) return fallback;
+  if (value === null || value === undefined) return fallback;
+  // Postgres jsonb columns arrive already parsed; SQLite stores JSON as text.
+  if (typeof value !== "string") return value as T;
+  if (value.length === 0) return fallback;
   try {
     return JSON.parse(value) as T;
   } catch {

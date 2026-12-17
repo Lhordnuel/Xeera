@@ -51,7 +51,7 @@ describe("preparing an assessment invitation", () => {
     const beforeReport = await prepareApproval(env, cookie, missionId);
     expect(beforeReport.status).toBe(409);
     expect(beforeReport.body.error.code).toBe("report_not_ready");
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM approvals`).count).toBe(0);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM approvals`))!.count).toBe(0);
 
     await drainWorker(env);
     const badCandidate = await prepareApproval(env, cookie, missionId, "not-a-uuid");
@@ -80,7 +80,7 @@ describe("preparing an assessment invitation", () => {
     expect(noInviteScope.status).toBe(409);
     expect(noInviteScope.body.error.code).toBe("missing_scope");
     expect(noInviteScope.body.error.message).toMatch(/assessment:invite/);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM approvals`).count).toBe(0);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM approvals`))!.count).toBe(0);
   });
 
   it("creates one pending, consent-gated approval per candidate and announces it in chat", async () => {
@@ -118,7 +118,7 @@ describe("preparing an assessment invitation", () => {
     expect(approval.action_payload.delivery_note).toMatch(/does not send email/i);
     expect(approval.action_payload.consent_text).toMatch(/candidate has been informed/i);
 
-    const row = env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
+    const row = await env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
     expect(row.idempotency_key).toBe(`xeera-approval-${approval.id}`);
     expect(row.decided_by).toBeNull();
     expect(row.consent).toBeNull();
@@ -127,12 +127,12 @@ describe("preparing an assessment invitation", () => {
     const repeat = await prepareApproval(env, cookie, missionId, AVERY);
     expect(repeat.status).toBe(201);
     expect(repeat.body.data.id).toBe(approval.id);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM approvals`).count).toBe(1);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM approvals`))!.count).toBe(1);
 
     const second = await prepareApproval(env, cookie, missionId, BLAKE);
     expect(second.status).toBe(201);
     expect(second.body.data.id).not.toBe(approval.id);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM approvals`).count).toBe(2);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM approvals`))!.count).toBe(2);
 
     const pending = await env.json("/api/approvals?status=pending", { cookie });
     expect(pending.body.data.map((item: any) => item.id).sort()).toEqual([approval.id, second.body.data.id].sort());
@@ -153,7 +153,7 @@ describe("preparing an assessment invitation", () => {
     expect(env.fake.requests.filter((request) => request.route === "POST /assessment-invitations")).toHaveLength(0);
     const ledger = await env.json(`/api/ledger?mission_id=${missionId}`, { cookie });
     expect(ledger.body.data.filter((entry: any) => entry.action === "approval.requested")).toHaveLength(2);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events`).count).toBe(1); // only the mission event so far
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events`))!.count).toBe(1); // only the mission event so far
   });
 });
 
@@ -184,7 +184,7 @@ describe("human approval and candidate consent gate", () => {
     void after;
     const listed = await env.json("/api/approvals", { cookie });
     expect(listed.body.data[0]).toMatchObject({ id: approval.id, status: "pending", execution_status: "not_started", consent: null });
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events WHERE event_type = 'approval.execute'`).count).toBe(0);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events WHERE event_type = 'approval.execute'`))!.count).toBe(0);
     expect(env.fake.requests.filter((request) => request.route === "POST /assessment-invitations")).toHaveLength(0);
   });
 
@@ -219,7 +219,7 @@ describe("human approval and candidate consent gate", () => {
 
     await drainWorker(env);
     expect(env.fake.requests.filter((request) => request.route === "POST /assessment-invitations")).toHaveLength(0);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events WHERE event_type = 'approval.execute'`).count).toBe(0);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events WHERE event_type = 'approval.execute'`))!.count).toBe(0);
     const ledger = await env.json(`/api/ledger?mission_id=${missionId}`, { cookie });
     expect(ledger.body.data.some((entry: any) => entry.action === "approval.rejected" && entry.status === "rejected")).toBe(true);
   });
@@ -253,7 +253,7 @@ describe("human approval and candidate consent gate", () => {
     expect(approved.body.data.consent.text).toBe(CONSENT_TEXT);
 
     // Persisted before dispatch: the action is queued, not claimed done.
-    const queuedRow = env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
+    const queuedRow = await env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
     expect(queuedRow.status).toBe("approved");
     expect(queuedRow.execution_status).toBe("queued");
     expect(queuedRow.result).toBeNull();
@@ -352,8 +352,8 @@ describe("human approval and candidate consent gate", () => {
     expect(retry.status).toBe(409);
     await env.services.approvals.execute(approval.id);
     expect(env.fake.requests.filter((request) => request.route === "POST /assessment-invitations")).toHaveLength(1);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events WHERE event_type = 'approval.execute'`).count).toBe(1);
-    expect(env.services.db.get<any>(`SELECT status FROM outbox_events WHERE event_type = 'approval.execute'`).status).toBe("published");
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events WHERE event_type = 'approval.execute'`))!.count).toBe(1);
+    expect((await env.services.db.get<any>(`SELECT status FROM outbox_events WHERE event_type = 'approval.execute'`))!.status).toBe("published");
     void ORG_ID;
   });
 });
@@ -372,12 +372,12 @@ describe("approval execution resilience", () => {
     env.fake.failNext("POST /assessment-invitations", 503, 1);
     expect(await tickDue(env)).toBe(1);
 
-    let row = env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
+    let row = await env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
     expect(row.status).toBe("approved");
     expect(row.execution_status).toBe("retrying");
     expect(row.result).toBeNull();
     expect(JSON.parse(row.last_error)).toMatchObject({ code: "injected_503" });
-    let event = env.services.db.get<any>(`SELECT * FROM outbox_events WHERE event_type = 'approval.execute'`);
+    let event = await env.services.db.get<any>(`SELECT * FROM outbox_events WHERE event_type = 'approval.execute'`);
     expect(event.status).toBe("pending");
     expect(event.attempts).toBe(1);
     expect(event.last_error).toMatch(/Injected failure/);
@@ -385,8 +385,8 @@ describe("approval execution resilience", () => {
     expect(env.fake.state.invitationsById.size).toBe(0);
 
     await drainWorker(env);
-    row = env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
-    event = env.services.db.get<any>(`SELECT * FROM outbox_events WHERE event_type = 'approval.execute'`);
+    row = await env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
+    event = await env.services.db.get<any>(`SELECT * FROM outbox_events WHERE event_type = 'approval.execute'`);
     expect(row.status).toBe("executed");
     expect(row.execution_status).toBe("succeeded");
     expect(event.status).toBe("published");
@@ -416,7 +416,7 @@ describe("approval execution resilience", () => {
     // client's own retries) are unavailable for this worker attempt.
     env.fake.failNext("GET /assessment-invitations/:id", 503, 4);
     expect(await tickDue(env)).toBe(1);
-    let row = env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
+    let row = await env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
     expect(row.status).toBe("approved");
     expect(row.execution_status).toBe("retrying");
     expect(row.result).toBeNull();
@@ -424,7 +424,7 @@ describe("approval execution resilience", () => {
     expect(env.fake.state.invitationsById.size).toBe(1);
 
     await drainWorker(env);
-    row = env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
+    row = await env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
     expect(row.status).toBe("executed");
     expect(row.execution_status).toBe("succeeded");
     const result = JSON.parse(row.result);
@@ -442,7 +442,7 @@ describe("approval execution resilience", () => {
     expect(env.fake.state.invitationsById.size).toBe(1);
     const createdInvites = (await env.json("/api/approvals", { cookie })).body.data.filter((item: any) => item.id === approval.id);
     expect(createdInvites).toHaveLength(1);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM approvals`).count).toBe(1);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM approvals`))!.count).toBe(1);
   });
 
   it("marks a permanent provider failure as failed, and allows an explicit safe retry", async () => {
@@ -457,12 +457,12 @@ describe("approval execution resilience", () => {
 
     env.fake.failNext("POST /assessment-invitations", 409, 1);
     expect(await tickDue(env)).toBe(1);
-    let row = env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
+    let row = await env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
     expect(row.status).toBe("approved");
     expect(row.execution_status).toBe("failed");
     expect(row.result).toBeNull();
     expect(JSON.parse(row.last_error)).toMatchObject({ code: "injected_409" });
-    expect(env.services.db.get<any>(`SELECT status FROM outbox_events WHERE event_type = 'approval.execute'`).status).toBe("published");
+    expect((await env.services.db.get<any>(`SELECT status FROM outbox_events WHERE event_type = 'approval.execute'`))!.status).toBe("published");
     expect(env.fake.state.invitationsById.size).toBe(0);
 
     const ledger = await env.json(`/api/ledger?mission_id=${missionId}`, { cookie });
@@ -473,7 +473,7 @@ describe("approval execution resilience", () => {
     expect(retry.body.data).toMatchObject({ status: "approved", execution_status: "queued", last_error: null });
 
     await drainWorker(env);
-    row = env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
+    row = await env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
     expect(row.status).toBe("executed");
     expect(row.execution_status).toBe("succeeded");
     expect(env.fake.state.invitationsById.size).toBe(1);
@@ -482,7 +482,7 @@ describe("approval execution resilience", () => {
       `xeera-approval-${approval.id}`,
       `xeera-approval-${approval.id}`,
     ]);
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events WHERE event_type = 'approval.execute'`).count).toBe(2);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events WHERE event_type = 'approval.execute'`))!.count).toBe(2);
   });
 
   it("blocks execution when the connection is revoked, and resumes with the same key after reconnecting", async () => {
@@ -499,14 +499,14 @@ describe("approval execution resilience", () => {
     expect(revoked.status).toBe(200);
     expect(await tickDue(env)).toBe(1);
 
-    let row = env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
+    let row = await env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
     expect(row.status).toBe("approved");
     expect(row.execution_status).toBe("blocked");
     expect(row.result).toBeNull();
     expect(JSON.parse(row.last_error)).toMatchObject({ code: "integration_revoked" });
     expect(JSON.parse(row.last_error).recovery).toMatch(/Reconnect Vaultio, then retry/i);
     expect(env.fake.requests.filter((request) => request.route === "POST /assessment-invitations")).toHaveLength(0);
-    expect(env.services.db.get<any>(`SELECT status FROM outbox_events WHERE event_type = 'approval.execute'`).status).toBe("published");
+    expect((await env.services.db.get<any>(`SELECT status FROM outbox_events WHERE event_type = 'approval.execute'`))!.status).toBe("published");
 
     const retryWhileRevoked = await env.json(`/api/approvals/${approval.id}/retry`, { method: "POST", cookie });
     expect(retryWhileRevoked.status).toBe(409);
@@ -517,7 +517,7 @@ describe("approval execution resilience", () => {
     expect(retry.status).toBe(200);
     expect(retry.body.data.execution_status).toBe("queued");
     await drainWorker(env);
-    row = env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
+    row = await env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
     expect(row.status).toBe("executed");
     expect(row.execution_status).toBe("succeeded");
     expect(row.result).not.toBeNull();
@@ -541,7 +541,7 @@ describe("approval execution resilience", () => {
     await connectVaultio(env); // reconnected with a key that can no longer invite
     expect(await tickDue(env)).toBe(1);
 
-    let row = env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
+    let row = await env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
     expect(row.execution_status).toBe("blocked");
     expect(JSON.parse(row.last_error)).toMatchObject({ code: "missing_scope" });
     expect(env.fake.requests.filter((request) => request.route === "POST /assessment-invitations")).toHaveLength(0);
@@ -551,7 +551,7 @@ describe("approval execution resilience", () => {
     await connectVaultio(env);
     await env.json(`/api/approvals/${approval.id}/retry`, { method: "POST", cookie });
     await drainWorker(env);
-    row = env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
+    row = await env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
     expect(row.status).toBe("executed");
     expect(row.execution_status).toBe("succeeded");
   });

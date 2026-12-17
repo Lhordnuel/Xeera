@@ -173,13 +173,13 @@ describe("Vaultio connection", () => {
     expect(connect.body.data.key_fingerprint).not.toContain(TEST_API_KEY.slice(18, 60));
     expect(JSON.stringify(connect.body)).not.toContain(TEST_API_KEY);
 
-    const integrationRow = env.services.db.get<any>(`SELECT * FROM integrations WHERE organization_id = ?`, ACME_ORG_ID)!;
-    const secretRow = env.services.db.get<any>(`SELECT * FROM integration_secrets WHERE integration_id = ?`, integrationRow.id)!;
+    const integrationRow = await env.services.db.get<any>(`SELECT * FROM integrations WHERE organization_id = ?`, ACME_ORG_ID)!;
+    const secretRow = await env.services.db.get<any>(`SELECT * FROM integration_secrets WHERE integration_id = ?`, integrationRow.id)!;
     expect(integrationRow.credential_ref).toMatch(/^vaultio:\/\/integrations\/[0-9a-f-]+\/api-key$/);
     expect(secretRow.ciphertext).not.toContain(TEST_API_KEY);
     expect(secretRow.ciphertext).not.toContain(TEST_API_KEY.slice(11));
     expect(secretRow.ciphertext).toMatch(/^v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/); // version.iv.tag.ciphertext
-    const ledgerDump = JSON.stringify(env.services.db.all<any>(`SELECT * FROM action_ledger`));
+    const ledgerDump = JSON.stringify(await env.services.db.all<any>(`SELECT * FROM action_ledger`));
     expect(ledgerDump).not.toContain(TEST_API_KEY);
 
     const view = await env.json("/api/integrations/vaultio", { cookie });
@@ -231,8 +231,8 @@ describe("Vaultio connection", () => {
     const revoked = await env.json("/api/integrations/vaultio", { method: "DELETE", cookie });
     expect(revoked.status).toBe(200);
     expect(revoked.body.data.status).toBe("revoked");
-    expect(env.services.db.get<any>(`SELECT COUNT(*) AS count FROM integration_secrets`).count).toBe(0);
-    expect(() => env.services.integrations.clientFor(ACME_ORG_ID)).toThrow(/revoked/i);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM integration_secrets`))!.count).toBe(0);
+    await expect(env.services.integrations.clientFor(ACME_ORG_ID)).rejects.toThrow(/revoked/i);
 
     const afterRevoke = await env.json("/api/integrations/vaultio/roles", { cookie });
     expect(afterRevoke.status).toBe(409);
@@ -354,7 +354,7 @@ describe("tenant isolation", () => {
     const owner = await env.login("owner@acme.xeera.dev");
     const mission = await env.json("/api/missions", { method: "POST", cookie: owner, body: { role_id: APPOINTMENT_ROLE_ID } });
     expect(mission.status).toBe(201);
-    const row = env.services.db.get<any>(`SELECT * FROM missions WHERE id = ?`, mission.body.data.id);
+    const row = await env.services.db.get<any>(`SELECT * FROM missions WHERE id = ?`, mission.body.data.id);
     expect(row.organization_id).toBe(ACME_ORG_ID);
     expect(row.requested_by).toBe(ACME_OWNER_ID);
   });

@@ -4,9 +4,10 @@ import { seedLocalAccounts } from "./auth";
 import { ChatService } from "./chat/service";
 import { loadConfig, type XeeraConfig } from "./config";
 import { resolveMasterKey } from "./crypto";
-import { XeeraDb } from "./db";
+import { SqliteXeeraDb, type XeeraDb } from "./db";
 import { IntegrationStore } from "./integrations/store";
 import { MissionService } from "./missions/service";
+import { PostgresDb } from "./pgDb";
 import { ScheduleService } from "./schedules/service";
 import { TalentService } from "./talent/service";
 import { OutboxWorker } from "./worker/worker";
@@ -22,7 +23,7 @@ export interface AppServices {
   schedules: ScheduleService;
   chat: ChatService;
   worker: OutboxWorker;
-  dispose: () => void;
+  dispose: () => Promise<void>;
 }
 
 export interface CreateServicesOptions {
@@ -31,14 +32,14 @@ export interface CreateServicesOptions {
   seed?: boolean;
 }
 
-export function createServices(options: CreateServicesOptions = {}): AppServices {
+export async function createServices(options: CreateServicesOptions = {}): Promise<AppServices> {
   const config = loadConfig(options.config);
   if (config.nodeEnv === "production" && !config.masterKey) {
     throw new Error("XEERA_MASTER_KEY must be set when NODE_ENV=production; refusing to use a local key file.");
   }
   const masterKey = resolveMasterKey(config.dataDir, config.masterKey);
-  const db = new XeeraDb(config.dbPath);
-  if (options.seed ?? config.seedAccounts) seedLocalAccounts(db, config.seedPassword);
+  const db: XeeraDb = config.databaseUrl ? new PostgresDb(config.databaseUrl) : new SqliteXeeraDb(config.dbPath);
+  if (options.seed ?? config.seedAccounts) await seedLocalAccounts(db, config.seedPassword);
 
   const activity = new ActivityLog(db);
   const integrations = new IntegrationStore(db, config, masterKey);
@@ -64,9 +65,9 @@ export function createServices(options: CreateServicesOptions = {}): AppServices
     schedules,
     chat,
     worker,
-    dispose: () => {
+    dispose: async () => {
       worker.stop();
-      db.close();
+      try { await Promise.resolve(db.close()); } catch { /* ignore */ }
     },
   };
 }
