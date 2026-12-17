@@ -14,11 +14,13 @@ interface ForgotResponse {
 export function AuthScreen({
   onSession,
   initialMode = "signin",
+  initialAccountType = "talent",
   resetToken = null,
   onBackToLanding,
 }: {
   onSession: (session: SessionInfo) => void;
   initialMode?: "signin" | "signup";
+  initialAccountType?: "talent" | "company";
   resetToken?: string | null;
   onBackToLanding?: () => void;
 }) {
@@ -27,7 +29,7 @@ export function AuthScreen({
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
-  const [accountType, setAccountType] = useState<"talent" | "company">("talent");
+  const [accountType, setAccountType] = useState<"talent" | "company">(initialAccountType);
   const [companyName, setCompanyName] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");

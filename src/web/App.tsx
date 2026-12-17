@@ -22,6 +22,7 @@ export default function App() {
   const [oauthNotice, setOauthNotice] = useState<string | null>(null);
   const [loggedOutView, setLoggedOutView] = useState<"landing" | "auth">("landing");
   const [authMode, setAuthMode] = useState<"signin" | "signup">("signin");
+  const [signupType, setSignupType] = useState<"talent" | "company">("talent");
   const [resetToken, setResetToken] = useState<string | null>(null);
 
   const showToast = useCallback((tone: Toast["tone"], message: string) => {
@@ -104,13 +105,18 @@ export default function App() {
       return (
         <LandingPage
           onSignIn={() => { setAuthMode("signin"); setLoggedOutView("auth"); }}
-          onGetStarted={() => { setAuthMode("signup"); setLoggedOutView("auth"); }}
+          onGetStarted={(audience) => {
+            setSignupType(audience === "hiring" ? "company" : "talent");
+            setAuthMode("signup");
+            setLoggedOutView("auth");
+          }}
         />
       );
     }
     return (
       <AuthScreen
         initialMode={authMode}
+        initialAccountType={signupType}
         onSession={signedIn}
         onBackToLanding={() => setLoggedOutView("landing")}
       />
