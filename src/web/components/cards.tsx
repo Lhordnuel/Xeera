@@ -1,0 +1,930 @@
+import { useEffect, useState, type ReactNode } from "react";
+import type {
+  ApprovalView,
+  CompanyResearchReport,
+  ConnectVaultioCard,
+  ErrorCard,
+  FindingView,
+  IntakeProgressCard,
+  JobSourcingRun,
+  JobsCard,
+  MessageAction,
+  MissionProgressCard,
+  MissionView,
+  PitchDraft,
+  PitchExport,
+  ReportView,
+  ScheduleCard,
+  ScheduleView,
+  TalentIntakeField,
+  TalentVerificationReport,
+  VerificationReportCard,
+} from "../../shared/domain";
+import { api, errorMessage } from "../api";
+import { formatTime, formatWhen } from "../oauth";
+
+export interface CardActions {
+  busy: boolean;
+  send: (payload: { content: string; action?: string; role_id?: string; job_id?: string }) => Promise<void>;
+  connect: () => Promise<void>;
+  openSettings: () => void;
+  toast: (tone: "good" | "bad" | "info", message: string) => void;
+  openReport: (missionId: string) => Promise<void>;
+  openApprovals: () => Promise<void>;
+  refreshMission: (missionId: string) => Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// Small shared bits
+// ---------------------------------------------------------------------------
+export function RichText({ text }: { text: string }) {
+  const lines = text.split(/\r?\n/);
+  return (
+    <div className="rich">
+      {lines.map((line, index) => {
+        if (!line.trim()) return <div key={index} className="rich-gap" />;
+        const parts = line.split(/(\*\*[^*]+\*\*)/g);
+        return (
+          <p key={index}>
+            {parts.map((part, partIndex) =>
+              part.startsWith("**") && part.endsWith("**") ? <strong key={partIndex}>{part.slice(2, -2)}</strong> : <span key={partIndex}>{part}</span>,
+            )}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
+const STATUS_LABEL: Record<string, string> = {
+  proven: "Proven",
+  partial: "Partial",
+  not_shown: "Not shown",
+  not_assessed: "Not assessed",
+  draft: "Draft",
+  approved: "Approved",
+  changes_requested: "Changes requested",
+  pending: "Pending",
+  executed: "Executed",
+  rejected: "Rejected",
+  expired: "Expired",
+  queued: "Queued",
+  running: "Running",
+  completed: "Completed",
+  blocked: "Blocked",
+  failed: "Failed",
+  cancelled: "Cancelled",
+  active: "Active",
+  paused: "Paused",
+  reauthorization_required: "Reconnect needed",
+  revoked: "Disconnected",
+  error: "Error",
+  awaiting_approval: "Awaiting approval",
+};
+
+export function StatusPill({ status, label }: { status: string; label?: string }) {
+  return <span className={`pill pill-${status}`}>{label ?? STATUS_LABEL[status] ?? status.replace(/_/g, " ")}</span>;
+}
+
+function Stat({ value, label, tone }: { value: number; label: string; tone?: "good" | "warn" }) {
+  return (
+    <div className={`stat ${tone ? `stat-${tone}` : ""}`}>
+      <b>{value}</b>
+      <span>{label}</span>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Talent cards
+// ---------------------------------------------------------------------------
+const FIELD_LABEL: Record<TalentIntakeField, string> = {
+  desired_role: "Desired role",
+  locations: "Location & setup",
+  seniority: "Seniority",
+  skills: "Skills to lead with",
+  preferences: "What matters most",
+  compensation: "Compensation & timing",
+};
+
+export function IntakeProgressCardView({ card }: { card: IntakeProgressCard }) {
+  return (
+    <section className="card card-compact">
+      <header className="card-head">
+        <span className="card-kicker">Your search brief</span>
+        <span className="card-meta">{card.answered} of {card.total} answered</span>
+      </header>
+      <div className="progress-track"><div className="progress-fill" style={{ width: `${Math.round((card.answered / Math.max(1, card.total)) * 100)}%` }} /></div>
+      {card.answered > 0 ? (
+        <dl className="intake-list">
+          {(Object.keys(card.filled) as TalentIntakeField[]).map((field) => (
+            <div key={field} className="intake-row">
+              <dt>{FIELD_LABEL[field]}</dt>
+              <dd>{card.filled[field]}</dd>
+            </div>
+          ))}
+        </dl>
+      ) : (
+        <p className="muted small">Answer in your own words — I'll save each answer here.</p>
+      )}
+    </section>
+  );
+}
+
+export function ConnectCardView({ card, actions }: { card: ConnectVaultioCard; actions: CardActions }) {
+  const needsReconnect = card.status === "reauthorization_required" || card.status === "error";
+  return (
+    <section className="card card-connect">
+      <div className="connect-row">
+        <div>
+          <div className="card-kicker">Vaultio connection</div>
+          <p className="connect-title">{card.connected ? "Vaultio is connected" : needsReconnect ? "Reconnect your Vaultio account" : `Connect your Vaultio ${card.account_type === "talent" ? "talent account" : "organisation"}`}</p>
+          <p className="muted small">
+            {card.account_type === "talent"
+              ? "Read-only access to your own profile, verified evidence and job matches. You approve it in Vaultio."
+              : "Read access to roles, applicants, candidate profiles and verified evidence. You approve it in Vaultio."}
+          </p>
+        </div>
+        <div className="connect-actions">
+          {!card.connected && card.oauth_ready ? (
+            <button type="button" className="btn btn-primary" disabled={actions.busy} onClick={() => void actions.connect()}>
+              {needsReconnect ? "Reconnect Vaultio" : "Connect Vaultio"}
+            </button>
+          ) : null}
+          {!card.connected ? (
+            <button type="button" className="btn btn-ghost" onClick={actions.openSettings}>Paste a key instead</button>
+          ) : (
+            <button type="button" className="btn btn-ghost" onClick={actions.openSettings}>Connection settings</button>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+export function VerificationReportCardView({ card, actions }: { card: VerificationReportCard; actions: CardActions }) {
+  const report = card.report;
+  const proven = report.verified_skills.filter((item) => item.status === "proven");
+  const partial = report.verified_skills.filter((item) => item.status === "partial");
+  return (
+    <section className="card">
+      <header className="card-head">
+        <span className="card-kicker">Verified report · from Vaultio evidence</span>
+        <span className="card-meta">{formatWhen(report.generated_at)}</span>
+      </header>
+      <div className="card-stats">
+        <Stat value={proven.length} label="Proven" tone="good" />
+        <Stat value={partial.length} label="Partial" tone="warn" />
+        <Stat value={report.gaps.length} label="Gaps to verify" />
+      </div>
+      {report.verified_skills.length > 0 ? (
+        <div className="card-block">
+          <h4>Skills</h4>
+          <ul className="skill-list">
+            {report.verified_skills.map((item) => (
+              <li key={item.skill}>
+                <StatusPill status={item.status} />
+                <div>
+                  <div className="skill-name">{item.skill}</div>
+                  <div className="skill-note">{item.summary}</div>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        <p className="muted small">Nothing is labelled proven yet — Vaultio has no verified evidence for your skills so far.</p>
+      )}
+      {report.gaps.length > 0 ? (
+        <details className="card-block details">
+          <summary><h4>Gaps to verify ({report.gaps.length})</h4></summary>
+          <ul className="skill-list">
+            {report.gaps.slice(0, 14).map((gap) => (
+              <li key={gap.skill}>
+                <StatusPill status={gap.status} />
+                <div>
+                  <div className="skill-name">{gap.skill}</div>
+                  <div className="skill-note">{gap.note}</div>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+      {report.assessment_checks.length > 0 ? (
+        <details className="card-block details">
+          <summary><h4>Vaultio Verified assessments ({report.assessment_checks.length})</h4></summary>
+          <ul className="plain-list">
+            {report.assessment_checks.map((check) => (
+              <li key={check.id}><b>{check.skill_names.join(", ") || "Assessment"}</b> — {check.summary}</li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+      {report.online_presence ? (
+        <div className="card-block">
+          <h4>Online presence</h4>
+          <p className="muted small">
+            GitHub: {report.online_presence.github_connected
+              ? `connected${report.online_presence.github_username ? ` (@${report.online_presence.github_username})` : ""}${report.online_presence.github_score != null ? ` · score ${report.online_presence.github_score}` : ""}`
+              : "not connected"}
+            {" · "}LinkedIn: {report.online_presence.linkedin_connected ? "connected" : "not connected"}
+          </p>
+        </div>
+      ) : null}
+      {report.verification_steps.length > 0 ? (
+        <div className="card-block">
+          <h4>Next verification steps</h4>
+          <ul className="step-list">
+            {report.verification_steps.map((step, index) => (
+              <li key={index}>
+                <div>
+                  <div className="skill-name">{step.title}</div>
+                  <div className="skill-note">{step.why}</div>
+                </div>
+                <a className="btn btn-ghost btn-sm" href={step.url} target="_blank" rel="noreferrer">{step.action_label} ↗</a>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {report.notices.length > 0 ? (
+        <div className="card-block notices">
+          {report.notices.map((notice, index) => <p key={index} className="muted small">{notice}</p>)}
+        </div>
+      ) : null}
+      <div className="card-foot">
+        <button type="button" className="btn btn-primary btn-sm" disabled={actions.busy} onClick={() => void actions.send({ content: "Find jobs", action: "source_jobs" })}>Find jobs</button>
+        <button type="button" className="btn btn-ghost btn-sm" disabled={actions.busy} onClick={() => void actions.send({ content: "Refresh my report", action: "refresh_evidence" })}>Refresh report</button>
+      </div>
+    </section>
+  );
+}
+
+function jobSourceLabel(source: string): string {
+  if (source === "vaultio_match") return "Vaultio match";
+  if (source === "vaultio_external_cache") return "Vaultio cache";
+  return "Web · unverified";
+}
+
+function jobSourceClass(source: string): string {
+  if (source === "vaultio_match") return "pill-proven";
+  if (source === "vaultio_external_cache") return "pill-partial";
+  return "pill-neutral";
+}
+
+export function JobsCardView({ card, actions }: { card: JobsCard; actions: CardActions }) {
+  const run: JobSourcingRun = card.run;
+  return (
+    <section className="card">
+      <header className="card-head">
+        <span className="card-kicker">Sourced jobs</span>
+        <span className="card-meta">{run.vaultio_match_count} Vaultio · {run.vaultio_external_count} cached · {run.web_count} web</span>
+      </header>
+      {run.web_message ? <p className="muted small card-note">{run.web_message}</p> : null}
+      {run.jobs.length === 0 ? <p className="muted small">No jobs came back. Check your Vaultio profile skills and target roles.</p> : null}
+      <ul className="job-list">
+        {run.jobs.map((job) => (
+          <li key={job.id} className="job-item">
+            <div className="job-top">
+              <div>
+                <div className="job-title">{job.title}</div>
+                <div className="muted small">{[job.company, job.location, job.salary, job.job_type].filter(Boolean).join(" · ") || job.source_label}</div>
+              </div>
+              <span className={`pill ${jobSourceClass(job.source)}`}>{jobSourceLabel(job.source)}</span>
+            </div>
+            {job.snippet ? <p className="small job-snippet">{job.snippet}</p> : null}
+            <p className="muted small">{job.caveat}</p>
+            <div className="job-actions">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={actions.busy}
+                onClick={() => void actions.send({ content: `Research ${job.title}`, action: "research_job", job_id: job.id })}
+              >
+                Research company
+              </button>
+              {job.url ? <a className="btn btn-ghost btn-sm" href={job.url} target="_blank" rel="noreferrer">Open listing ↗</a> : null}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+export function ResearchCardView({ card, actions }: { card: { type: "company_research"; report: CompanyResearchReport }; actions: CardActions }) {
+  const report = card.report;
+  const citeNumber = new Map(report.citations.map((citation, index) => [citation.id, index + 1]));
+  const webLabel = report.web_research_status === "completed"
+    ? `Web research via ${report.search_provider}`
+    : report.web_research_status === "not_configured"
+      ? "Web research not configured"
+      : `Web research: ${report.web_research_status.replace(/_/g, " ")}`;
+  return (
+    <section className="card">
+      <header className="card-head">
+        <span className="card-kicker">Company research</span>
+        <span className="card-meta">{webLabel}</span>
+      </header>
+      <h3 className="card-title">{report.job.title}{report.job.company ? ` · ${report.job.company}` : ""}</h3>
+      <p className="muted small">{[report.job.location, report.job.source?.replace(/_/g, " ")].filter(Boolean).join(" · ")}</p>
+
+      <div className="card-block angle">
+        <h4>Solution angle</h4>
+        <p>{report.solution_angle.summary}</p>
+      </div>
+
+      {report.solution_angle.evidence_basis.length > 0 ? (
+        <div className="card-block">
+          <h4>Your evidence basis</h4>
+          <ul className="skill-list">
+            {report.solution_angle.evidence_basis.map((item) => (
+              <li key={item.skill}>
+                <StatusPill status={item.status} />
+                <div>
+                  <div className="skill-name">{item.skill}</div>
+                  <div className="skill-note">{item.note}</div>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {report.solution_angle.job_needs.length > 0 ? (
+        <div className="card-block">
+          <h4>What the listing asks for</h4>
+          <ul className="plain-list">
+            {report.solution_angle.job_needs.map((need, index) => (
+              <li key={index}><b>{need.text}</b> — “{need.quote}” <span className="cite-ref">[{citeNumber.get(need.citation_id) ?? "?"}]</span></li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {report.sections.map((section, sectionIndex) => (
+        <details key={sectionIndex} className="card-block details" open={sectionIndex === 0}>
+          <summary><h4>{section.heading}</h4></summary>
+          <ul className="claim-list">
+            {section.claims.map((claim) => (
+              <li key={claim.id}>
+                <span>{claim.text}</span>
+                <span className="cite-refs">
+                  {claim.citation_ids.map((id) => <span key={id} className="cite-ref">[{citeNumber.get(id) ?? "?"}]</span>)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ))}
+
+      {report.citations.length > 0 ? (
+        <details className="card-block details">
+          <summary><h4>Citations ({report.citations.length})</h4></summary>
+          <ol className="citation-list">
+            {report.citations.map((citation) => (
+              <li key={citation.id}>
+                <a href={citation.url} target="_blank" rel="noreferrer">{citation.title ?? citation.url}</a>
+                <blockquote>“{citation.quote}”</blockquote>
+                <div className="muted small">{citation.url} · fetched {formatWhen(citation.fetched_at)}</div>
+              </li>
+            ))}
+          </ol>
+        </details>
+      ) : null}
+
+      {report.unknowns.length > 0 ? (
+        <details className="card-block details">
+          <summary><h4>Not verified / unknowns</h4></summary>
+          <ul className="plain-list">{report.unknowns.map((item, index) => <li key={index}>{item}</li>)}</ul>
+        </details>
+      ) : null}
+
+      {report.solution_angle.cautions.length > 0 ? (
+        <details className="card-block details">
+          <summary><h4>Caveats</h4></summary>
+          <ul className="plain-list">{report.solution_angle.cautions.map((item, index) => <li key={index}>{item}</li>)}</ul>
+        </details>
+      ) : null}
+
+      {report.notices.length > 0 ? (
+        <div className="card-block notices">{report.notices.map((notice, index) => <p key={index} className="muted small">{notice}</p>)}</div>
+      ) : null}
+
+      <p className="muted small disclosure">{report.disclosure}</p>
+      <div className="card-foot">
+        <button type="button" className="btn btn-primary btn-sm" disabled={actions.busy} onClick={() => void actions.send({ content: "Draft my pitch", action: "draft_pitch" })}>Draft my pitch</button>
+      </div>
+    </section>
+  );
+}
+
+export function PitchCardView({ pitch: initialPitch, actions }: { pitch: PitchDraft; actions: CardActions }) {
+  const [pitch, setPitch] = useState<PitchDraft>(initialPitch);
+  const [feedback, setFeedback] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [editSubject, setEditSubject] = useState(initialPitch.subject);
+  const [editBody, setEditBody] = useState(initialPitch.body);
+
+  useEffect(() => {
+    setPitch(initialPitch);
+    setError(null);
+  }, [initialPitch.id, initialPitch.status, initialPitch.updated_at]);
+
+  const approved = pitch.status === "approved";
+  const canApprove = pitch.status === "draft" || pitch.status === "changes_requested";
+
+  function startEditing() {
+    setEditSubject(pitch.subject);
+    setEditBody(pitch.body);
+    setError(null);
+    setEditing(true);
+  }
+
+  async function saveEdit() {
+    setBusy(true); setError(null);
+    try {
+      const updated = await api.patch<PitchDraft>(`/api/talent/pitches/${pitch.id}`, { subject: editSubject, body: editBody });
+      setPitch(updated);
+      setEditing(false);
+      actions.toast("info", "Draft saved — still not sent by Xeera.");
+    } catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
+  }
+
+  async function approve() {
+    setBusy(true); setError(null);
+    try {
+      const updated = await api.post<PitchDraft>(`/api/talent/pitches/${pitch.id}/approve`, {});
+      setPitch(updated);
+      actions.toast("good", "Approved — draft ready, not sent by Xeera.");
+    } catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
+  }
+
+  async function requestChanges() {
+    if (feedback.trim().length < 3) { setError("Tell Xeera what to change first."); return; }
+    setBusy(true); setError(null);
+    try {
+      const updated = await api.post<PitchDraft>(`/api/talent/pitches/${pitch.id}/request-changes`, { feedback: feedback.trim() });
+      setPitch(updated);
+      setFeedback("");
+      actions.toast("info", "Changes noted. The draft is still not sent by Xeera.");
+    } catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
+  }
+
+  async function copyDraft() {
+    try {
+      await navigator.clipboard.writeText(`Subject: ${pitch.subject}\n\n${pitch.body}`);
+      actions.toast("good", "Copied to clipboard.");
+    } catch {
+      actions.toast("bad", "Couldn't access the clipboard in this browser.");
+    }
+  }
+
+  async function download(format: "text" | "markdown") {
+    setBusy(true); setError(null);
+    try {
+      const exported = await api.get<PitchExport>(`/api/talent/pitches/${pitch.id}/export?format=${format}`);
+      const blob = new Blob([exported.content], { type: format === "markdown" ? "text/markdown;charset=utf-8" : "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = exported.filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      actions.toast("good", `Downloaded ${exported.filename}. Not sent by Xeera.`);
+    } catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
+  }
+
+  async function openMailApp() {
+    setBusy(true); setError(null);
+    try {
+      const exported = await api.get<PitchExport>(`/api/talent/pitches/${pitch.id}/export?format=mailto`);
+      if (exported.mailto_url) window.location.href = exported.mailto_url;
+    } catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
+  }
+
+  return (
+    <section className="card">
+      <header className="card-head">
+        <span className="card-kicker">Pitch draft</span>
+        <StatusPill status={pitch.status} />
+      </header>
+      <div className="delivery-banner">
+        <b>Draft ready — not sent by Xeera.</b>
+        <span>{pitch.delivery_note}</span>
+      </div>
+      {editing ? (
+        <div className="pitch-approve">
+          <label className="field">
+            <span>Subject</span>
+            <input className="input" value={editSubject} disabled={busy} onChange={(event) => setEditSubject(event.target.value)} />
+          </label>
+          <label className="field">
+            <span>Body</span>
+            <textarea className="input" rows={10} value={editBody} disabled={busy} onChange={(event) => setEditBody(event.target.value)} />
+          </label>
+          <div className="pitch-actions">
+            <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void saveEdit()}>Save draft</button>
+            <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => { setEditing(false); setError(null); }}>Cancel</button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="pitch-subject">{pitch.subject}</div>
+          <pre className="pitch-body">{pitch.body}</pre>
+        </>
+      )}
+
+      {pitch.evidence_used.length > 0 ? (
+        <div className="card-block">
+          <h4>Evidence used</h4>
+          <ul className="skill-list">
+            {pitch.evidence_used.map((item) => (
+              <li key={item.skill}>
+                <StatusPill status={item.status} />
+                <div>
+                  <div className="skill-name">{item.skill}</div>
+                  <div className="skill-note">{item.note}</div>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {pitch.citations_used.length > 0 ? (
+        <details className="card-block details">
+          <summary><h4>Citations used ({pitch.citations_used.length})</h4></summary>
+          <ol className="citation-list">
+            {pitch.citations_used.map((citation) => (
+              <li key={citation.id}>
+                <a href={citation.url} target="_blank" rel="noreferrer">{citation.title ?? citation.url}</a>
+                <blockquote>“{citation.quote}”</blockquote>
+                <div className="muted small">{citation.url} · fetched {formatWhen(citation.fetched_at)}</div>
+              </li>
+            ))}
+          </ol>
+        </details>
+      ) : null}
+
+      {pitch.caveats.length > 0 ? (
+        <details className="card-block details">
+          <summary><h4>Caveats ({pitch.caveats.length})</h4></summary>
+          <ul className="plain-list">{pitch.caveats.map((caveat, index) => <li key={index}>{caveat}</li>)}</ul>
+        </details>
+      ) : null}
+
+      {pitch.status === "changes_requested" && pitch.feedback ? (
+        <p className="muted small">Requested changes: “{pitch.feedback}”</p>
+      ) : null}
+      {error ? <div className="inline-error">{error}</div> : null}
+
+      {canApprove && !editing ? (
+        <div className="pitch-approve">
+          <textarea
+            className="input"
+            rows={2}
+            placeholder="Optional: tell Xeera what to change…"
+            value={feedback}
+            onChange={(event) => setFeedback(event.target.value)}
+            disabled={busy}
+          />
+          <div className="pitch-actions">
+            <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void approve()}>Approve draft</button>
+            <button type="button" className="btn btn-ghost" disabled={busy || feedback.trim().length < 3} onClick={() => void requestChanges()}>Request changes</button>
+            <button type="button" className="btn btn-ghost" disabled={busy} onClick={startEditing}>Edit draft</button>
+          </div>
+        </div>
+      ) : null}
+
+      {approved ? (
+        <div className="pitch-actions">
+          <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void copyDraft()}>Copy</button>
+          <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void download("text")}>Download .txt</button>
+          <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void download("markdown")}>Download .md</button>
+          <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void openMailApp()}>Open in mail app ↗</button>
+        </div>
+      ) : null}
+      {approved ? <p className="muted small">Approved {formatWhen(pitch.approved_at)}. Xeera still hasn't sent anything — sending is up to you.</p> : null}
+    </section>
+  );
+}
+
+export function ScheduleCardView({ card }: { card: ScheduleCard }) {
+  const schedule: ScheduleView = card.schedule;
+  return (
+    <section className="card card-compact">
+      <header className="card-head">
+        <span className="card-kicker">Schedule</span>
+        <StatusPill status={schedule.status} />
+      </header>
+      <div className="skill-name">{schedule.title}</div>
+      <p className="muted small">“{schedule.prompt}”</p>
+      <p className="muted small">Next run: {formatWhen(schedule.next_run_at)} · {schedule.cadence}</p>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Recruiter cards: mission, report, approvals (all inline in chat)
+// ---------------------------------------------------------------------------
+export function MissionStatusCardView({ mission, actions }: { mission: MissionView; actions: CardActions }) {
+  const { completed, total } = mission.progress;
+  const pct = total && total > 0 ? Math.round((completed / total) * 100) : null;
+  return (
+    <section className="card card-compact">
+      <header className="card-head">
+        <span className="card-kicker">Screening mission</span>
+        <StatusPill status={mission.status} />
+      </header>
+      <div className="skill-name">{mission.role_title ?? "Role screening"}</div>
+      <p className="muted small">{mission.progress.label}{total ? ` · ${completed} of ${total}` : ""}</p>
+      <div className="progress-track"><div className={`progress-fill ${mission.status === "failed" || mission.status === "blocked" ? "progress-bad" : ""}`} style={{ width: pct === null ? "35%" : `${pct}%` }} /></div>
+      {mission.error ? <div className="inline-error">{mission.error.message}{mission.error.recovery ? ` ${mission.error.recovery}` : ""}</div> : null}
+      <div className="card-foot">
+        {mission.status === "completed" && mission.report_id ? (
+          <button type="button" className="btn btn-primary btn-sm" onClick={() => void actions.openReport(mission.id)}>Open report</button>
+        ) : null}
+        {["queued", "running", "awaiting_approval", "failed", "blocked"].includes(mission.status) ? (
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void actions.refreshMission(mission.id)}>Refresh status</button>
+        ) : null}
+        {["failed", "blocked", "cancelled", "completed"].includes(mission.status) && mission.report_id ? (
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void actions.openApprovals()}>Approvals</button>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+export function MissionProgressCardView({ card, actions }: { card: MissionProgressCard; actions: CardActions }) {
+  return (
+    <section className="card card-compact">
+      <header className="card-head">
+        <span className="card-kicker">Screening mission</span>
+        <StatusPill status={card.status} />
+      </header>
+      <div className="skill-name">{card.role_title ?? "Role screening"}</div>
+      <p className="muted small">{card.phase_label}</p>
+      <div className="progress-track">
+        <div className="progress-fill" style={{ width: card.progress.total ? `${Math.round((card.progress.completed / Math.max(1, card.progress.total)) * 100)}%` : "35%" }} />
+      </div>
+      <div className="card-foot">
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => void actions.refreshMission(card.mission_id)}>Refresh status</button>
+        {card.report_ready || card.status === "completed" ? (
+          <button type="button" className="btn btn-primary btn-sm" onClick={() => void actions.openReport(card.mission_id)}>Open report</button>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+function FindingRow({ finding, actions, missionId, existing }: { finding: FindingView; actions: CardActions; missionId: string; existing: ApprovalView | undefined }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function prepareInvitation() {
+    setBusy(true); setError(null);
+    try {
+      await api.post<ApprovalView>(`/api/missions/${missionId}/approvals`, { candidate_id: finding.candidate_id });
+      actions.toast("info", "Invitation prepared — approve it in the approvals card, with candidate consent.");
+      await actions.openApprovals();
+    } catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
+  }
+
+  return (
+    <li className="finding">
+      <div className="finding-top">
+        <div>
+          <div className="skill-name">{finding.candidate_name}</div>
+          <div className="muted small">{finding.priority_explanation}</div>
+        </div>
+        <StatusPill status={finding.evidence_status} />
+      </div>
+      <details className="details">
+        <summary className="muted small">Skills, evidence and review notes</summary>
+        <ul className="skill-list">
+          {finding.skills.map((skill) => (
+            <li key={skill.skill}>
+              <StatusPill status={skill.status} />
+              <div>
+                <div className="skill-name">{skill.skill}</div>
+                <div className="skill-note">{skill.rationale}</div>
+              </div>
+            </li>
+          ))}
+        </ul>
+        {finding.uncertainty_notes.length > 0 ? <ul className="plain-list small">{finding.uncertainty_notes.map((note, index) => <li key={index}>{note}</li>)}</ul> : null}
+        {finding.untrusted_content_flags.length > 0 ? <div className="inline-warn">Untrusted content ignored: {finding.untrusted_content_flags.join(" · ")}</div> : null}
+        {finding.suggested_next_step ? <p className="muted small">{finding.suggested_next_step}</p> : null}
+      </details>
+      {error ? <div className="inline-error">{error}</div> : null}
+      <div className="finding-actions">
+        {existing ? (
+          <span className="muted small">Invitation: <StatusPill status={existing.status} /> {existing.execution_status.replace(/_/g, " ")}</span>
+        ) : (
+          <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void prepareInvitation()}>Prepare invitation</button>
+        )}
+      </div>
+    </li>
+  );
+}
+
+export function ReportPanelView({ mission, report, approvals, actions }: { mission: MissionView; report: ReportView | null; approvals: ApprovalView[]; actions: CardActions }) {
+  if (!report) {
+    return (
+      <section className="card card-compact">
+        <header className="card-head"><span className="card-kicker">Screening report</span><StatusPill status={mission.status} /></header>
+        <p className="muted small">{mission.status === "completed" ? "The report could not be loaded." : `Not ready yet — ${mission.progress.label}.`}</p>
+      </section>
+    );
+  }
+  const counts = report.summary.label_counts;
+  return (
+    <section className="card">
+      <header className="card-head">
+        <span className="card-kicker">Screening report · {report.summary.role.title}</span>
+        <span className="card-meta">{formatWhen(report.generated_at)}</span>
+      </header>
+      <div className="card-stats">
+        <Stat value={counts.proven} label="Proven" tone="good" />
+        <Stat value={counts.partial} label="Partial" tone="warn" />
+        <Stat value={counts.not_shown} label="Not shown" />
+        <Stat value={counts.not_assessed} label="Not assessed" />
+      </div>
+      <p className="small">{report.summary.narrative}</p>
+      <p className="muted small">{report.summary.reviewed} of {report.summary.total_applicants} applicants reviewed. Labels describe evidence only — Xeera never rejects or contacts anyone.</p>
+      <details className="card-block details">
+        <summary><h4>Findings ({report.findings.length})</h4></summary>
+        <ul className="finding-list">
+          {report.findings.map((finding) => (
+            <FindingRow
+              key={finding.id}
+              finding={finding}
+              actions={actions}
+              missionId={mission.id}
+              existing={approvals.find((approval) => approval.action_payload.candidate_id === finding.candidate_id)}
+            />
+          ))}
+        </ul>
+      </details>
+      <div className="card-foot">
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => void actions.openApprovals()}>Open approvals</button>
+      </div>
+    </section>
+  );
+}
+
+function approvalExecutionLabel(approval: ApprovalView): string {
+  if (approval.status === "rejected") return "Rejected — not executed";
+  if (approval.status === "pending") return "Awaiting your decision";
+  if (approval.status === "executed" && approval.execution_status === "succeeded") return "Link created and verified";
+  if (approval.execution_status === "failed") return "Execution failed — unverified";
+  if (approval.execution_status === "blocked") return "Execution blocked";
+  return approval.execution_status.replace(/_/g, " ");
+}
+
+export function ApprovalCardView({ approval: initial, actions, onUpdated }: { approval: ApprovalView; actions: CardActions; onUpdated?: (approval: ApprovalView) => void }) {
+  const [approval, setApproval] = useState(initial);
+  const [consent, setConsent] = useState(false);
+  const [basis, setBasis] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => { setApproval(initial); }, [initial.id, initial.status, initial.execution_status, initial.updated_at]);
+
+  // While Vaultio execution is in flight (outbox worker creating + verifying the
+  // link), poll the approval until it reaches a terminal state.
+  useEffect(() => {
+    const inFlight = approval.status === "approved" && ["not_started", "queued", "started", "retrying"].includes(approval.execution_status);
+    if (!inFlight) return;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const list = await api.get<ApprovalView[]>("/api/approvals");
+        const fresh = list.find((item) => item.id === approval.id);
+        if (cancelled || !fresh) return;
+        setApproval(fresh);
+        onUpdated?.(fresh);
+      } catch { /* transient — keep polling */ }
+    }, 1500);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [approval.id, approval.status, approval.execution_status, onUpdated]);
+
+  async function act(run: () => Promise<ApprovalView>) {
+    setBusy(true); setError(null);
+    try {
+      const updated = await run();
+      setApproval(updated);
+      onUpdated?.(updated);
+      actions.toast("good", approvalExecutionLabel(updated));
+    } catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
+  }
+
+  async function copyLink() {
+    const link = approval.result?.invite_url;
+    if (!link) return;
+    try { await navigator.clipboard.writeText(link); setCopied(true); setTimeout(() => setCopied(false), 2000); } catch { actions.toast("bad", "Couldn't copy the link."); }
+  }
+
+  const payload = approval.action_payload;
+  return (
+    <section className="card card-compact">
+      <header className="card-head">
+        <span className="card-kicker">Assessment invitation · {payload.role_title}</span>
+        <StatusPill status={approval.status} />
+      </header>
+      <div className="skill-name">{payload.candidate_name}</div>
+      <p className="muted small">{approvalExecutionLabel(approval)} · link only, not sent by Xeera</p>
+
+      {approval.status === "pending" ? (
+        <>
+          <label className="consent-check">
+            <input type="checkbox" checked={consent} disabled={busy} onChange={(event) => setConsent(event.target.checked)} />
+            <span>{payload.consent_text}</span>
+          </label>
+          <input
+            className="input"
+            placeholder="How consent was recorded (e.g. call on 16 Dec)"
+            value={basis}
+            disabled={busy}
+            onChange={(event) => setBasis(event.target.value)}
+          />
+          {error ? <div className="inline-error">{error}</div> : null}
+          <div className="pitch-actions">
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={busy || !consent || basis.trim().length < 3}
+              onClick={() => void act(() => api.post<ApprovalView>(`/api/approvals/${approval.id}/approve`, { consent_confirmed: true, consent_basis: basis.trim() }))}
+            >
+              Approve &amp; create link
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={busy}
+              onClick={() => void act(() => api.post<ApprovalView>(`/api/approvals/${approval.id}/reject`, {}))}
+            >
+              Reject
+            </button>
+          </div>
+        </>
+      ) : null}
+
+      {approval.status === "executed" && approval.result?.invite_url ? (
+        <div className="approval-result">
+          <a href={approval.result.invite_url} target="_blank" rel="noreferrer" className="invite-link">{approval.result.invite_url}</a>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void copyLink()}>{copied ? "Copied" : "Copy link"}</button>
+        </div>
+      ) : null}
+
+      {["approved", "executed"].includes(approval.status) && approval.execution_status !== "succeeded" ? (
+        <div className="card-foot">
+          {approval.execution_error ? <div className="inline-error">{approval.execution_error}</div> : <p className="muted small">Working on creating the link…</p>}
+          {["failed", "blocked"].includes(approval.execution_status) ? (
+            <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void act(() => api.post<ApprovalView>(`/api/approvals/${approval.id}/retry`, {}))}>Retry safely</button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {approval.status === "rejected" ? <p className="muted small">Nothing was created or sent.</p> : null}
+      {approval.consent ? <p className="muted small">Consent recorded: “{approval.consent.basis}” · {formatWhen(approval.consent.confirmed_at)}</p> : null}
+    </section>
+  );
+}
+
+export function NoticeCardView({ card }: { card: ErrorCard }) {
+  return (
+    <section className={`card card-compact notice-${card.tone}`}>
+      <div className="skill-name">{card.title}</div>
+      <p className="muted small">{card.detail}</p>
+    </section>
+  );
+}
+
+export function ActionsRow({ actions, onAction, busy }: { actions: MessageAction[]; onAction: (action: MessageAction) => void; busy: boolean }) {
+  if (!actions.length) return null;
+  return (
+    <div className="msg-actions">
+      {actions.map((action, index) => (
+        <button key={index} type="button" className="chip" disabled={busy} onClick={() => onAction(action)}>
+          {action.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function InlineMessageTime({ iso }: { iso: string }) {
+  return <span className="msg-time">{formatTime(iso)}</span>;
+}
+
+export function Spinner({ label }: { label?: string }): ReactNode {
+  return <span className="spinner-wrap"><span className="spinner" />{label ? <span className="muted small">{label}</span> : null}</span>;
+}

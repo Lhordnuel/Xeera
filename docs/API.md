@@ -1,0 +1,378 @@
+# API contract
+
+Two surfaces are documented here: Xeera's own HTTP API (consumed by the React
+UI) and the Vaultio recruiter API that Xeera consumes. The Vaultio side lives
+in the Vaultio repository (`supabase/functions/vaultio-api/`).
+
+## Xeera HTTP API
+
+Base path `/api`. All responses are JSON. Successful responses wrap payloads as
+`{ "data": … }`; errors use:
+
+```json
+{ "error": { "code": "some_code", "message": "Human readable", "details": {} } }
+```
+
+`details` is optional. `Cache-Control: no-store` is set on error responses.
+
+### Authentication
+
+Send the `xeera_session` cookie (HttpOnly, SameSite=Lax, `Secure` in
+production, set by login/register). The session resolves both the user and the
+**active workspace** (organisation); no endpoint accepts an organisation ID from
+the client. Missing/expired sessions get `401 unauthorized` and the cookie is
+cleared. Workspaces have an `account_type` of `company` or `talent`.
+
+Public endpoints (no session): `GET /api/health`, `POST /api/auth/login`,
+`POST /api/auth/register`, `GET /api/integrations/vaultio/oauth/callback`
+(protected by one-time server-side OAuth state + PKCE, not a cookie).
+
+Every response carries `X-Content-Type-Options`, `Referrer-Policy`,
+`X-Frame-Options` and a strict `Content-Security-Policy`. Auth endpoints are
+rate limited per client IP (50 per 5 minutes), chat message posts per user (90
+per minute) and OAuth starts per user (40 per 5 minutes); exceeding a limit
+returns `429 rate_limited` with `Retry-After`.
+
+| Method & path | Purpose |
+| --- | --- |
+| `GET /api/health` | `{ ok: true, service: "xeera", version }` |
+| `POST /api/auth/login` | Body `{ email, password, organization_id? }`; sets cookie; returns session payload |
+| `POST /api/auth/register` | Body `{ email, password, display_name, account_type: "company" \| "talent", company_name? (required for company) }`; creates the user + personal workspace; 201 with session payload |
+| `POST /api/auth/logout` | Deletes session row and cookie; `{ ok: true }` |
+| `GET /api/session` | `{ user, organization, account_type, memberships[] }` |
+| `POST /api/session/organization` | Body `{ organization_id }`; verifies live membership; returns updated session payload |
+| `PATCH /api/auth/profile` | Body `{ display_name }`; returns updated session payload |
+| `POST /api/auth/password` | Body `{ current_password, new_password (8–200) }`; revokes all other sessions for the user, keeps the current one |
+
+Session payload: `{ user: { id, email, display_name, organizations[] },
+organization: { id, name }, account_type: "company" | "talent", memberships:
+[{ id, name, role, account_type }] }`.
+
+Login/register errors: `400 validation_error`, `400 invalid_credentials`
+(missing fields), `401 invalid_credentials`, `403 forbidden` (not a member of
+the requested workspace), `403 no_organization`, `409 email_taken`.
+
+### Vaultio connection
+
+| Method & path | Purpose |
+| --- | --- |
+| `GET /api/integrations/vaultio` | Connection view or `null`: provider, `account_type` (`company \| talent`), status, external account, base URL, scopes, key fingerprint, last verified/error. Never returns the key. |
+| `POST /api/integrations/vaultio/connect` | Body `{ api_key, base_url? }`. Validates format/URL, calls `/me` live, checks the key's account type matches the workspace and that all required scopes are granted, encrypts and stores. Returns the view. |
+| `POST /api/integrations/vaultio/oauth/start` | Begins Connect Vaultio. Creates a one-time state row (hashed state + encrypted PKCE verifier) and returns `{ authorize_url, state, expires_at, redirect_uri, account_type, scopes }`. |
+| `GET /api/integrations/vaultio/oauth/callback` | Public. Validates one-time state, exchanges `code` at Vaultio `/oauth/token` with the PKCE verifier, verifies the issued key via `/me`, stores it, then `302` redirects to `<XEERA_PUBLIC_URL>/?vaultio=connected&account_type=…` or `/?vaultio=error&reason=<code>`. |
+| `POST /api/integrations/vaultio/verify` | Re-checks `/me`. 200 active, or `409 invalid_credentials` and marks `reauthorization_required`. |
+| `DELETE /api/integrations/vaultio` | Revokes: deletes the encrypted secret, sets status `revoked`. |
+| `GET /api/integrations/vaultio/roles` | Company workspaces only. Lists Vaultio roles through the typed registry (audited). |
+
+Required scopes: company keys need `roles:read`, `applicants:read`,
+`candidates:read`, `evidence:read` (optional `assessment:invite`); talent keys
+need `talent:profile:read`, `talent:evidence:read`, `talent:jobs:read`.
+Connect errors: `400 invalid_api_key`, `400 invalid_base_url`, `422
+account_type_mismatch`, `422 organization_required`, `422
+talent_profile_required`, `422 invalid_credentials`, `422 insufficient_scopes`
+(`details.missing_scopes`). OAuth callback error reasons: `invalid_state`,
+`state_expired`, `access_denied`, `provider_error`, `missing_code`,
+`state_unreadable`, `token_exchange_failed`, `account_type_mismatch`,
+`token_rejected`, `connect_failed`. Connection/verify errors: `409
+integration_missing`, `409 integration_revoked`, `409
+reauthorization_required`, `409 missing_scope`.
+
+### Conversations and chat
+
+| Method & path | Purpose |
+| --- | --- |
+| `GET /api/conversations` | Caller's conversations in the active organisation (summaries with last message). |
+| `POST /api/conversations` | Body `{ title? }`; creates a conversation (201). |
+| `GET /api/conversations/:id` | `{ conversation, messages[] }`; 404 if not owned by the caller in this organisation. |
+| `POST /api/conversations/:id/messages` | Body `{ content (1–4000), client_message_id?, role_id?, action?, job_id?, research_report_id?, timezone_offset_minutes? }`; returns `{ conversation, messages[], mission }`. |
+
+Chat behaviour (recruiter, `company` workspaces):
+
+- A repeated `client_message_id` in the same conversation returns the existing
+  state without inserting another message or mission.
+- `action: "screen_role"` / `role_id` / screening verbs ("screen", "review
+  applicants", …) start screening. If a role matches the message it is chosen;
+  otherwise Xeera lists role chips (`{ label, kind: "screen_role", role_id }`).
+- Messages about invitations return guidance only — they never create an
+  approval or call Vaultio.
+- If Vaultio is not connected, needs reauthorization, or is revoked, the reply
+  explains and offers actions (`connect`, `open_approvals`) without creating a
+  mission.
+- `mission` is the created mission view or `null`. New missions start `queued`;
+  the worker does the work. Assistant messages carry inline `metadata.cards`
+  (`mission`, `approvals`, `notice`, …) and `metadata.actions` chips.
+
+Chat behaviour (talent, `talent` workspaces) — `mission` is always `null`:
+
+- Intake comes first: Xeera asks six structured questions in order and saves
+  each answer (`intake_progress` card). Greetings/help during intake do not get
+  saved as answers.
+- Before Vaultio is connected the reply is a `connect_vaultio` card.
+- Once connected: `refresh`/`report`/`evidence` regenerates the verified report
+  (`verification_report` card); `find jobs` sources jobs (`jobs` card); a job
+  chip / `action: "research_job"` + `job_id` builds cited research
+  (`company_research` card); `draft`/`pitch` creates a pitch draft (`pitch`
+  card); `approve` approves the latest draft; `changes: …` requests changes;
+  schedule phrases (“every Monday at 09:00 find new jobs”) create a schedule
+  (`schedule` card). Short replies like “next”/“ok” continue the current step.
+
+### Talent workspace (`talent` accounts only; `403 talent_account_required` otherwise)
+
+| Method & path | Purpose |
+| --- | --- |
+| `GET /api/talent/profile` | Intake view: `{ step, intake, next_field, next_question, answered, total, updated_at }`. Steps: `intake → connect → verify → jobs → research → pitch → ready`. |
+| `PUT /api/talent/intake` | Body `{ field, value }`; saves one intake answer. |
+| `GET /api/talent/report` | Latest verified report snapshot or `null`. |
+| `POST /api/talent/report` | Reads `/talent/profile` + `/talent/evidence` via the typed tool executor and stores a new verified report. |
+| `GET /api/talent/jobs` | Latest job-sourcing run (`jobs[]` with `source`, `confidence`, `caveat`, `url`, …) or `null`. |
+| `POST /api/talent/jobs/source` | Sources jobs: Vaultio recommendations → Vaultio cached external listings → optional web-search leads (`web_result_unverified`). 201. |
+| `GET /api/talent/jobs/:id` | One sourced job (refreshed with fetched listing text after research). |
+| `GET /api/talent/research` / `GET /api/talent/research/:id` | Stored company research reports. |
+| `POST /api/talent/research` | Body `{ sourced_job_id }` (or `job_id`). Fetches the listing page for web leads, runs the configured search provider, fetches up to four pages and builds a cited report + solution angle. 201. |
+| `GET /api/talent/pitches` / `GET /api/talent/pitches/:id` | Pitch drafts. |
+| `POST /api/talent/pitches` | Body `{ research_report_id?, sourced_job_id? }`; drafts a pitch from Vaultio-labelled evidence + cited research. 201. |
+| `PATCH /api/talent/pitches/:id` | Body `{ subject?, body? }`; the talent edits their draft (draft / changes_requested only; approved drafts are locked with `409 pitch_already_approved`). |
+| `POST /api/talent/pitches/:id/approve` | Human approval gate. Marks the draft approved; delivery stays `draft_ready_not_sent`. |
+| `POST /api/talent/pitches/:id/request-changes` | Body `{ feedback }`; records requested changes. |
+| `GET /api/talent/pitches/:id/export?format=text\|markdown\|json\|mailto` | Export an **approved** draft (`409 pitch_not_approved` before approval). Always `delivery: "draft_ready_not_sent"`, `sent_by_xeera: false`; `mailto` returns a `mailto:` URL with no recipient. |
+
+Company research report fields: `id`, `organization_id`, `generated_at`, `job`,
+`search_provider`, `web_research_status` (`completed | partial | not_configured
+| no_results`), `notices[]`, `sections[]` (each claim has `quote` and
+`citation_ids`), `unknowns[]`, `solution_angle` (`summary`, `evidence_basis[]`,
+`job_needs[]`, `cautions[]`), `citations[]` (`url`, `title`, `quote`,
+`fetched_at`, `source_kind`), `sources[]`, `disclosure`, `model`.
+
+### Schedules, activity, computer
+
+| Method & path | Purpose |
+| --- | --- |
+| `GET /api/schedules` | Caller's schedules in the active workspace. |
+| `POST /api/schedules` | Body `{ title?, prompt, kind: "job_scan" \| "evidence_check" \| "reminder", cadence: "daily" \| "weekly" \| "monthly" \| "once", time_of_day: "HH:MM", day_of_week? (0–6, weekly), day_of_month? (1–28, monthly), timezone_offset_minutes? (-840–840) }`. 201. |
+| `PATCH /api/schedules/:id` | Update fields and/or `status: "active" \| "paused"`. |
+| `DELETE /api/schedules/:id` | Delete a schedule. |
+| `POST /api/schedules/:id/run` | Run a schedule immediately; the result lands in a new conversation. |
+| `GET /api/activity?limit=` | Activity feed for the active workspace (`kind`, `title`, `detail`, `status`, `refs`, `created_at`). |
+| `GET /api/computer` | Snapshot: `{ account_type, integration, counts, activity[], generated_at }`. |
+
+Each due schedule run starts a fresh conversation titled `Scheduled: <title>`
+and runs its prompt through the normal chat orchestration. `once` schedules
+pause themselves after running. Run errors are recorded on the schedule and in
+the activity feed.
+
+### Missions
+
+| Method & path | Purpose |
+| --- | --- |
+| `GET /api/missions?conversation_id=` | Organisation-scoped mission views (newest first). |
+| `POST /api/missions` | Body `{ role_id, conversation_id? }`; optional `Idempotency-Key` header (scoped per organisation) returns the existing mission. 201 with mission view. |
+| `GET /api/missions/:id` | `{ mission, report, approvals }`; 404 across organisations. |
+| `POST /api/missions/:id/resume` | Re-queues a `failed` or `blocked` mission from its checkpoint. `409 mission_not_resumable` for other states; `409 reauthorization_required` if the connection is unusable. |
+| `POST /api/missions/:id/cancel` | Cancels a queued mission. `409 mission_not_cancellable` otherwise. |
+| `GET /api/missions/:id/tool-executions` | Tool-call log for the mission (`tool_name`, `idempotency_key`, `status`, `attempt_count`, `input`, `result`, `error`, timings), max 500. |
+| `POST /api/missions/:id/approvals` | Prepare an assessment invitation approval. See below. 201. |
+
+Mission view fields: `id`, `organization_id`, `mission_type` (`screening`),
+`objective`, `status` (`queued | running | awaiting_approval | completed |
+blocked | failed | cancelled`), `external_role_id`, `role_title`, `progress:
+{ phase, label, completed, total }`, `result` (reviewed, label counts, report
+id), `error: { code, message, recovery?, retryable? } | null`, `report_id`,
+`conversation_id`, timestamps.
+
+Report view:
+
+```json
+{
+  "id": "…",
+  "mission_id": "…",
+  "generated_at": "…",
+  "summary": {
+    "methodology_version": "…",
+    "role": { "id": "…", "title": "…", "required_skills": ["…"] },
+    "criteria": [{ "skill": "…", "weight": 1 }],
+    "label_counts": { "proven": 0, "partial": 0, "not_shown": 0, "not_assessed": 0 },
+    "total_applicants": 30,
+    "reviewed": 30,
+    "unreviewed": [{ "candidate_id": "…", "reason": "…" }],
+    "data_coverage": {
+      "applicants_retrieved": 30, "applicants_reviewed": 30,
+      "applicants_failed": 0, "pages_retrieved": 3, "truncated": false
+    },
+    "sources": {
+      "evidence_sources_observed": ["…"],
+      "model": { "provider": "deterministic", "model": null, "used_for": "…", "prompt_version": null }
+    },
+    "narrative": "…",
+    "ranking_method": "…",
+    "limitations": ["…"],
+    "untrusted_content_notice": "…",
+    "generated_at": "…",
+    "role_context_chars_reviewed": 1234
+  },
+  "findings": [
+    {
+      "candidate_id": "…",
+      "candidate_name": "…",
+      "evidence_status": "proven | partial | not_shown | not_assessed",
+      "review_priority": 58.3,
+      "priority_explanation": "…",
+      "confidence": 0.708,
+      "confidence_label": "high evidence coverage",
+      "human_review_required": true,
+      "strengths": [{ "skill": "…", "status": "proven", "rationale": "…", "evidence_refs": [] }],
+      "gaps": [],
+      "skills": [{ "skill": "…", "status": "…", "rationale": "…", "evidence_refs": [] }],
+      "profile_summary": { "headline": "…", "years_of_experience": 5, "…": "…" },
+      "assessment_attempts": [{ "assessment_id": "…", "status": "completed", "completed_at": "…" }],
+      "uncertainty_notes": ["…"],
+      "untrusted_content_flags": [],
+      "suggested_next_step": "…"
+    }
+  ]
+}
+```
+
+Prepare-approval body: `{ candidate_id, custom_message? (≤2000), deadline_at?
+(ISO-8601), candidate_cap? (int 1–10000) }`. Errors: `400 validation_error`,
+`404 not_found`, `404 candidate_not_in_report`, `409 report_not_ready`, `409
+missing_scope` (no `assessment:invite`). Repeated requests for the same
+candidate return the existing approval.
+
+### Approvals
+
+| Method & path | Purpose |
+| --- | --- |
+| `GET /api/approvals?status=` | Organisation-scoped approvals (newest first), optionally filtered by `status`. |
+| `POST /api/approvals/:id/approve` | Body `{ consent_confirmed: true, consent_basis: "3–500 chars" }`. Records decision + attestation, queues execution. |
+| `POST /api/approvals/:id/reject` | Body `{ reason? }`; records rejection, no external call. |
+| `POST /api/approvals/:id/retry` | Re-queues an approved approval whose execution is `failed` or `blocked` (and the connection is usable). |
+
+Approve errors: `422 consent_required` when `consent_confirmed` is not exactly
+`true` or `consent_basis` is missing/too short after trimming; `400
+validation_error` for wrong types or a basis longer than 500 characters; `409
+approval_not_pending` for any non-`pending` approval; `404` across
+organisations. Retry errors: `409 approval_not_retryable`, `409
+reauthorization_required`, `409 missing_scope`, `409 integration_revoked`.
+
+Approval view: `id`, `organization_id`, `mission_id`, `requested_from`,
+`action_type` (`assessment_invitation`), `action_payload` (role, candidate,
+custom message, deadline, consent text, delivery note), `status` (`pending |
+approved | rejected | expired | executed`), `execution_status` (`not_started |
+queued | started | retrying | succeeded | failed | blocked`), `consent`, `result`
+(invitation ID/URL, `verified: true`, `verified_at`, `delivery:
+"link_only_not_sent"`, `delivery_note`), `last_error: { code, message,
+recovery? } | null`, `decided_by`, `decided_at`, timestamps.
+
+### Ledger
+
+`GET /api/ledger?mission_id=&limit=` — append-only audit entries for the active
+organisation, newest first, `limit` 1–200 (default 100). Entry fields:
+`id`, `organization_id`, `mission_id`, `actor_type` (`user | agent | system |
+integration`), `actor_id`, `actor_name`, `action`, `target_type`, `target_id`,
+`status`, `explanation`, `evidence`, `created_at`.
+
+### Error codes (Xeera)
+
+`validation_error` (400), `unauthorized` (401), `forbidden` (403),
+`talent_account_required` / `company_account_required` (403), `not_found`
+(404), `rate_limited` (429), `*_not_pending` / `*_not_resumable` /
+`*_not_cancellable` / `pitch_not_approved` / `pitch_already_approved` /
+`research_required` / `job_required` / `integration_*` / `missing_scope` /
+`account_type_mismatch` / `report_not_ready` / `invalid_credentials` (409),
+`consent_required` (422), `insufficient_scopes` (422), `internal_error` (500),
+`provider_schema` (502), `vaultio_<code>` (502/503 — upstream failures, with
+`details.provider_status` and `details.provider_request_id`).
+
+---
+
+## Vaultio API consumed by Xeera
+
+Base URL: `https://qnlvdeozmdoarhmkudwa.supabase.co/functions/v1/vaultio-api/api/v1`
+(override with `VAULTIO_API_BASE_URL`). Implemented in the Vaultio repo as Edge
+Function `vaultio-api` (`verify_jwt = false`; it authenticates scoped API keys
+`vltio_live_<48 hex>` or Supabase user JWTs itself). Vaultio issues per-account
+keys: organisation keys for company workspaces and talent keys for personal
+talent accounts.
+
+- **Auth:** `Authorization: Bearer <api key>` (or a Supabase JWT for account
+  management / OAuth consent).
+- **Tenant header:** `X-Organization-Id` for organisation keys (derived by
+  Xeera from `GET /me`). Talent keys are scoped by the key itself and never
+  send it.
+- **Envelope:** `{ "data": …, "pagination"?: { "limit", "next_cursor", "has_more" }, "request_id": "…" }`.
+- **Errors:** HTTP status with `{ "error": { "code", "message", "details"? }, "request_id" }`.
+- **Pagination:** cursor-based (`limit`, `cursor`); list endpoints return
+  top-level `pagination.next_cursor`.
+
+| Method & path | Scope | Notes |
+| --- | --- | --- |
+| `GET /me` | any valid key | Organisation / talent profile, `account_type`, key name, credential type, scopes, API version. Used on connect, verify and OAuth completion. |
+| `GET /roles?limit=&cursor=&status=` | `roles:read` | Roles owned by the key's organisation. |
+| `GET /roles/:id` | `roles:read` | Role detail including `required_skills`. Cross-org → 404. |
+| `GET /roles/:id/applicants?limit=&cursor=&status=&stage=` | `applicants:read` | Paginated applicants for the role. Xeera requests `limit=50` and follows `next_cursor`. |
+| `GET /candidates/:id` | `candidates:read` | Profile + applications (including the role-specific cover letter and `has_cv`). Cross-org candidate → 404. |
+| `GET /candidates/:id/evidence?role_id=` | `evidence:read` | Evidence items normalised by Vaultio (see below), evidence graph, assessment attempts. Cross-org → 404. |
+| `GET /assessments/:id/results` | `evidence:read` | Completed assessment result and skill evidence (available in the registry; not needed by the MVP screening loop). |
+| `POST /assessment-invitations` | `assessment:invite` | Requires `Idempotency-Key` and body `{ role_id, candidate_id, custom_message?, deadline_at?, candidate_cap?, consent: { confirmed: true, basis } }`. Returns the invitation; replays return the same invitation with `Idempotent-Replayed: true`; reuse with a different body → 409. |
+| `GET /assessment-invitations/:id` | `roles:read` | Used to independently verify a created invitation. |
+| `GET /talent/profile` | `talent:profile:read` | The connected talent's own Vaultio profile and verified-profile settings. Organisation keys get `403 talent_account_required`. |
+| `GET /talent/evidence` | `talent:evidence:read` | The connected talent's own `verified_skill_assessments`, evidence items, pending assessments and online-presence status (tokens/emails excluded). |
+| `GET /talent/jobs/matches?limit=` | `talent:jobs:read` | The connected talent's `job_recommendations` joined to jobs + keyword-ranked `external_jobs_cache` entries. |
+| `POST /oauth/token` | none (PKCE) | Public token exchange: `{ grant_type: "authorization_code", client_id: "xeera", code, code_verifier, redirect_uri }`. Validates the PKCE S256 challenge and one-time 5-minute code, then returns `{ access_token, token_type: "Bearer", scope, credential_type: "api_key", key, account: { type, organization, talent } }` — a freshly issued scoped key shown once. |
+| `GET /webhooks/events` | any valid key | Event catalogue and signature requirements (see `docs/WEBHOOKS.md`). |
+
+### Connect Vaultio (OAuth-style consent, PKCE S256)
+
+The browser flow is: Xeera `POST /api/integrations/vaultio/oauth/start` →
+redirect to Vaultio `<VAULTIO_APP_BASE_URL>/connect/xeera` with `client_id=xeera`,
+`redirect_uri`, `response_type=code`, `code_challenge`,
+`code_challenge_method=S256`, `state`, `scope` → the signed-in Vaultio user
+approves a company organisation or their talent profile
+(`GET/POST /oauth/authorize` on the Vaultio API, JWT-authenticated) → Vaultio
+redirects to Xeera's callback with `code` + `state` (or `error=access_denied`)
+→ Xeera exchanges the code at `POST /oauth/token` using its stored PKCE verifier
+→ the returned key is verified via `/me` and encrypted at rest. The state row is
+one-time and expires after 10 minutes; authorization codes are one-time and
+expire after 5 minutes. Redirect URIs must be in Vaultio's
+`VAULTIO_OAUTH_REDIRECT_URIS` allowlist (`Xeera`'s callback).
+
+### Evidence fields Xeera relies on
+
+Each evidence item: `candidate_id`, `assessment_id`, `role_id`, `skill`,
+`status` (`proven | partial | not_assessed`), `evidence_summary`,
+`artifact_refs[]`, `assessed_at`, `assessment_version`, `source`, plus optional
+`raw_relation` (`supports | contradicts | …`), `confidence`, `scores`. Item-level
+statuses are normalised by Vaultio:
+
+- assessment-sourced `supports` → `proven`;
+- other supporting/partial relations, repo/work signals or `contradicts` →
+  `partial`;
+- claimed with no supporting evidence → `not_assessed`;
+- nothing → `not_shown`.
+
+Evidence graph rows are public-safe (active, non-private, non-rejected);
+contradicting evidence requires human approval in Vaultio. Standalone graded
+`verified_skill_assessments` and org-scoped legacy assessment attempts are
+included as context only.
+
+### Invitation response fields
+
+`id`, `role_id`, `role_title`, `is_active`, `candidate_cap`, `deadline_at`,
+`custom_message`, `invite_url` (`<app>/apply/<token>`), `created_at`,
+`updated_at`, `delivery: "link_only_not_sent"`, `delivery_note`. On creation
+Xeera also receives `created` and `consent_recorded`.
+
+Xeera's verification step requires: matching `id`, matching `role_id`,
+`is_active === true`, and an `http(s)` `invite_url`. Vaultio does not send
+email; delivery is the recruiter's responsibility.
+
+### Error mapping in Xeera
+
+| Upstream condition | Xeera behaviour |
+| --- | --- |
+| 401 | Mark connection `reauthorization_required`; block work; surface `reauthorization_required` |
+| 403 | Treat as `missing_scope`; do not retry blindly |
+| 404 on candidate/evidence | Record the candidate as unreviewed, not as a negative finding |
+| 429 / 5xx / network / timeout | Retryable: client retries reads (3 attempts) then mission fails over to outbox backoff; invitations are not retried inside the client so the outbox owns retries with the same idempotency key |
+| 409/422 on invitation create | Permanent failure (`execution_status: failed`), recruiter can retry later with the same key |
+| Non-conforming payload | `provider_schema` 502, no state written |

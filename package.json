@@ -1,0 +1,36 @@
+{
+  "name": "xeera",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Xeera — the conversational work partner for recruiting. Vaultio verifies ability; Xeera gets the work done.",
+  "scripts": {
+    "dev:api": "tsx watch src/server/index.ts",
+    "dev:web": "vite --port 5173",
+    "start": "tsx src/server/index.ts",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.14.1",
+    "hono": "^4.7.7",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zod": "^3.24.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.1.2"
+  },
+  "engines": {
+    "node": ">=22.5"
+  }
+}

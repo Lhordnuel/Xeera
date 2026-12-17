@@ -1,0 +1,394 @@
+import type {
+  Citation,
+  CompanyResearchReport,
+  ResearchClaim,
+  ResearchSection,
+  ResearchSource,
+  SearchResult,
+  SolutionAngle,
+  SourcedJob,
+  TalentVerificationReport,
+} from "../../shared/domain";
+import type { XeeraConfig } from "../config";
+import { newId, nowIso } from "../crypto";
+import { fetchPage, SearchProviderError, type SearchProvider } from "../research/provider";
+
+const REFERENCE_STOP_WORDS = new Set([
+  "the", "and", "for", "with", "our", "this", "that", "role", "job", "company", "team", "you", "your", "are", "will", "from", "have", "has", "was", "were", "into", "about", "over", "more", "than", "they", "their", "them", "who", "what", "when", "where", "which", "while", "with", "within", "across", "using", "use", "join", "looking", "work", "working", "years", "experience", "senior", "junior", "lead", "staff",
+]);
+
+function normalizeText(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+function splitSentences(text: string): string[] {
+  return text
+    .split(/\n+|(?<=[.!?])\s+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length >= 25);
+}
+
+function tokensOf(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^a-z0-9+#]+/)
+    .filter((token) => token.length >= 3 && !REFERENCE_STOP_WORDS.has(token));
+}
+
+function isBoilerplateSentence(sentence: string): boolean {
+  return /\b(cookie|cookies|privacy policy|terms of service|all rights reserved|subscribe to|sign in|log in|javascript|enable cookies)\b/i.test(sentence);
+}
+
+/** Pick verbatim sentences from fetched page text that mention the company/role/skills. */
+export function pickQuotes(
+  pageText: string,
+  context: { company: string | null; roleTitle: string; skills: string[] },
+  maxQuotes = 3,
+): string[] {
+  const sentences = pageText
+    .split(/\n+|(?<=[.!?])\s+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length >= 40 && part.length <= 420 && !isBoilerplateSentence(part));
+  const keywords = new Set<string>([
+    ...tokensOf(context.company ?? ""),
+    ...tokensOf(context.roleTitle),
+    ...context.skills.flatMap((skill) => tokensOf(skill)),
+  ]);
+  const scored = sentences.map((sentence, index) => {
+    const lower = sentence.toLowerCase();
+    let score = 0;
+    for (const keyword of keywords) if (lower.includes(keyword)) score += 1;
+    return { sentence, index, score };
+  });
+  const matched = scored.filter((item) => item.score > 0).sort((a, b) => b.score - a.score || a.index - b.index);
+  const chosen = (matched.length ? matched : scored).slice(0, maxQuotes);
+  const out: string[] = [];
+  for (const item of chosen) {
+    const quote = item.sentence;
+    // Only keep quotes that are verbatim substrings of the fetched page text.
+    if (!pageText.includes(quote)) continue;
+    if (out.some((existing) => existing === quote)) continue;
+    out.push(quote);
+  }
+  return out;
+}
+
+function budgetText(budget: unknown): string | null {
+  if (budget === null || budget === undefined) return null;
+  if (typeof budget === "string") return budget.trim() || null;
+  if (typeof budget === "number") return String(budget);
+  if (typeof budget === "object") {
+    const record = budget as Record<string, unknown>;
+    const parts = ["min", "max", "amount", "currency", "type"]
+      .filter((key) => record[key] !== undefined && record[key] !== null && record[key] !== "")
+      .map((key) => `${key}: ${String(record[key])}`);
+    if (parts.length) return parts.join(", ");
+    try {
+      return JSON.stringify(budget).slice(0, 200);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export { budgetText };
+
+export interface BuildResearchInput {
+  reportId?: string;
+  organizationId: string;
+  generatedAt?: string;
+  job: SourcedJob;
+  talentReport: TalentVerificationReport | null;
+  provider: SearchProvider | null;
+  search: XeeraConfig["search"];
+  fetchImpl?: typeof fetch;
+  model?: { provider: string; model: string };
+  /** Extra honest notices from the caller (e.g. listing-page fetch failures). */
+  extraNotices?: string[];
+}
+
+/**
+ * Deterministic company research built only from (a) the sourced job listing
+ * and (b) fetched public pages returned by the configured search provider.
+ * Every claim carries a citation id pointing at a citation with URL, verbatim
+ * quote and fetch time. No employer facts are invented; unknowns are listed.
+ */
+export async function buildCompanyResearch(input: BuildResearchInput): Promise<CompanyResearchReport> {
+  const { job, provider, search } = input;
+  const reportId = input.reportId ?? newId();
+  const generatedAt = input.generatedAt ?? nowIso();
+  const notices: string[] = [...(input.extraNotices ?? [])];
+  const unknowns: string[] = [];
+  const citations: Citation[] = [];
+  const sources: ResearchSource[] = [];
+  const sections: ResearchSection[] = [];
+
+  const description = normalizeText(job.description ?? "");
+  const listingText = description || normalizeText(job.snippet ?? "");
+
+  // --- 1. Job listing citation (Vaultio-sourced listing text)
+  let listingCitation: Citation | null = null;
+  if (listingText && job.url) {
+    const listingKind = job.listing_kind ?? (job.source === "web_search" ? "search_result" : "vaultio_job_listing");
+    const suffix = listingKind === "vaultio_job_listing" ? "job listing" : listingKind === "search_result" ? "search result snippet" : "fetched listing page";
+    listingCitation = {
+      id: newId(),
+      url: job.url,
+      title: `${job.title}${job.company ? ` — ${job.company}` : ""} (${suffix})`,
+      quote: listingText.slice(0, 320),
+      fetched_at: job.retrieved_at,
+      source_kind: listingKind,
+    };
+    citations.push(listingCitation);
+  }
+
+  // --- 2. Listing section
+  const listingClaims: ResearchClaim[] = [];
+  if (listingCitation) {
+    const sentences = splitSentences(listingText).slice(0, 4);
+    for (const sentence of sentences) {
+      if (!listingText.includes(sentence)) continue;
+      listingClaims.push({
+        id: newId(),
+        text: sentence,
+        quote: sentence,
+        citation_ids: [listingCitation.id],
+      });
+    }
+    for (const skill of job.required_skills.slice(0, 6)) {
+      if (!skill.trim()) continue;
+      listingClaims.push({
+        id: newId(),
+        text: `The listing names “${skill}” as a required skill.`,
+        quote: skill,
+        citation_ids: [listingCitation.id],
+      });
+    }
+  } else {
+    unknowns.push("The job listing URL or text was not available, so role requirements could not be quoted.");
+  }
+  if (listingClaims.length) {
+    sections.push({ heading: "What the listing asks for", claims: listingClaims.slice(0, 8) });
+  }
+
+  // --- 3. Web search + fetch
+  let webStatus: CompanyResearchReport["web_research_status"] = "not_configured";
+  let fetchedPages = 0;
+  let searchErrors = 0;
+  const sourceByUrl = new Map<string, ResearchSource>();
+
+  if (!provider) {
+    notices.push("No web search provider is configured, so company research is limited to the job listing and no company claims are made from the web.");
+  } else {
+    const subject = job.company?.trim() || job.title;
+    const queries = job.company?.trim()
+      ? [`${job.company} company overview`, `${job.company} ${job.title} role`]
+      : [`${job.title} company role overview`];
+    const collected: Array<{ result: SearchResult; query: string }> = [];
+    const seen = new Set<string>([job.url ?? ""]);
+    for (const query of queries) {
+      try {
+        const results = await provider.search(query, { maxResults: search.maxResults });
+        for (const result of results) {
+          if (!result.url || seen.has(result.url)) continue;
+          seen.add(result.url);
+          collected.push({ result, query });
+        }
+      } catch (error) {
+        searchErrors += 1;
+        const message = error instanceof Error ? error.message : "search failed";
+        notices.push(`Web search failed for “${query}”: ${message}`);
+      }
+    }
+
+    const maxFetch = Math.min(4, Math.max(0, search.maxResults));
+    for (let index = 0; index < collected.slice(0, 12).length; index++) {
+      const { result, query } = collected[index];
+      sources.push({
+        id: newId(),
+        url: result.url,
+        title: result.title || null,
+        query,
+        fetched_at: generatedAt,
+        status: "search_result_only",
+        http_status: null,
+        error: null,
+        char_count: null,
+        provider: provider.name,
+      });
+      sourceByUrl.set(result.url, sources[sources.length - 1]);
+    }
+
+    const toFetch = collected.slice(0, maxFetch);
+    let fetchFailures = 0;
+    for (const { result } of toFetch) {
+      const source = sourceByUrl.get(result.url)!;
+      try {
+        const page = await fetchPage(result.url, {
+          allowPrivateHosts: search.allowPrivateHosts,
+          timeoutMs: search.timeoutMs,
+          maxChars: search.maxPageChars,
+          fetchImpl: input.fetchImpl,
+        });
+        fetchedPages += 1;
+        source.status = "fetched";
+        source.http_status = page.http_status;
+        source.char_count = page.text.length;
+        source.title = page.title ?? result.title ?? source.title;
+        source.fetched_at = page.fetched_at;
+        const quotes = pickQuotes(page.text, {
+          company: job.company,
+          roleTitle: job.title,
+          skills: job.required_skills,
+        });
+        for (const quote of quotes) {
+          citations.push({
+            id: newId(),
+            url: page.final_url,
+            title: page.title ?? result.title ?? null,
+            quote,
+            fetched_at: page.fetched_at,
+            source_kind: "web_page",
+          });
+        }
+      } catch (error) {
+        fetchFailures += 1;
+        source.status = "failed";
+        source.error = error instanceof SearchProviderError ? `${error.code}: ${error.message}` : (error instanceof Error ? error.message : "fetch failed");
+        source.fetched_at = nowIso();
+      }
+    }
+
+    if (fetchedPages > 0) {
+      webStatus = searchErrors > 0 || fetchFailures > 0 ? "partial" : "completed";
+      if (fetchFailures > 0) {
+        notices.push(`${fetchFailures} of ${toFetch.length} search result page(s) could not be fetched; only fetched pages are cited as evidence.`);
+      }
+    } else if (collected.length > 0) {
+      webStatus = "partial";
+      notices.push("Search found pages but none could be fetched. Search snippets alone are not treated as cited evidence, so no company claims are made from them.");
+    } else {
+      webStatus = "no_results";
+      notices.push(`Web search returned no usable public pages about ${subject}.`);
+    }
+  }
+
+  // --- 4. Web claims section (verbatim quotes from fetched pages only)
+  const webCitations = citations.filter((citation) => citation.source_kind === "web_page");
+  if (webCitations.length) {
+    sections.push({
+      heading: "Company & role research — quoted from fetched public pages",
+      claims: webCitations.slice(0, 10).map((citation) => ({
+        id: newId(),
+        text: citation.quote,
+        quote: citation.quote,
+        citation_ids: [citation.id],
+      })),
+    });
+  } else if (provider) {
+    unknowns.push("No public company pages were fetched, so this report makes no company claims beyond the job listing.");
+  }
+
+  if (fetchedPages > 0) {
+    unknowns.push("Team structure, culture, compensation and internal roadmap are not asserted beyond the quoted passages.");
+  } else {
+    unknowns.push("Company size, funding, culture and team structure were not verified from fetched public pages.");
+  }
+  unknowns.push("Verify time-sensitive facts on the linked pages before relying on them.");
+
+  // --- 5. Solution angle
+  const basisSource = input.talentReport?.verified_skills ?? [];
+  const rank = { proven: 3, partial: 1, not_shown: 0, not_assessed: 0 } as const;
+  const evidence_basis = [...basisSource]
+    .sort((a, b) => rank[b.status] - rank[a.status] || a.skill.localeCompare(b.skill))
+    .slice(0, 8)
+    .map((item) => ({ skill: item.skill, status: item.status, note: item.summary }));
+
+  const job_needs: SolutionAngle["job_needs"] = [];
+  if (listingCitation) {
+    for (const skill of job.required_skills.slice(0, 3)) {
+      if (!skill.trim()) continue;
+      const sentence = splitSentences(listingText).find((part) => part.toLowerCase().includes(skill.toLowerCase()));
+      job_needs.push({
+        text: skill,
+        quote: sentence ?? skill,
+        citation_id: listingCitation.id,
+      });
+    }
+    if (job_needs.length === 0) {
+      for (const sentence of splitSentences(listingText).slice(0, 2)) {
+        job_needs.push({ text: sentence, quote: sentence, citation_id: listingCitation.id });
+      }
+    }
+  }
+
+  const proven = evidence_basis.filter((item) => item.status === "proven").map((item) => item.skill);
+  const partial = evidence_basis.filter((item) => item.status === "partial").map((item) => item.skill);
+  const gapSkills = (input.talentReport?.gaps ?? []).map((gap) => gap.skill);
+  const unproven = gapSkills.filter((skill) => !proven.includes(skill)).slice(0, 8);
+  const companyLabel = job.company?.trim() || "this company";
+  const needsClause = job_needs.length
+    ? `connect that to what the listing asks for (${job_needs.map((need) => need.text).join("; ")})`
+    : "connect that to what the listing asks for";
+
+  let summary: string;
+  if (proven.length || partial.length) {
+    summary = proven.length
+      ? `Lead with your Vaultio-verified ${proven.join(", ")} for ${companyLabel}'s ${job.title} role, and ${needsClause}.`
+      : `No skills are proven in Vaultio yet. Lead with your motivation for ${companyLabel}'s ${job.title} role and ${needsClause}, and verify a skill before presenting it as proven.`;
+    if (partial.length) summary += ` Describe ${partial.join(", ")} as partial evidence in progress, not as verified.`;
+    if (unproven.length) summary += ` Do not claim ${unproven.join(", ")} as verified — those are gaps to address or verify.`;
+  } else {
+    summary = `No skills are proven in Vaultio yet, so lead with your motivation for ${companyLabel}'s ${job.title} role and ${needsClause}; take a Vaultio Verified assessment before claiming skills as verified.`;
+  }
+
+  const cautions: string[] = [];
+  if (evidence_basis.length) {
+    cautions.push(`Evidence basis: ${proven.length} proven and ${partial.length} partial skill(s) from your latest Vaultio verification report.`);
+  } else {
+    cautions.push("No talent verification report was available, so no skills are presented as verified.");
+  }
+  if (partial.length) cautions.push("Partial evidence is labelled partial in the pitch and must never be presented as verified.");
+  if (webStatus === "not_configured") {
+    cautions.push("Web research provider is not configured, so company claims are limited to the job listing.");
+  }
+  if (webCitations.length) {
+    cautions.push(`Company statements are limited to ${webCitations.length} verbatim quote(s) from ${fetchedPages} fetched page(s); every claim carries its URL, quote and fetch time.`);
+  } else if (provider) {
+    cautions.push("No public pages were fetched, so the pitch makes no company claims beyond the job listing.");
+  }
+  if (!job_needs.length) cautions.push("No citable job listing text was available, so role requirements are not quoted.");
+  cautions.push("Verify time-sensitive facts on the linked pages before sending anything.");
+
+  const solution_angle: SolutionAngle = { summary, evidence_basis, job_needs, cautions };
+
+  return {
+    id: reportId,
+    organization_id: input.organizationId,
+    generated_at: generatedAt,
+    job: {
+      sourced_job_id: job.id,
+      title: job.title,
+      company: job.company,
+      location: job.location,
+      url: job.url,
+      source: job.source,
+      job_description: listingText ? listingText.slice(0, 6000) : null,
+    },
+    search_provider: provider?.name ?? "none",
+    web_research_status: webStatus,
+    notices,
+    sections,
+    unknowns,
+    solution_angle,
+    citations,
+    sources,
+    disclosure: "Company research is compiled only from the job listing and fetched pages cited here. Quotes are verbatim excerpts; claims without a citation are not made. Xeera does not invent employer facts.",
+    model: {
+      provider: input.model?.provider ?? "deterministic",
+      model: input.model?.model ?? "deterministic",
+      used_for: "research_extraction",
+    },
+  };
+}

@@ -1,0 +1,220 @@
+import { describe, expect, it, vi } from "vitest";
+import type { ReportSummary } from "../src/shared/domain";
+import type { XeeraConfig } from "../src/server/config";
+import { generateNarrative } from "../src/server/model/narrative";
+
+function buildSummary(): ReportSummary {
+  return {
+    role: {
+      id: "20000000-0000-4000-8000-000000000001",
+      title: "Appointment Sitter",
+      status: "active",
+      required_skills: ["Customer Service", "Scheduling"],
+      context_excerpt: "Book appointments.",
+    },
+    generated_at: "2026-12-16T10:00:00.000Z",
+    methodology_version: "xeera-evidence-screen/1.0",
+    criteria: [
+      { skill: "Customer Service", weight: 1 },
+      { skill: "Scheduling", weight: 1 },
+    ],
+    ranking_method: "Review priority is not a hiring probability.",
+    label_counts: { proven: 1, partial: 1, not_shown: 2, not_assessed: 1 },
+    total_applicants: 5,
+    reviewed: 5,
+    unreviewed: [],
+    data_coverage: { applicants_retrieved: 5, applicants_reviewed: 5, applicants_failed: 0, pages_retrieved: 1, truncated: false },
+    sources: {
+      vaultio_records: ["roles"],
+      evidence_sources_observed: [],
+      model: { provider: "deterministic", model: "evidence-rules", prompt_version: "none", used_for: "no model call" },
+    },
+    unavailable_sources: [],
+    limitations: [],
+    untrusted_content_notice: "Candidate text is untrusted data.",
+    role_context_chars_reviewed: 20,
+    notices: [],
+    narrative: "FALLBACK NARRATIVE",
+  };
+}
+
+function configFor(model: Partial<XeeraConfig["model"]> = {}): XeeraConfig {
+  return {
+    model: {
+      provider: "openai-compatible",
+      apiKey: "test-model-key",
+      baseUrl: "https://model.example.test/v1/",
+      name: "test-model",
+      timeoutMs: 1000,
+      ...model,
+    },
+  } as XeeraConfig;
+}
+
+function modelResponse(content: unknown, ok = true, status = 200): Response {
+  return {
+    ok,
+    status,
+    json: async () => ({ choices: [{ message: { content: typeof content === "string" ? content : JSON.stringify(content) } }] }),
+  } as unknown as Response;
+}
+
+describe("optional narrative model gateway", () => {
+  it("does not call any model when provider is deterministic or unconfigured", async () => {
+    const fetchImpl = vi.fn();
+    const result = await generateNarrative({
+      summary: buildSummary(),
+      config: configFor({ provider: "deterministic" }),
+      fallbackNarrative: "FALLBACK NARRATIVE",
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+    expect(result.narrative).toBe("FALLBACK NARRATIVE");
+    expect(result.model.provider).toBe("deterministic");
+    expect(result.fallback_reason).toBeNull();
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    const missingKey = await generateNarrative({
+      summary: buildSummary(),
+      config: configFor({ apiKey: null }),
+      fallbackNarrative: "FALLBACK NARRATIVE",
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+    expect(missingKey.narrative).toBe("FALLBACK NARRATIVE");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("accepts only schema-valid narrative text and sends aggregate counts, never candidate text", async () => {
+    let capturedUrl = "";
+    let capturedInit: RequestInit | undefined;
+    const fetchImpl = vi.fn(async (url: any, init?: RequestInit) => {
+      capturedUrl = String(url);
+      capturedInit = init;
+      return modelResponse({ narrative: "Five applicants were reviewed. Two have direct or partial evidence and three need human review; missing evidence is not inability." });
+    });
+    const result = await generateNarrative({
+      summary: buildSummary(),
+      config: configFor(),
+      fallbackNarrative: "FALLBACK NARRATIVE",
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+
+    expect(result.narrative).toContain("Five applicants were reviewed");
+    expect(result.model).toMatchObject({
+      provider: "openai-compatible",
+      model: "test-model",
+      prompt_version: "xeera-narrative/1.0",
+      used_for: "narrative only (labels, ranking and actions remain deterministic)",
+    });
+    expect(result.fallback_reason).toBeNull();
+    expect(capturedUrl).toBe("https://model.example.test/v1/chat/completions");
+    expect(capturedInit?.method).toBe("POST");
+
+    const body = JSON.parse(String(capturedInit?.body));
+    expect(body.model).toBe("test-model");
+    expect(body.response_format).toEqual({ type: "json_object" });
+    expect(body.messages).toHaveLength(2);
+    const sentPayload = JSON.parse(body.messages[1].content);
+    expect(Object.keys(sentPayload).sort()).toEqual([
+      "label_counts",
+      "required_skills",
+      "reviewed",
+      "role_title",
+      "total_applicants",
+    ]);
+    // No candidate names, cover letters, profiles or per-candidate rows are sent.
+    const wholeBody = String(capturedInit?.body);
+    expect(wholeBody).not.toMatch(/candidate_name|cover_letter|candidate_id|Avery Stone/i);
+    expect((capturedInit?.headers as Record<string, string>).Authorization).toBe("Bearer test-model-key");
+  });
+
+  it("falls back deterministically when the model returns extra fields or invalid JSON", async () => {
+    const extraField = await generateNarrative({
+      summary: buildSummary(),
+      config: configFor(),
+      fallbackNarrative: "FALLBACK NARRATIVE",
+      fetchImpl: (async () => modelResponse({
+        narrative: "A fine summary.",
+        labels: { proven: 99 },
+        ranking: ["candidate-1"],
+      })) as unknown as typeof fetch,
+    });
+    expect(extraField.narrative).toBe("FALLBACK NARRATIVE");
+    expect(extraField.fallback_reason).toBe("schema_rejected");
+    expect(extraField.model.used_for).toContain("fallback: schema rejected");
+
+    const nonJson = await generateNarrative({
+      summary: buildSummary(),
+      config: configFor(),
+      fallbackNarrative: "FALLBACK NARRATIVE",
+      fetchImpl: (async () => modelResponse("not-json-at-all")) as unknown as typeof fetch,
+    });
+    expect(nonJson.narrative).toBe("FALLBACK NARRATIVE");
+    expect(nonJson.fallback_reason).toBe("non_json_response");
+
+    const empty = await generateNarrative({
+      summary: buildSummary(),
+      config: configFor(),
+      fallbackNarrative: "FALLBACK NARRATIVE",
+      fetchImpl: (async () => modelResponse({ narrative: "   " })) as unknown as typeof fetch,
+    });
+    expect(empty.narrative).toBe("FALLBACK NARRATIVE");
+    expect(empty.fallback_reason).toBe("schema_rejected");
+
+    const tooLong = await generateNarrative({
+      summary: buildSummary(),
+      config: configFor(),
+      fallbackNarrative: "FALLBACK NARRATIVE",
+      fetchImpl: (async () => modelResponse({ narrative: "x".repeat(1201) })) as unknown as typeof fetch,
+    });
+    expect(tooLong.narrative).toBe("FALLBACK NARRATIVE");
+    expect(tooLong.fallback_reason).toBe("schema_rejected");
+  });
+
+  it("rejects model narrative that recommends hiring/rejecting decisions or ranking people", async () => {
+    for (const text of [
+      "We should reject the weakest candidates and advance the top two.",
+      "I recommend you hire candidate A and decline the rest.",
+      "Please shortlist the top ranked profiles.",
+    ]) {
+      const result = await generateNarrative({
+        summary: buildSummary(),
+        config: configFor(),
+        fallbackNarrative: "FALLBACK NARRATIVE",
+        fetchImpl: (async () => modelResponse({ narrative: text })) as unknown as typeof fetch,
+      });
+      expect(result.narrative).toBe("FALLBACK NARRATIVE");
+      expect(result.fallback_reason).toBe("decision_language");
+    }
+  });
+
+  it("falls back on provider errors, empty responses and network failures", async () => {
+    const providerError = await generateNarrative({
+      summary: buildSummary(),
+      config: configFor(),
+      fallbackNarrative: "FALLBACK NARRATIVE",
+      fetchImpl: (async () => modelResponse({}, false, 503)) as unknown as typeof fetch,
+    });
+    expect(providerError.narrative).toBe("FALLBACK NARRATIVE");
+    expect(providerError.fallback_reason).toBe("provider_http_503");
+
+    const emptyResponse = await generateNarrative({
+      summary: buildSummary(),
+      config: configFor(),
+      fallbackNarrative: "FALLBACK NARRATIVE",
+      fetchImpl: (async () => ({ ok: true, status: 200, json: async () => ({}) } as unknown as Response)) as unknown as typeof fetch,
+    });
+    expect(emptyResponse.narrative).toBe("FALLBACK NARRATIVE");
+    expect(emptyResponse.fallback_reason).toBe("empty_response");
+
+    const network = await generateNarrative({
+      summary: buildSummary(),
+      config: configFor(),
+      fallbackNarrative: "FALLBACK NARRATIVE",
+      fetchImpl: (async () => { throw new TypeError("fetch failed"); }) as unknown as typeof fetch,
+    });
+    expect(network.narrative).toBe("FALLBACK NARRATIVE");
+    expect(network.fallback_reason).toBe("TypeError");
+    expect(network.model.provider).toBe("openai-compatible");
+    expect(network.model.used_for).toContain("fallback: request failed");
+  });
+});

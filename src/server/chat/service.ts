@@ -1,0 +1,1082 @@
+import { z } from "zod";
+import type {
+  AccountType,
+  CompanyResearchReport,
+  ConnectVaultioCard,
+  ConversationSummary,
+  IntakeProgressCard,
+  IntegrationView,
+  JobSourcingRun,
+  MessageAction,
+  MessageCard,
+  MessageView,
+  MissionView,
+  PitchDraft,
+  ScheduleCadence,
+  ScheduleKind,
+  TalentIntakeField,
+  TalentIntakeView,
+  TalentVerificationReport,
+  VaultioRole,
+} from "../../shared/domain";
+import { TALENT_INTAKE_FIELDS } from "../../shared/domain";
+import type { ActivityLog } from "../activity";
+import { ToolExecutor } from "../agent/executor";
+import { PolicyError } from "../agent/policy";
+import type { XeeraConfig } from "../config";
+import { newId, nowIso } from "../crypto";
+import type { XeeraDb } from "../db";
+import { parseJson } from "../db";
+import { IntegrationError, IntegrationStore } from "../integrations/store";
+import type { MissionService } from "../missions/service";
+import type { ScheduleService } from "../schedules/service";
+import { TalentError, type TalentService } from "../talent/service";
+import { VaultioApiError } from "../vaultio/client";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export class ChatError extends Error {
+  code: string;
+  status: number;
+  constructor(code: string, message: string, status = 400) {
+    super(message);
+    this.name = "ChatError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+interface ConversationRow {
+  id: string;
+  organization_id: string;
+  user_id: string;
+  channel: string;
+  title: string | null;
+  created_at: string;
+  updated_at: string;
+  last_message?: string | null;
+}
+
+interface MessageRow {
+  id: string;
+  conversation_id: string;
+  role: "user" | "assistant" | "tool" | "system";
+  content: string;
+  metadata: string;
+  created_at: string;
+}
+
+const postMessageSchema = z.object({
+  content: z.string().trim().min(1).max(4000),
+  client_message_id: z.string().min(1).max(100).optional(),
+  role_id: z.string().regex(UUID_RE).optional(),
+  action: z.string().max(40).optional(),
+  job_id: z.string().max(100).optional(),
+  research_report_id: z.string().max(100).optional(),
+  pitch_id: z.string().max(100).optional(),
+  timezone_offset_minutes: z.number().int().min(-840).max(840).optional(),
+});
+
+function normalizeText(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function titleSegments(title: string): string[] {
+  return title
+    .split(/[.,—–|·()/:;]/)
+    .map((part) => normalizeText(part))
+    .filter((part) => part.length >= 4);
+}
+
+const STOP_WORDS = new Set(["the", "and", "for", "with", "role", "job", "our", "this", "that"]);
+
+export function matchRoles(content: string, roles: VaultioRole[]): VaultioRole[] {
+  const text = ` ${normalizeText(content)} `;
+  const textTokens = new Set(text.trim().split(/\s+/).filter(Boolean));
+  const matches: VaultioRole[] = [];
+  for (const role of roles) {
+    const segments = titleSegments(role.title);
+    const full = normalizeText(role.title);
+    const fullTokens = full.split(" ").filter((token) => token && !STOP_WORDS.has(token));
+    const matched = segments.some((segment) => {
+      if (segment.length >= 4 && text.includes(` ${segment} `)) return true;
+      const tokens = segment.split(" ").filter((token) => token && !STOP_WORDS.has(token));
+      return tokens.length >= 2 && tokens.every((token) => textTokens.has(token));
+    }) || (fullTokens.length >= 2 && fullTokens.every((token) => textTokens.has(token)) && text.includes(" screen "));
+    if (matched) matches.push(role);
+  }
+  return matches;
+}
+
+const SCREENING_INTENT = /\b(screen|screening|shortlist|review (?:the )?applicants|assess (?:the )?applicants|evaluate (?:the )?applicants|review candidates)\b/i;
+const INVITE_INTENT = /\b(invite|invitation|assessment link|send (?:an? )?assessment)\b/i;
+
+// ---------------------------------------------------------------------------
+// Talent-flow intents (deterministic, no model required)
+// ---------------------------------------------------------------------------
+const TALENT_HELP_RE = /^(hi|hello|hey|help|start|get started|what can you do|how does this work)[\s!.?]*$/i;
+const TALENT_HELP_TEXT_RE = /\b(what can you do|how does this work|what should i do next|where do i start)\b/i;
+const CONNECT_RE = /\b(connect|reconnect|link)\b[^.!?]{0,20}\bvaultio\b/i;
+const REFRESH_RE = /\b(refresh|update|regenerate|recheck|re-check|show|view|see|read|check)\b[^.!?]{0,40}\b(report|evidence|verification|verified skills?)\b|\bmy (verified |verification )?report\b|\bevidence check\b/i;
+const JOBS_RE = /\b(find|source|search for|look for|show|get|fetch|refresh|see|more|any)\b[^.!?]{0,30}\b(jobs?|roles?|openings?|positions?|matches|vacanc(?:y|ies))\b|\bjob matches\b|\bsource jobs\b|\bfind (me )?(a )?job\b/i;
+const RESEARCH_RE = /\b(research|company report|deep dive|investigate|look into|company research|background check)\b/i;
+const PITCH_RE = /\b(draft|write|create|prepare|make|update|redo)\b[^.!?]{0,30}\b(pitch|cover letter|application|intro|email)\b|\bpitch draft\b|\bdraft my pitch\b|\bcover letter\b/i;
+const APPROVE_RE = /\b(approve|approved|looks good|looks great|sign off|ship it|send it)\b/i;
+const CHANGES_RE = /^(?:please\s+)?(?:request\s+)?changes?\s*[:\-–—]\s*(.+)$/is;
+const SCHEDULE_RE = /\b(schedule|schedules|remind me|every day|every morning|every week|every month|daily|weekly|monthly|every (sunday|monday|tuesday|wednesday|thursday|friday|saturday))\b/i;
+const NEXTISH_RE = /^(ok(ay)?|next|continue|go ahead|yes|sure|sounds good|do it|please do|ready|yep|yup)[\s!.]*$/i;
+
+const FIELD_LABEL: Record<TalentIntakeField, string> = {
+  desired_role: "Desired role",
+  locations: "Location & setup",
+  seniority: "Seniority",
+  skills: "Skills to lead with",
+  preferences: "What matters most",
+  compensation: "Compensation & timing",
+};
+
+const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+
+interface ParsedSchedule {
+  title: string;
+  prompt: string;
+  kind: ScheduleKind;
+  cadence: ScheduleCadence;
+  time_of_day: string;
+  day_of_week: number | null;
+  day_of_month: number | null;
+}
+
+/** Parse simple natural-language schedules such as "remind me every Monday at 09:00 to find new jobs". */
+export function parseScheduleRequest(content: string): ParsedSchedule | null {
+  const text = content.trim();
+  let cadence: ScheduleCadence | null = null;
+  if (/\b(?:every day|every morning|daily)\b/i.test(text)) cadence = "daily";
+  else if (/\b(?:every month|monthly)\b/i.test(text)) cadence = "monthly";
+  else if (/\bevery\s+(?:sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/i.test(text) || /\b(?:every week|weekly)\b/i.test(text)) cadence = "weekly";
+  else if (/\b(?:once|one time|one-time|tomorrow)\b/i.test(text)) cadence = "once";
+  if (!cadence) return null;
+
+  let day_of_week: number | null = null;
+  let day_of_month: number | null = null;
+  if (cadence === "weekly") {
+    const dayMatch = WEEKDAYS.findIndex((day) => new RegExp(`\\b${day}\\b`, "i").test(text));
+    day_of_week = dayMatch >= 0 ? dayMatch : 1;
+  }
+  if (cadence === "monthly") {
+    const domMatch = /\b(?:on\s+(?:the\s+)?)?(\d{1,2})(?:st|nd|rd|th)?\b/i.exec(text);
+    const parsed = domMatch ? Number(domMatch[1]) : 1;
+    day_of_month = parsed >= 1 && parsed <= 28 ? parsed : 1;
+  }
+
+  let time_of_day = "09:00";
+  const m12 = /\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i.exec(text);
+  const m24 = /\bat\s+(\d{1,2}):(\d{2})\b/i.exec(text);
+  if (m12) {
+    let hour = Number(m12[1]);
+    const minute = Number(m12[2] ?? "0");
+    if (hour < 1 || hour > 12 || minute > 59) return null;
+    if (m12[3].toLowerCase() === "pm" && hour !== 12) hour += 12;
+    if (m12[3].toLowerCase() === "am" && hour === 12) hour = 0;
+    time_of_day = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  } else if (m24) {
+    const hour = Number(m24[1]);
+    const minute = Number(m24[2]);
+    if (hour > 23 || minute > 59) return null;
+    time_of_day = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  }
+
+  let prompt = text
+    .replace(/^(please\s+)?(can you\s+|could you\s+)?(remind me|set (?:a|an) reminder|schedule(?: a)?(?: reminder)?|create a schedule)\b/i, " ")
+    .replace(/\b(?:every day|every morning|every week|every month|daily|weekly|monthly)\b/gi, " ")
+    .replace(/\bevery\s+(?:sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/gi, " ")
+    .replace(/\b(?:on\s+)?(?:sunday|monday|tuesday|wednesday|thursday|friday|saturday)s?\b/gi, " ")
+    .replace(/\b(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/gi, " ")
+    .replace(/\bat\s+\d{1,2}:\d{2}\b/gi, " ")
+    .replace(/\b(?:once|one time|one-time|tomorrow)\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s,:\-–—]+|[\s.!?]+$/g, "")
+    .replace(/^(?:to|and|that|about)\s+/i, "")
+    .replace(/^[\s,:\-–—]+|[\s.!?]+$/g, "")
+    .trim();
+
+  let kind: ScheduleKind = "reminder";
+  if (/\b(jobs?|roles?|openings?|positions?|matches|hiring|vacanc(?:y|ies))\b/i.test(text)) kind = "job_scan";
+  else if (/\b(evidence|report|verification|verify|skills?|assessments?)\b/i.test(text)) kind = "evidence_check";
+
+  if (prompt.length < 3) {
+    prompt = kind === "job_scan"
+      ? "Find new jobs that match my profile and report back."
+      : kind === "evidence_check"
+        ? "Refresh my verified evidence report and tell me what to verify next."
+        : "Check in with me about my job search.";
+  }
+  const title = prompt.length > 60 ? `${prompt.slice(0, 57).trim()}…` : prompt;
+  return { title, prompt: prompt.slice(0, 1000), kind, cadence, time_of_day, day_of_week, day_of_month };
+}
+
+function pickJobFromText(content: string, run: JobSourcingRun | null): string | null {
+  if (!run || !run.jobs.length) return null;
+  const tokens = normalizeText(content)
+    .split(" ")
+    .filter((token) => token.length >= 4 && !["research", "company", "about", "please", "this", "that", "role", "jobs", "deep", "dive", "into", "look", "background", "check", "report"].includes(token));
+  if (!tokens.length) return null;
+  const matches = run.jobs.filter((job) => {
+    const haystack = `${job.title} ${job.company ?? ""} ${job.snippet ?? ""}`.toLowerCase();
+    return tokens.some((token) => haystack.includes(token));
+  });
+  return matches.length === 1 ? matches[0].id : null;
+}
+
+export class ChatService {
+  constructor(
+    private readonly db: XeeraDb,
+    private readonly config: XeeraConfig,
+    private readonly integrations: IntegrationStore,
+    private readonly missions: MissionService,
+    private readonly talent: TalentService,
+    private readonly schedules: ScheduleService,
+    private readonly activity: ActivityLog,
+  ) {}
+
+  listConversations(organizationId: string, userId: string): ConversationSummary[] {
+    const rows = this.db.all<ConversationRow>(
+      `SELECT c.*, (SELECT m.content FROM messages m WHERE m.conversation_id = c.id ORDER BY m.rowid DESC LIMIT 1) AS last_message
+       FROM conversations c
+       WHERE c.organization_id = ? AND c.user_id = ?
+       ORDER BY c.updated_at DESC LIMIT 50`,
+      organizationId,
+      userId,
+    );
+    return rows.map((row) => this.conversationSummary(row));
+  }
+
+  createConversation(organizationId: string, userId: string, title?: unknown): ConversationSummary {
+    const cleanTitle = typeof title === "string" && title.trim() ? title.trim().slice(0, 120) : null;
+    const id = newId();
+    const timestamp = nowIso();
+    this.db.run(
+      `INSERT INTO conversations (id, organization_id, user_id, channel, title, created_at, updated_at) VALUES (?, ?, ?, 'web', ?, ?, ?)`,
+      id,
+      organizationId,
+      userId,
+      cleanTitle,
+      timestamp,
+      timestamp,
+    );
+    return this.conversationSummary(this.requireConversationRow(organizationId, userId, id));
+  }
+
+  getConversation(organizationId: string, userId: string, conversationId: string): { conversation: ConversationSummary; messages: MessageView[] } {
+    const row = this.requireConversationRow(organizationId, userId, conversationId);
+    return { conversation: this.conversationSummary(row), messages: this.messages(conversationId) };
+  }
+
+  messages(conversationId: string): MessageView[] {
+    return this.db.all<MessageRow>(
+      `SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 500`,
+      conversationId,
+    ).filter((row) => row.role !== "tool" && row.role !== "system").map((row) => ({
+      id: row.id,
+      conversation_id: row.conversation_id,
+      role: row.role as MessageView["role"],
+      content: row.content,
+      metadata: parseJson(row.metadata, {}),
+      created_at: row.created_at,
+    }));
+  }
+
+  /**
+   * Run a scheduled prompt as a fresh conversation through the same chat
+   * orchestration (same guardrails). Returns a short summary for the schedule.
+   */
+  async runPrompt(organizationId: string, userId: string, prompt: string, title: string): Promise<{ conversation_id: string; summary: string }> {
+    const conversation = this.createConversation(organizationId, userId, `Scheduled: ${title}`.slice(0, 120));
+    const result = await this.postMessage(organizationId, userId, conversation.id, { content: prompt });
+    const lastAssistant = [...result.messages].reverse().find((message) => message.role === "assistant");
+    return {
+      conversation_id: conversation.id,
+      summary: (lastAssistant?.content ?? "Completed.").replace(/\s+/g, " ").slice(0, 600),
+    };
+  }
+
+  async postMessage(
+    organizationId: string,
+    userId: string,
+    conversationId: string,
+    input: unknown,
+  ): Promise<{ conversation: ConversationSummary; messages: MessageView[]; mission: MissionView | null }> {
+    const parsed = postMessageSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new ChatError("validation_error", parsed.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; "), 400);
+    }
+    const conversation = this.requireConversationRow(organizationId, userId, conversationId);
+    const dedupeKey = parsed.data.client_message_id ? `client:${conversationId}:${parsed.data.client_message_id}` : null;
+    if (dedupeKey) {
+      const existing = this.db.get<{ id: string }>(`SELECT id FROM messages WHERE dedupe_key = ?`, dedupeKey);
+      if (existing) {
+        return {
+          conversation: this.conversationSummary(this.requireConversationRow(organizationId, userId, conversationId)),
+          messages: this.messages(conversationId),
+          mission: null,
+        };
+      }
+    }
+
+    const timestamp = nowIso();
+    const userMessageId = newId();
+    this.db.transaction(() => {
+      this.db.run(
+        `INSERT INTO messages (id, conversation_id, role, content, metadata, dedupe_key, created_at) VALUES (?, ?, 'user', ?, '{}', ?, ?)`,
+        userMessageId,
+        conversationId,
+        parsed.data.content,
+        dedupeKey,
+        timestamp,
+      );
+      this.db.run(
+        `UPDATE conversations SET updated_at = ?, title = COALESCE(title, ?) WHERE id = ?`,
+        timestamp,
+        parsed.data.content.slice(0, 80),
+        conversationId,
+      );
+    });
+
+    const mission = await this.respond(organizationId, userId, conversation, parsed.data, userMessageId);
+    return {
+      conversation: this.conversationSummary(this.requireConversationRow(organizationId, userId, conversationId)),
+      messages: this.messages(conversationId),
+      mission,
+    };
+  }
+
+  private async respond(
+    organizationId: string,
+    userId: string,
+    conversation: ConversationRow,
+    input: z.infer<typeof postMessageSchema>,
+    userMessageId: string,
+  ): Promise<MissionView | null> {
+    const accountType: AccountType = this.integrations.workspaceAccountType(organizationId);
+    if (accountType === "talent") {
+      await this.respondTalent(organizationId, userId, conversation, input, userMessageId);
+      return null;
+    }
+    return this.respondRecruiter(organizationId, userId, conversation, input, userMessageId);
+  }
+
+  // =========================================================================
+  // Recruiter (company) flow
+  // =========================================================================
+  private connectCard(accountType: AccountType, integration: IntegrationView | null): ConnectVaultioCard {
+    return {
+      type: "connect_vaultio",
+      account_type: accountType,
+      connected: Boolean(integration && integration.status === "active"),
+      status: integration?.status ?? null,
+      reason: integration?.last_error ?? undefined,
+      oauth_ready: Boolean(this.config.vaultioOAuthAuthorizeUrl),
+    };
+  }
+
+  private async respondRecruiter(
+    organizationId: string,
+    userId: string,
+    conversation: ConversationRow,
+    input: z.infer<typeof postMessageSchema>,
+    userMessageId: string,
+  ): Promise<MissionView | null> {
+    const integration = this.integrations.get(organizationId);
+    if (!integration) {
+      this.assistant(conversation.id, "I'm Xeera, your recruiting work partner. Connect Vaultio first so I can read the roles, applicants and verified evidence I need. I never see or store more than the key needs.", [
+        { label: "Connect Vaultio", kind: "connect" },
+      ], { cards: [this.connectCard("company", integration)] });
+      return null;
+    }
+    if (integration.status === "reauthorization_required") {
+      this.assistant(conversation.id, "Your Vaultio connection needs attention before I can read anything. Vaultio rejected the stored key or it could not be decrypted. Reconnect with a current API key and I'll pick up where we left off.", [
+        { label: "Reconnect Vaultio", kind: "connect" },
+        { label: "Open approvals", kind: "open_approvals" },
+      ], { cards: [this.connectCard("company", integration)] });
+      return null;
+    }
+    if (integration.status !== "active") {
+      this.assistant(conversation.id, "The Vaultio connection is not active. Connect a Vaultio API key in Settings to continue.", [
+        { label: "Connect Vaultio", kind: "connect" },
+      ], { cards: [this.connectCard("company", integration)] });
+      return null;
+    }
+
+    const content = input.content;
+    const wantsScreening = input.action === "screen_role" || Boolean(input.role_id) || SCREENING_INTENT.test(content);
+
+    if (wantsScreening) {
+      let roleId = input.role_id ?? null;
+      let roleTitle: string | null = null;
+      if (!roleId) {
+        let roles: VaultioRole[];
+        try {
+          roles = await this.listRoles(organizationId, userId, conversation.id, userMessageId);
+        } catch (error) {
+          this.assistant(conversation.id, this.describeProviderFailure(error), this.failureActions(error));
+          return null;
+        }
+        if (!roles.length) {
+          this.assistant(conversation.id, "The connected Vaultio organisation has no roles visible to this key, so there is nothing to screen yet.", [
+            { label: "Open settings", kind: "open_profile" },
+          ]);
+          return null;
+        }
+        const matches = matchRoles(content, roles);
+        if (matches.length === 1) {
+          roleId = matches[0].id;
+          roleTitle = matches[0].title;
+        } else {
+          const options = matches.length > 1 ? matches : roles;
+          this.assistant(
+            conversation.id,
+            matches.length > 1
+              ? "More than one role matches. Which role should I screen?"
+              : "I can screen the applicants on any role this connection can read. Which one should I start with?",
+            options.slice(0, 10).map((role) => ({ label: `Screen: ${role.title}`, kind: "screen_role" as const, role_id: role.id })),
+          );
+          return null;
+        }
+      } else {
+        try {
+          const { client, scopes } = this.integrations.clientFor(organizationId);
+          const executor = new ToolExecutor(this.db, { organizationId, missionId: null, userId, scopes, client });
+          const role = await executor.run<VaultioRole>("vaultio.get_role", { role_id: roleId }, {
+            idempotencyKey: `chat:${conversation.id}:${userMessageId}:role:${roleId}`,
+            input: { role_id: roleId },
+          });
+          roleTitle = role.title;
+        } catch {
+          roleTitle = null;
+        }
+      }
+
+      try {
+        const mission = this.missions.create({
+          organizationId,
+          userId,
+          roleId,
+          conversationId: conversation.id,
+          idempotencyKey: `chat:${userMessageId}:mission:${roleId}`,
+        });
+        this.assistant(
+          conversation.id,
+          "I've queued an evidence-backed screening mission. I'll retrieve the role's applicants, their Vaultio profiles and verified evidence, label every requirement honestly, and post the report here when it is saved. Nothing is sent to candidates and no one is rejected.",
+          [{ label: "Open mission status", kind: "open_mission", mission_id: mission.id }],
+          {
+            mission_id: mission.id,
+            cards: [{
+              type: "mission",
+              mission_id: mission.id,
+              role_title: mission.role_title ?? roleTitle,
+              status: mission.status,
+              phase_label: mission.progress.label,
+              progress: mission.progress,
+              report_ready: Boolean(mission.report_id),
+            }],
+          },
+        );
+        return mission;
+      } catch (error) {
+        if (error instanceof IntegrationError) {
+          this.assistant(conversation.id, error.message, [{ label: "Reconnect Vaultio", kind: "connect" }], { cards: [this.connectCard("company", integration)] });
+          return null;
+        }
+        const message = error instanceof Error ? error.message : "The mission could not be created.";
+        this.assistant(conversation.id, `I couldn't start that screening: ${message}`, []);
+        return null;
+      }
+    }
+
+    if (INVITE_INTENT.test(content)) {
+      this.assistant(
+        conversation.id,
+        "Assessment invitations are only prepared from a completed screening report, one candidate at a time. When you open a report, choose **Prepare invitation** on a finding. The action stays pending until you approve it and confirm the candidate has consented, and Vaultio creates a link only — it does not send the message for me.",
+        [{ label: "Open approvals", kind: "open_approvals" }],
+      );
+      return null;
+    }
+
+    const greetings = /\b(hi|hello|hey|help|what can you do)\b/i.test(content);
+    this.assistant(
+      conversation.id,
+      greetings || content.length < 3
+        ? "I'm Xeera. Tell me which role to screen — for example, “Screen the applicants for Appointment Sitter” — and I'll retrieve Vaultio records, produce an evidence-labelled report and flag anything that needs your judgement. I can prepare assessment invitations too, but only with your approval and confirmed candidate consent."
+        : "I can screen a role's existing Vaultio applicants and produce an evidence-backed report, or prepare a consent-gated assessment invitation from a completed report. Tell me which role to screen, or pick one below.",
+      [{ label: "Choose a role to screen", kind: "screen_role", prompt: "Screen the applicants" }, { label: "Open approvals", kind: "open_approvals" }],
+    );
+    return null;
+  }
+
+  private async listRoles(organizationId: string, userId: string, conversationId: string, messageId: string): Promise<VaultioRole[]> {
+    const { client, scopes } = this.integrations.clientFor(organizationId);
+    const executor = new ToolExecutor(this.db, {
+      organizationId,
+      missionId: null,
+      userId,
+      scopes,
+      client,
+    });
+    const page = await executor.run<{ data: VaultioRole[]; pagination: { next_cursor: string | null; has_more: boolean } }>(
+      "vaultio.list_roles",
+      { limit: 50 },
+      { idempotencyKey: `chat:${conversationId}:${messageId}:roles`, input: { limit: 50 } },
+    );
+    return page.data;
+  }
+
+  private describeProviderFailure(error: unknown): string {
+    if (error instanceof VaultioApiError) {
+      if (error.status === 401) return "Vaultio rejected the connected key. Reconnect with a current API key and try again.";
+      if (error.status === 403) return "The connected Vaultio key does not grant the scopes needed to list roles. Reconnect with roles, applicants, candidates and evidence read access.";
+      if (error.isTransient) return "Vaultio did not respond just now. Nothing was changed — try again in a moment.";
+      return `Vaultio couldn't list roles: ${error.message}`;
+    }
+    if (error instanceof IntegrationError) return error.message;
+    if (error instanceof PolicyError) return error.message;
+    return "I couldn't read the roles from Vaultio.";
+  }
+
+  private failureActions(error: unknown): MessageAction[] {
+    if (error instanceof VaultioApiError && error.status === 401) return [{ label: "Reconnect Vaultio", kind: "connect" }];
+    if (error instanceof VaultioApiError && error.status === 403) return [{ label: "Reconnect Vaultio", kind: "connect" }];
+    if (error instanceof IntegrationError) return [{ label: "Reconnect Vaultio", kind: "connect" }];
+    return [];
+  }
+
+  // =========================================================================
+  // Talent flow
+  // =========================================================================
+  private intakeCard(view: TalentIntakeView): IntakeProgressCard {
+    const filled: Partial<Record<TalentIntakeField, string>> = {};
+    for (const field of TALENT_INTAKE_FIELDS) {
+      const value = view.intake[field];
+      if (value) filled[field] = value;
+    }
+    return {
+      type: "intake_progress",
+      step: view.step,
+      answered: view.answered,
+      total: view.total,
+      next_field: view.next_field,
+      filled,
+    };
+  }
+
+  private reportCard(report: TalentVerificationReport): MessageCard {
+    return { type: "verification_report", report };
+  }
+
+  private jobsCard(run: JobSourcingRun): MessageCard {
+    return { type: "jobs", run };
+  }
+
+  private researchCard(report: CompanyResearchReport): MessageCard {
+    return { type: "company_research", report };
+  }
+
+  private pitchCard(pitch: PitchDraft): MessageCard {
+    return { type: "pitch", pitch };
+  }
+
+  private talentIntro(): string {
+    return [
+      "I'm Xeera, your talent work partner. Here's how we'll work together:",
+      "1. You tell me the role you want, in your own words — I'll ask a few quick questions.",
+      "2. You connect your Vaultio talent account (approve in Vaultio or paste a key from Vaultio Settings → API access). I only get read access to your own profile, verified evidence and job matches.",
+      "3. I read your Vaultio Verified evidence and show you your proven skills and gaps, with deep links to verify more.",
+      "4. I source jobs from Vaultio first and the web second, research companies with cited sources only, and draft a pitch grounded in your verified evidence.",
+      "5. You approve the draft, then copy, export or open it in your own mail app. I never send anything myself, and I never invent company claims or upgrade a skill to verified without Vaultio evidence.",
+    ].join("\n");
+  }
+
+  private postConnectPrompt(conversationId: string, integration: IntegrationView | null, active: boolean, withIntro: boolean): void {
+    const reauth = integration && (integration.status === "reauthorization_required" || integration.status === "error");
+    const text = active
+      ? "Your Vaultio talent account is connected. Just tell me what you'd like to do next — for example “find jobs”, “refresh my report”, or “research job 1”."
+      : reauth
+        ? "Your Vaultio connection needs attention before I can read your verified evidence. Reconnect your talent account — approve it in Vaultio or paste a fresh talent key from Vaultio Settings → API access."
+        : `${withIntro ? `${this.talentIntro()}\n\n` : ""}Connect your Vaultio talent account next. Choose **Connect Vaultio** to approve read-only access in Vaultio, or paste a talent API key from Vaultio → Settings → API access (scopes: talent:profile:read, talent:evidence:read, talent:jobs:read). I never see your Vaultio password or store more than the key needs.`;
+    this.assistant(conversationId, text, active ? [] : [{ label: reauth ? "Reconnect Vaultio" : "Connect Vaultio", kind: "connect" }], {
+      cards: active ? [] : [this.connectCard("talent", integration)],
+    });
+  }
+
+  private async respondTalent(
+    organizationId: string,
+    userId: string,
+    conversation: ConversationRow,
+    input: z.infer<typeof postMessageSchema>,
+    userMessageId: string,
+  ): Promise<void> {
+    const content = input.content.trim();
+    const action = input.action ?? null;
+    let view = this.talent.profileView(organizationId, userId);
+    const integration = this.integrations.get(organizationId);
+    const active = Boolean(integration && integration.status === "active" && integration.account_type === "talent");
+
+    // Explicit connect/reconnect request.
+    if (action === "connect" || CONNECT_RE.test(content)) {
+      this.postConnectPrompt(conversation.id, integration, active, false);
+      return;
+    }
+
+    // 1. Intake comes first — before Vaultio is connected.
+    if (view.next_field) {
+      if (TALENT_HELP_RE.test(content) || TALENT_HELP_TEXT_RE.test(content)) {
+        this.assistant(conversation.id, `${this.talentIntro()}\n\nLet's start with your search. ${view.next_question}`, [], {
+          cards: [this.intakeCard(view)],
+        });
+        return;
+      }
+      const field = view.next_field;
+      view = this.talent.saveIntakeAnswer(organizationId, userId, field, content);
+      if (view.next_field) {
+        this.assistant(conversation.id, `Got it — saved under **${FIELD_LABEL[field]}**.\n\n${view.next_question}`, [], {
+          cards: [this.intakeCard(view)],
+        });
+        return;
+      }
+      this.activity.record({
+        organizationId,
+        userId,
+        kind: "talent.intake_completed",
+        title: "Search brief captured",
+        detail: "Talent intake complete; next step is connecting Vaultio.",
+        status: "ok",
+      });
+      view = this.talent.profileView(organizationId, userId);
+      const afterIntake = this.integrations.get(organizationId);
+      const afterIntakeActive = Boolean(afterIntake && afterIntake.status === "active" && afterIntake.account_type === "talent");
+      if (afterIntakeActive) {
+        await this.talentRefreshReport(organizationId, userId, conversation.id, view);
+        return;
+      }
+      this.assistant(
+        conversation.id,
+        `Thanks — I've got your search brief: **${view.intake.desired_role}**${view.intake.locations ? ` · ${view.intake.locations}` : ""}.\n\nNext, connect your Vaultio talent account. I only get read access to your own profile, verified evidence and job matches — nothing else. You can approve the connection in Vaultio or paste a talent key from Vaultio → Settings → API access.`,
+        [{ label: "Connect Vaultio", kind: "connect" }],
+        { cards: [this.intakeCard(view), this.connectCard("talent", afterIntake)] },
+      );
+      return;
+    }
+
+    // 2. Not connected yet.
+    if (!active) {
+      if (TALENT_HELP_RE.test(content)) {
+        this.postConnectPrompt(conversation.id, integration, false, true);
+        return;
+      }
+      this.postConnectPrompt(conversation.id, integration, false, false);
+      return;
+    }
+
+    // 3. Connected: explicit intents first, then step-based continuation.
+    try {
+      const parsedSchedule = parseScheduleRequest(content);
+      if (parsedSchedule) {
+        const schedule = this.schedules.create(organizationId, userId, {
+          ...parsedSchedule,
+          timezone_offset_minutes: input.timezone_offset_minutes ?? 0,
+        });
+        this.assistant(
+          conversation.id,
+          `Scheduled — I'll run “${schedule.prompt}” ${schedule.cadence === "daily" ? "every day" : schedule.cadence === "weekly" ? "every week" : schedule.cadence === "monthly" ? "every month" : "once"} at ${schedule.time_of_day}. Next run: ${schedule.next_run_at}. Each run starts a new conversation here with the result.`,
+          [{ label: "Open schedules", kind: "open_schedules" }],
+          { cards: [{ type: "schedule", schedule, created: true }] },
+        );
+        return;
+      }
+
+      if (action === "refresh_evidence" || REFRESH_RE.test(content)) {
+        await this.talentRefreshReport(organizationId, userId, conversation.id, view);
+        return;
+      }
+
+      const changes = CHANGES_RE.exec(content);
+      if (changes) {
+        const latest = this.talent.latestPitch(organizationId);
+        if (!latest) {
+          this.assistant(conversation.id, "There's no pitch draft to change yet. Pick a job to research and I'll draft one first.", [
+            { label: "Find jobs", kind: "source_jobs" },
+          ]);
+          return;
+        }
+        const pitch = this.talent.requestPitchChanges(organizationId, userId, latest.id, changes[1]);
+        this.assistant(conversation.id, this.pitchIntro(pitch), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(pitch)] });
+        return;
+      }
+
+      if (action === "source_jobs" || JOBS_RE.test(content)) {
+        await this.talentSourceJobs(organizationId, userId, conversation.id, view);
+        return;
+      }
+
+      if (action === "research_job" || input.job_id || RESEARCH_RE.test(content)) {
+        const run = this.talent.latestRun(organizationId);
+        const jobId = input.job_id ?? pickJobFromText(content, run) ?? undefined;
+        if (!jobId && run && run.jobs.length > 1 && !view.intake.selected_job_id) {
+          this.assistant(
+            conversation.id,
+            "Which job should I research? Pick one below, or say “research job 1”.",
+            run.jobs.slice(0, 8).map((job, index) => ({
+              label: `Research ${index + 1}: ${job.title.slice(0, 36)}${job.company ? ` — ${job.company}` : ""}`,
+              kind: "research_job" as const,
+              job_id: job.id,
+            })),
+            { cards: [this.jobsCard(run)] },
+          );
+          return;
+        }
+        await this.talentResearch(organizationId, userId, conversation.id, jobId);
+        return;
+      }
+
+      if (action === "draft_pitch" || PITCH_RE.test(content)) {
+        await this.talentDraftPitch(organizationId, userId, conversation.id, input.research_report_id);
+        return;
+      }
+
+      if (APPROVE_RE.test(content)) {
+        const latest = this.talent.latestPitch(organizationId);
+        if (latest && latest.status !== "approved") {
+          const pitch = this.talent.approvePitch(organizationId, userId, latest.id);
+          this.assistant(conversation.id, this.pitchIntro(pitch), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(pitch)] });
+          return;
+        }
+      }
+
+      if (action === "open_schedules" || SCHEDULE_RE.test(content)) {
+        this.assistant(
+          conversation.id,
+          "Open the **Schedules** tab to create, pause or delete recurring check-ins. You can also tell me in chat, for example: “every Monday at 09:00 find new jobs” or “every day at 18:00 remind me to refresh my evidence report”.",
+          [{ label: "Open schedules", kind: "open_schedules" }],
+        );
+        return;
+      }
+
+      if (action === "open_research") {
+        const latest = this.talent.latestResearch(organizationId);
+        if (latest) {
+          this.assistant(conversation.id, `Here's your latest company research for **${latest.job.title}**${latest.job.company ? ` at ${latest.job.company}` : ""}.`, [
+            { label: "Draft pitch", kind: "draft_pitch" },
+          ], { cards: [this.researchCard(latest)] });
+          return;
+        }
+      }
+
+      if (action === "open_pitch") {
+        const latest = this.talent.latestPitch(organizationId);
+        if (latest) {
+          this.assistant(conversation.id, this.pitchIntro(latest), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(latest)] });
+          return;
+        }
+      }
+
+      if (action === "open_profile") {
+        view = this.talent.profileView(organizationId, userId);
+        this.assistant(conversation.id, `Here's where your search stands. Step: **${view.step}**. ${view.next_question ?? ""}`.trim(), [], {
+          cards: [this.intakeCard(view)],
+        });
+        return;
+      }
+
+      if (action === "open_computer") {
+        this.assistant(conversation.id, "The **Xeera's computer** tab shows everything I've done for you — activity, counts, and your Vaultio connection status.", [
+          { label: "Open Xeera's computer", kind: "open_computer" },
+        ]);
+        return;
+      }
+
+      const nextish = NEXTISH_RE.test(content) || content.length < 3;
+
+      if (view.step === "verify") {
+        await this.talentRefreshReport(organizationId, userId, conversation.id, view);
+        return;
+      }
+
+      if (view.step === "jobs") {
+        await this.talentSourceJobs(organizationId, userId, conversation.id, view);
+        return;
+      }
+
+      if (view.step === "research") {
+        if (nextish) {
+          await this.talentResearch(organizationId, userId, conversation.id, input.job_id);
+          return;
+        }
+        const run = this.talent.latestRun(organizationId);
+        this.assistant(
+          conversation.id,
+          "Your verified report is ready. Pick a job below and I'll research the company with cited sources and a concrete solution angle.",
+          run ? run.jobs.slice(0, 8).map((job, index) => ({
+            label: `Research ${index + 1}: ${job.title.slice(0, 36)}${job.company ? ` — ${job.company}` : ""}`,
+            kind: "research_job" as const,
+            job_id: job.id,
+          })) : [{ label: "Find jobs", kind: "source_jobs" }],
+          run ? { cards: [this.jobsCard(run)] } : {},
+        );
+        return;
+      }
+
+      if (view.step === "pitch" || view.step === "ready") {
+        const latest = this.talent.latestPitch(organizationId);
+        if (latest && latest.status === "approved") {
+          this.assistant(conversation.id, this.pitchIntro(latest), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(latest)] });
+          return;
+        }
+        if (latest) {
+          this.assistant(conversation.id, this.pitchIntro(latest), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(latest)] });
+          return;
+        }
+        if (nextish) {
+          await this.talentDraftPitch(organizationId, userId, conversation.id, input.research_report_id);
+          return;
+        }
+        const research = this.talent.latestResearch(organizationId);
+        this.assistant(
+          conversation.id,
+          "I've researched the company — next I can draft your pitch using only your Vaultio-labelled evidence and the cited research. You'll approve it before anything is exportable, and I never send it myself.",
+          [{ label: "Draft pitch", kind: "draft_pitch" }, ...(research ? [{ label: "Open research", kind: "open_research" as const }] : [])],
+          research ? { cards: [this.researchCard(research)] } : {},
+        );
+        return;
+      }
+
+      // Fallback guidance for any other message.
+      this.assistant(conversation.id, this.talentStatusText(view), this.talentStatusActions(view), {
+        cards: [this.intakeCard(view)],
+      });
+    } catch (error) {
+      this.respondTalentFailure(organizationId, conversation.id, error);
+    }
+  }
+
+  private talentStatusText(view: TalentIntakeView): string {
+    switch (view.step) {
+      case "intake":
+        return view.next_question ?? "Tell me about the role you're looking for.";
+      case "connect":
+        return "Next step: connect your Vaultio talent account so I can read your verified evidence.";
+      case "verify":
+        return "Your Vaultio talent account is connected. Say **“refresh my report”** and I'll read your verified evidence and gaps.";
+      case "jobs":
+        return "Your verified report is ready. Say **“find jobs”** and I'll source matches from Vaultio and the web.";
+      case "research":
+        return "Pick a job to research — I'll build a cited company report and a concrete solution angle.";
+      case "pitch":
+        return "Say **“draft pitch”** and I'll combine your verified evidence with the company research. You approve the draft before export.";
+      case "ready":
+        return "Your pitch is approved — draft ready, not sent by Xeera. Copy or export it from the pitch card and send it yourself.";
+    }
+  }
+
+  private talentStatusActions(view: TalentIntakeView): MessageAction[] {
+    switch (view.step) {
+      case "connect":
+        return [{ label: "Connect Vaultio", kind: "connect" }];
+      case "verify":
+        return [{ label: "Refresh my report", kind: "refresh_evidence" }];
+      case "jobs":
+        return [{ label: "Find jobs", kind: "source_jobs" }];
+      case "research":
+        return [{ label: "Find jobs", kind: "source_jobs" }, { label: "Open research", kind: "open_research" }];
+      case "pitch":
+        return [{ label: "Draft pitch", kind: "draft_pitch" }, { label: "Open research", kind: "open_research" }];
+      case "ready":
+        return [{ label: "Open pitch", kind: "open_pitch" }];
+      default:
+        return [];
+    }
+  }
+
+  private async talentRefreshReport(
+    organizationId: string,
+    userId: string,
+    conversationId: string,
+    view: TalentIntakeView,
+  ): Promise<void> {
+    const report = await this.talent.generateVerificationReport(organizationId, userId);
+    const proven = report.verified_skills.filter((item) => item.status === "proven");
+    const partial = report.verified_skills.filter((item) => item.status === "partial");
+    const unverified = report.gaps;
+    const lines = [
+      "Your verified report is ready, built only from your own Vaultio evidence.",
+      proven.length
+        ? `**Proven (${proven.length}):** ${proven.map((item) => item.skill).join(", ")}`
+        : "**Proven:** none yet — nothing is labelled proven without Vaultio Verified evidence.",
+      partial.length ? `**Partial (${partial.length}):** ${partial.map((item) => item.skill).join(", ")}` : null,
+      unverified.length
+        ? `**Not yet verified (${unverified.length}):** ${unverified.slice(0, 8).map((item) => item.skill).join(", ")}${unverified.length > 8 ? "…" : ""}. These are gaps to verify, not proof of inability.`
+        : null,
+      report.verification_steps.length
+        ? "The verification steps are in the report card — each one opens Vaultio directly."
+        : null,
+      `When you're ready, say **“find jobs”** and I'll source matches from Vaultio${this.talent.searchProviderName() ? " and the web" : ""}.`,
+    ].filter(Boolean) as string[];
+    const refreshed = this.talent.profileView(organizationId, userId);
+    this.assistant(conversationId, lines.join("\n\n"), [
+      { label: "Find jobs", kind: "source_jobs" },
+      { label: "Refresh report", kind: "refresh_evidence" },
+    ], {
+      cards: [this.reportCard(report), this.intakeCard(refreshed)],
+    });
+  }
+
+  private async talentSourceJobs(
+    organizationId: string,
+    userId: string,
+    conversationId: string,
+    _view: TalentIntakeView,
+  ): Promise<void> {
+    const run = await this.talent.sourceJobs(organizationId, userId);
+    const lines = [
+      `I found **${run.jobs.length}** job${run.jobs.length === 1 ? "" : "s"} for you.`,
+      `• Vaultio recommendations: ${run.vaultio_match_count}`,
+      `• Vaultio cached external listings: ${run.vaultio_external_count}`,
+      `• Web search (${run.searched_web ? "unverified leads" : "not configured"}): ${run.web_count}`,
+      run.web_message ? run.web_message : null,
+      run.jobs.length
+        ? "Pick a job and I'll research the company and draft your solution angle. Vaultio matches come first; web results are unverified leads until you open them."
+        : "No jobs came back. Check your Vaultio profile skills and target roles, or configure a web search provider for extra leads.",
+    ].filter(Boolean) as string[];
+    const actions: MessageAction[] = run.jobs.slice(0, 6).map((job, index) => ({
+      label: `Research ${index + 1}: ${job.title.slice(0, 36)}${job.company ? ` — ${job.company}` : ""}`,
+      kind: "research_job",
+      job_id: job.id,
+    }));
+    this.assistant(conversationId, lines.join("\n\n"), actions, { cards: [this.jobsCard(run)] });
+  }
+
+  private async talentResearch(
+    organizationId: string,
+    userId: string,
+    conversationId: string,
+    jobId?: string,
+  ): Promise<void> {
+    const research = await this.talent.researchJob(organizationId, userId, jobId ? { sourced_job_id: jobId } : {});
+    const webLine = research.web_research_status === "completed"
+      ? `Web research: completed via ${research.search_provider} — ${research.citations.filter((c) => c.source_kind === "web_page").length} quoted passage(s) from fetched public pages.`
+      : research.web_research_status === "not_configured"
+        ? "Web research provider is not configured, so company claims are limited to the job listing."
+        : `Web research: ${research.web_research_status}.`;
+    const text = [
+      `Company research is ready for **${research.job.title}**${research.job.company ? ` at ${research.job.company}` : ""}.`,
+      webLine,
+      `${research.citations.length} citation(s) across ${research.sections.length} section(s). Every company claim is a verbatim quote with URL and fetch time; unknowns are listed honestly.`,
+      `**Solution angle:** ${research.solution_angle.summary}`,
+      "Next: I can draft your pitch using only your Vaultio-labelled evidence and these citations.",
+    ].join("\n\n");
+    this.assistant(conversationId, text, [
+      { label: "Draft pitch", kind: "draft_pitch" },
+      { label: "Open research", kind: "open_research" },
+    ], { cards: [this.researchCard(research)] });
+  }
+
+  private async talentDraftPitch(
+    organizationId: string,
+    userId: string,
+    conversationId: string,
+    researchReportId?: string,
+  ): Promise<void> {
+    const pitch = await this.talent.draftPitch(organizationId, userId, researchReportId ? { research_report_id: researchReportId } : {});
+    this.assistant(conversationId, this.pitchIntro(pitch), [{ label: "Open pitch", kind: "open_pitch" }], {
+      cards: [this.pitchCard(pitch)],
+    });
+  }
+
+  private pitchIntro(pitch: PitchDraft): string {
+    if (pitch.status === "approved") {
+      return "Approved — **draft ready, not sent by Xeera**. Use the pitch card to copy it, download it, or open it in your own mail app. Xeera has no mailbox access and did not send anything.";
+    }
+    if (pitch.status === "changes_requested") {
+      return `I've noted your requested changes: “${pitch.feedback ?? ""}”. The draft below is still **not sent by Xeera**. Approve it when it looks right, or reply “changes: …” with more edits.`;
+    }
+    return "Your pitch draft is ready — **draft ready, not sent by Xeera**. It uses only your Vaultio-labelled evidence and the cited research. Review it, then approve it in the card (or reply “approve”), or reply “changes: …” with edits. Nothing leaves Xeera without your approval — and even then, Xeera never sends it.";
+  }
+
+  private respondTalentFailure(organizationId: string, conversationId: string, error: unknown): void {
+    const integration = this.integrations.get(organizationId);
+    const connectionCodes = ["integration_missing", "integration_revoked", "reauthorization_required", "missing_scope", "talent_account_required", "invalid_credentials"];
+    if (error instanceof TalentError) {
+      if (connectionCodes.includes(error.code)) {
+        this.assistant(conversationId, error.message, [{ label: "Reconnect Vaultio", kind: "connect" }], {
+          cards: [this.connectCard("talent", integration)],
+        });
+        return;
+      }
+      this.assistant(conversationId, error.message, [], {
+        cards: [{ type: "notice", tone: error.status >= 500 ? "error" : "warning", title: "That didn't work", detail: error.message }],
+      });
+      return;
+    }
+    if (error instanceof IntegrationError) {
+      this.assistant(conversationId, error.message, [{ label: "Reconnect Vaultio", kind: "connect" }], {
+        cards: [this.connectCard("talent", integration)],
+      });
+      return;
+    }
+    if (error instanceof VaultioApiError) {
+      const message = error.status === 401
+        ? "Vaultio rejected the connected key. Reconnect Vaultio to continue."
+        : error.status === 403
+          ? "The connected Vaultio key is missing a scope this needs. Reconnect with profile, evidence and jobs read access."
+          : error.isTransient
+            ? "Vaultio did not respond just now. Nothing was changed — try again in a moment."
+            : `Vaultio couldn't complete that: ${error.message}`;
+      this.assistant(conversationId, message, [{ label: "Reconnect Vaultio", kind: "connect" }], {
+        cards: [this.connectCard("talent", integration)],
+      });
+      return;
+    }
+    console.error("[xeera] talent chat failure", error);
+    const message = error instanceof Error ? error.message : "Something went wrong.";
+    this.assistant(conversationId, `I couldn't finish that: ${message}`, [], {
+      cards: [{ type: "notice", tone: "error", title: "Something went wrong", detail: message }],
+    });
+  }
+
+  // =========================================================================
+  // Shared message helpers
+  // =========================================================================
+  private assistant(conversationId: string, content: string, actions: MessageAction[], extra: Record<string, unknown> = {}): void {
+    const timestamp = nowIso();
+    this.db.transaction(() => {
+      this.db.run(
+        `INSERT INTO messages (id, conversation_id, role, content, metadata, created_at) VALUES (?, ?, 'assistant', ?, ?, ?)`,
+        newId(),
+        conversationId,
+        content,
+        JSON.stringify({ ...extra, actions }),
+        timestamp,
+      );
+      this.db.run(`UPDATE conversations SET updated_at = ? WHERE id = ?`, timestamp, conversationId);
+    });
+  }
+
+  private requireConversationRow(organizationId: string, userId: string, conversationId: string): ConversationRow {
+    const row = this.db.get<ConversationRow>(
+      `SELECT * FROM conversations WHERE id = ? AND organization_id = ? AND user_id = ?`,
+      conversationId,
+      organizationId,
+      userId,
+    );
+    if (!row) throw new ChatError("not_found", "Conversation not found.", 404);
+    return row;
+  }
+
+  private conversationSummary(row: ConversationRow): ConversationSummary {
+    return {
+      id: row.id,
+      title: row.title,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+      last_message: row.last_message ?? null,
+    };
+  }
+}

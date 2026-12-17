@@ -1,0 +1,178 @@
+# Xeera
+
+**Xeera** is Vaultio's conversational work partner — for both sides of hiring.
+
+- **Talent:** tell Xeera the role you want → a short structured intake → connect
+  your Vaultio talent account (OAuth approval in Vaultio or a scoped talent key)
+  → read your own verified report and gaps with deep links into Vaultio → source
+  jobs (Vaultio matches first, optional web search second) → get a cited company
+  research report with a concrete solution angle → review a pitch draft built
+  only from Vaultio-labelled evidence and cited sources → approve it → copy,
+  export or open it in your own mail app. Delivery stays **“draft ready — not
+  sent by Xeera”**; Xeera has no mailbox access.
+- **Company:** ask Xeera to screen the existing applicants for a Vaultio role.
+  Xeera reads the role, applicants, candidate profiles and verified evidence
+  from **Vaultio** (the source of truth for all of it), produces an
+  evidence-backed screening report with explicit uncertainty, and stops at any
+  consequential action until a human has approved it **and** confirmed candidate
+  consent.
+
+Xeera never invents company claims, upgrades a skill to verified without Vaultio
+evidence, rejects people, or sends messages on its own. Missing evidence is never
+treated as proof of inability. Every company research claim carries its source
+URL, verbatim quote and fetch time.
+
+This repository is a separate product with its own accounts, data store and
+provider keys. Vaultio remains the system of record for roles, applicants,
+talent profiles, assessments and evidence; Xeera stores external IDs, minimal
+snapshots, its own workflow state, approvals and audit trail locally (SQLite).
+
+## What works end-to-end
+
+1. **Chat + Settings only** — a Vaultio-branded, mobile-first chat assistant with
+   inline cards for everything (intake, connect, verified report, jobs, company
+   research, pitch drafts, schedules, mission status, screening reports and
+   approval cards). Settings holds the Vaultio connection and schedules.
+2. **Connect Vaultio** — approve read-only access in Vaultio (OAuth-style
+   authorize + PKCE S256 + one-time code) or paste a scoped per-account API key
+   from Vaultio → Settings → API access. Company keys get roles/applicants/
+   candidates/evidence read (plus optional `assessment:invite`); talent keys get
+   `talent:profile:read`, `talent:evidence:read`, `talent:jobs:read`. Keys are
+   verified live against `/me`, encrypted at rest (AES-256-GCM) and never shown
+   again. Workspaces are `company` or `talent`, and keys must match the workspace.
+3. **Talent flow** — intake → connect → verified report → job sourcing →
+   company research → pitch draft → human approval → export. Web research uses a
+   pluggable provider (Tavily / Brave / Serper); with none configured, research
+   says so and stays limited to the job listing.
+4. **Recruiter flow** — “Screen the Appointment Sitter applicants.” Xeera matches
+   the role, offers choices when ambiguous, or accepts a role chip; a durable
+   mission pages through applicants, reads profiles and evidence, labels every
+   requirement `proven`, `partial`, `not_shown` or `not_assessed`, and posts the
+   report as an inline card in chat.
+5. **Approve, only with consent** — from a completed report a recruiter can
+   prepare an assessment invitation for one candidate. Nothing is created until
+   a recruiter approves it and attests that the candidate consented (with a
+   basis). The outbox worker calls Vaultio with an `Idempotency-Key`, verifies
+   the invitation with an independent `GET`, and only then reports it executed.
+   Vaultio creates a link only; Xeera never sends the message.
+6. **Schedules** — recurring prompts (“every Monday at 09:00 find new jobs”, or
+   via Settings) run in a fresh conversation through the same chat guardrails.
+7. **Resilience** — mission checkpoints, outbox events and schedules live in the
+   database. Transient Vaultio failures retry with exponential backoff and resume
+   from the page they reached. Exhausted retries are reported as `failed`, never
+   as `completed`. Revoked or rejected credentials block work and say how to
+   recover.
+
+## Stack
+
+- **TypeScript** everywhere, one package.
+- **API**: [Hono](https://hono.dev) on Node (`@hono/node-server`), Zod validation.
+- **Storage**: SQLite via Node's built-in `node:sqlite` (no Docker needed).
+  `migrations/0001_xeera_schema.sql` mirrors the schema in PostgreSQL with RLS.
+- **Durable work**: transactional outbox + in-process worker, same process.
+- **Web**: React 19 + Vite, served by the API from `dist/` after a build.
+- **Tests**: Vitest against a fake Vaultio HTTP server.
+
+Requires Node **>= 22.5** (developed on Node 26).
+
+## Quick start
+
+```powershell
+cd C:\Users\vokeu\xeera
+npm install
+Copy-Item .env.example .env    # optional; defaults work for local development
+npm run dev:api                # API + worker on http://127.0.0.1:8787
+npm run dev:web                # in a second terminal: UI on http://localhost:5173
+```
+
+Or build the UI once and run everything from the API process:
+
+```powershell
+npm run build                  # writes dist/
+npm start                      # http://127.0.0.1:8787 serves API and UI
+```
+
+### Local development accounts
+
+The product ships no public demo accounts. Create an account on the sign-in
+screen (talent or company) and connect your own Vaultio account in **Settings**
+(OAuth approval in Vaultio, or paste a per-account key from Vaultio → Settings →
+API access).
+
+For automated tests only, setting `XEERA_SEED_ACCOUNTS=true` on an **empty**
+database seeds invented `.xeera.dev` identities (never real Vaultio users):
+`owner@acme.xeera.dev`, `recruiter@acme.xeera.dev` (Acme Labs),
+`owner@beta.xeera.dev`, `recruiter@beta.xeera.dev` (Beta Labs) and
+`maya@talent.xeera.dev` (talent), all with the password from
+`XEERA_SEED_PASSWORD` (default `xeera-local-dev`). The Vitest harness uses these
+with its own password.
+
+## Tests and checks
+
+```powershell
+npm run typecheck
+npm test                       # 84 tests across 9 files
+npm run build
+```
+
+The suite covers the evaluator labels, policy validation, narrative guard,
+authentication and organisation switching, credential encryption/revocation,
+cross-tenant isolation, end-to-end screening with real cursor pagination and
+checkpoint resume, approval/consent gate, invitation idempotency and
+verification, outbox backoff and exhaustion, reauthorization blocking, account
+types and registration, OAuth PKCE connect (success, deny, expiry, replay,
+token failure), the full talent flow (intake → report → jobs → research → pitch
+→ approval → export), cited web research with a local fixture provider, honest
+degradation when research is not configured or pages fail, schedules, and
+activity/computer snapshots.
+
+## Repository map
+
+```
+src/
+  shared/            domain types, evidence vocabulary, scopes, talent/research/card types
+  server/
+    index.ts         HTTP server entry + graceful shutdown
+    app.ts           Hono routes, error mapping, static UI
+    auth.ts          sessions, registration, local dev seed, memberships, account types
+    config.ts        env loading
+    crypto.ts        AES-256-GCM credential encryption, scrypt, tokens
+    db.ts            SQLite schema + helpers
+    context.ts       service wiring
+    activity.ts      append-only activity feed ("Xeera's computer")
+    vaultio/         HTTP client: auth, retries, timeouts, OAuth token exchange, talent reads
+    integrations/    connect/verify/revoke, OAuth PKCE state, encrypted secret storage
+    agent/           typed tool registry (company + talent), policy engine, audited executor
+    screening/       deterministic evidence evaluator
+    model/           optional narrative gateway + decision-language guard
+    missions/        durable screening orchestration + report builder
+    approvals/       consent-gated approvals and verified invitation execution
+    talent/          intake, verification report, job sourcing, cited research, pitch drafts
+    research/        pluggable search provider (Tavily/Brave/Serper) + safe page fetch
+    schedules/       recurring prompts + next-run computation
+    chat/            conversational orchestration for recruiter + talent flows
+    worker/          outbox primitives + worker loop (also ticks schedules)
+  web/               React UI: Vaultio-branded chat + settings only, inline cards
+tests/               Vitest suites + fake Vaultio (company/talent/OAuth) + test environment
+migrations/          PostgreSQL schema with RLS (0001 core, 0002 talent/account types)
+docs/                architecture, security, API contract, webhooks
+```
+
+## Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — components, mission lifecycle,
+  evidence normalisation, durability and recovery.
+- [docs/SECURITY.md](docs/SECURITY.md) — auth, tenant isolation, credential
+  handling, prompt-injection defence, approval policy, RLS and audit.
+- [docs/API.md](docs/API.md) — Xeera HTTP API and the Vaultio endpoints it uses.
+- [docs/WEBHOOKS.md](docs/WEBHOOKS.md) — Vaultio event catalogue, signature
+  verification and dedupe design (delivery is out of MVP scope).
+
+## Scope and non-goals
+
+Intentionally not built yet: sending email or any other outbound message (pitch
+delivery is a send-ready draft you copy/export/mailto yourself), WhatsApp or
+other channels, model-driven chat routing (intents are deterministic), a
+separate dashboard/analytics surface, and Vaultio webhook delivery. Xeera does
+not discover candidates, reject or hire anyone, or upgrade evidence labels
+without Vaultio data.

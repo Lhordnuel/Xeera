@@ -1,0 +1,500 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, expect, it } from "vitest";
+import { createSearchProvider, extractReadableText, fetchPage, isPrivateHost } from "../src/server/research/provider";
+import { buildTalentVerificationReport } from "../src/server/talent/report";
+import { emptyIntake } from "../src/server/talent/intake";
+import {
+  TALENT_API_KEY,
+  TALENT_PROFILE_ID,
+  TALENT_SCOPES,
+  buildTalentEvidence,
+  buildTalentProfile,
+} from "./helpers/fakeVaultio";
+import { connectTalentVaultio, createTestEnv, type TestEnv } from "./helpers/testEnv";
+
+let env: TestEnv | null = null;
+let server: Server | null = null;
+
+afterEach(async () => {
+  if (env) await env.cleanup();
+  env = null;
+  if (server) {
+    await new Promise<void>((resolve) => server!.close(() => resolve()));
+    server = null;
+  }
+});
+
+const ABOUT_HTML = `<!doctype html>
+<html><head><title>About BrightSmile Software</title>
+<style>.hero { color: red; }</style>
+<script>window.tracking = "should not appear";</script></head>
+<body>
+<nav>Home Pricing Sign in</nav>
+<main>
+<h1>About BrightSmile Software</h1>
+<p>BrightSmile Software builds practice-management tools for dental clinics across the United Kingdom.</p>
+<p>BrightSmile Software was founded in 2018 and is headquartered in London.</p>
+<p>Our team of 40 people supports more than 900 dental practices &amp; clinics.</p>
+</main>
+<footer>© 2026 BrightSmile Software. All rights reserved.</footer>
+</body></html>`;
+
+const CAREERS_HTML = `<!doctype html>
+<html><head><title>Careers at BrightSmile Software</title></head>
+<body>
+<main>
+<p>BrightSmile Software is hiring Sales Closers to run demos and close inbound deals with dental practices.</p>
+<p>Sales Closers at BrightSmile Software use CRM and B2B Sales skills every day.</p>
+</main>
+</body></html>`;
+
+interface WebFixture {
+  origin: string;
+  searchRequests: Array<{ query: string; authorization: string | undefined; body: any }>;
+  pageRequests: string[];
+}
+
+async function startWebFixture(options: { results?: "ok" | "broken" | "search_error"; includeMissing?: boolean } = {}): Promise<WebFixture> {
+  const searchRequests: WebFixture["searchRequests"] = [];
+  const pageRequests: string[] = [];
+  const mode = options.results ?? "ok";
+  server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const origin = `http://${req.headers.host}`;
+    const send = (status: number, type: string, body: string) => {
+      res.writeHead(status, { "content-type": type });
+      res.end(body);
+    };
+    if (req.method === "POST" && url.pathname === "/search") {
+      let raw = "";
+      for await (const chunk of req) raw += String(chunk);
+      let body: any = null;
+      try { body = JSON.parse(raw); } catch { body = null; }
+      searchRequests.push({ query: String(body?.query ?? ""), authorization: req.headers.authorization, body });
+      if (mode === "search_error") {
+        send(500, "application/json", JSON.stringify({ error: "search down" }));
+        return;
+      }
+      const results = [
+        { title: "About BrightSmile Software", url: `${origin}/about`, content: "BrightSmile Software builds practice-management tools for dental clinics.", score: 0.91, published_date: "2026-11-01" },
+        { title: "Careers at BrightSmile Software", url: `${origin}/careers`, content: "BrightSmile Software is hiring Sales Closers.", score: 0.82 },
+      ];
+      if (options.includeMissing) {
+        results.push({ title: "Broken page", url: `${origin}/missing`, content: "This page does not exist.", score: 0.4 });
+      }
+      if (mode === "broken") {
+        results.splice(0, results.length, { title: "Broken page", url: `${origin}/missing`, content: "This page does not exist.", score: 0.4 });
+      }
+      send(200, "application/json", JSON.stringify({ results }));
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/about") {
+      pageRequests.push(url.pathname);
+      send(200, "text/html; charset=utf-8", ABOUT_HTML);
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/careers") {
+      pageRequests.push(url.pathname);
+      send(200, "text/html; charset=utf-8", CAREERS_HTML);
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/missing") {
+      pageRequests.push(url.pathname);
+      send(404, "text/html; charset=utf-8", "<html><body>Not found</body></html>");
+      return;
+    }
+    send(404, "text/plain", "not found");
+  });
+  await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", () => resolve()));
+  const address = server.address() as AddressInfo;
+  return { origin: `http://127.0.0.1:${address.port}`, searchRequests, pageRequests };
+}
+
+function registerTalentKey(target: TestEnv): void {
+  target.fake.state.acceptedKeys.set(TALENT_API_KEY, { accountType: "talent", scopes: [...TALENT_SCOPES] });
+}
+
+async function completeIntake(target: TestEnv, cookie: string): Promise<string> {
+  const conversation = await target.json("/api/conversations", { method: "POST", cookie, body: {} });
+  const id = conversation.body.data.id;
+  for (const answer of [
+    "Senior Account Executive at a SaaS company",
+    "Remote in the UK",
+    "Senior, 6 years of experience",
+    "B2B Sales, CRM and Negotiation",
+    "Remote-first company with a real product",
+    "£80k, available in a month",
+  ]) {
+    const response = await target.json(`/api/conversations/${id}/messages`, { method: "POST", cookie, body: { content: answer } });
+    expect(response.status).toBe(200);
+  }
+  return id;
+}
+
+describe("search provider + page fetching", () => {
+  it("extracts readable text and blocks private hosts unless explicitly allowed", async () => {
+    const extracted = extractReadableText(ABOUT_HTML, "text/html; charset=utf-8");
+    expect(extracted.title).toBe("About BrightSmile Software");
+    expect(extracted.text).toContain("BrightSmile Software builds practice-management tools for dental clinics across the United Kingdom.");
+    expect(extracted.text).toContain("900 dental practices & clinics.");
+    expect(extracted.text).not.toContain("window.tracking");
+    expect(extracted.text).not.toContain("color: red");
+    expect(extracted.text).not.toContain("<p>");
+
+    expect(isPrivateHost("localhost")).toBe(true);
+    expect(isPrivateHost("127.0.0.1")).toBe(true);
+    expect(isPrivateHost("10.1.2.3")).toBe(true);
+    expect(isPrivateHost("172.20.1.1")).toBe(true);
+    expect(isPrivateHost("192.168.1.10")).toBe(true);
+    expect(isPrivateHost("169.254.169.254")).toBe(true);
+    expect(isPrivateHost("service.internal")).toBe(true);
+    expect(isPrivateHost("example.com")).toBe(false);
+    expect(isPrivateHost("172.32.0.1")).toBe(false);
+
+    let called = false;
+    const fakeFetch = (async () => { called = true; return new Response("nope"); }) as typeof fetch;
+    await expect(fetchPage("http://127.0.0.1:9/secret", { allowPrivateHosts: false, timeoutMs: 500, maxChars: 1000, fetchImpl: fakeFetch }))
+      .rejects.toMatchObject({ code: "blocked_host" });
+    await expect(fetchPage("file:///etc/passwd", { allowPrivateHosts: false, timeoutMs: 500, maxChars: 1000, fetchImpl: fakeFetch }))
+      .rejects.toMatchObject({ code: "invalid_url" });
+    expect(called).toBe(false);
+  });
+
+  it("returns null when no provider/key is configured or the provider name is unknown", () => {
+    const base = { apiKey: null, baseUrl: null, timeoutMs: 1000, maxResults: 5, allowPrivateHosts: false, maxPageChars: 5000 };
+    expect(createSearchProvider({ ...base, provider: "none" })).toBeNull();
+    expect(createSearchProvider({ ...base, provider: "tavily" })).toBeNull();
+    expect(createSearchProvider({ ...base, provider: "mystery", apiKey: "k", baseUrl: "https://example.test" })).toBeNull();
+    expect(createSearchProvider({ ...base, provider: "tavily", apiKey: "k" })?.name).toBe("tavily");
+  });
+
+  it("normalises Tavily, Brave and Serper responses into cited-ready search results", async () => {
+    const base = { apiKey: "secret-key", baseUrl: "https://search.test", timeoutMs: 1000, maxResults: 3, allowPrivateHosts: false, maxPageChars: 5000 };
+
+    const tavilyCalls: Array<{ url: string; init: RequestInit }> = [];
+    const tavilyFetch = (async (url: any, init: any) => {
+      tavilyCalls.push({ url: String(url), init });
+      return new Response(JSON.stringify({
+        results: [
+          { title: "Result A", url: "https://example.com/a", content: "Snippet A", score: 0.9, published_date: "2026-12-01" },
+          { title: "Duplicate", url: "https://example.com/a", content: "dup" },
+          { title: "Bad", url: "javascript:alert(1)", content: "x" },
+          { title: "Result B", url: "https://example.com/b", content: "Snippet B" },
+        ],
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    const tavily = createSearchProvider({ ...base, provider: "tavily" }, tavilyFetch)!;
+    const tavilyResults = await tavily.search("acme corp research");
+    expect(tavilyCalls[0].url).toBe("https://search.test/search");
+    expect(tavilyCalls[0].init.method).toBe("POST");
+    expect((tavilyCalls[0].init.headers as Record<string, string>).Authorization).toBe("Bearer secret-key");
+    expect(JSON.parse(String(tavilyCalls[0].init.body))).toMatchObject({ query: "acme corp research", max_results: 3, search_depth: "basic" });
+    expect(tavilyResults).toEqual([
+      { title: "Result A", url: "https://example.com/a", snippet: "Snippet A", score: 0.9, published_at: "2026-12-01" },
+      { title: "Result B", url: "https://example.com/b", snippet: "Snippet B", score: null, published_at: null },
+    ]);
+
+    const braveCalls: Array<{ url: string; init: RequestInit }> = [];
+    const braveFetch = (async (url: any, init: any) => {
+      braveCalls.push({ url: String(url), init });
+      return new Response(JSON.stringify({ web: { results: [{ title: "Brave A", url: "https://brave.example/a", description: "Brave snippet" }] } }), { status: 200 });
+    }) as typeof fetch;
+    const brave = createSearchProvider({ ...base, provider: "brave", baseUrl: "https://brave.test" }, braveFetch)!;
+    const braveResults = await brave.search("query");
+    expect(braveCalls[0].url).toContain("https://brave.test/res/v1/web/search?");
+    expect(braveCalls[0].url).toContain("q=query");
+    expect((braveCalls[0].init.headers as Record<string, string>)["X-Subscription-Token"]).toBe("secret-key");
+    expect(braveResults[0]).toMatchObject({ title: "Brave A", url: "https://brave.example/a", snippet: "Brave snippet" });
+
+    const serperCalls: Array<{ url: string; init: RequestInit }> = [];
+    const serperFetch = (async (url: any, init: any) => {
+      serperCalls.push({ url: String(url), init });
+      return new Response(JSON.stringify({ organic: [{ title: "Serper A", link: "https://serper.example/a", snippet: "Serper snippet", date: "2026-11-11" }] }), { status: 200 });
+    }) as typeof fetch;
+    const serper = createSearchProvider({ ...base, provider: "serper", baseUrl: "https://serper.test" }, serperFetch)!;
+    const serperResults = await serper.search("query");
+    expect(serperCalls[0].url).toBe("https://serper.test/search");
+    expect((serperCalls[0].init.headers as Record<string, string>)["X-API-KEY"]).toBe("secret-key");
+    expect(serperResults[0]).toMatchObject({ url: "https://serper.example/a", snippet: "Serper snippet", published_at: "2026-11-11" });
+
+    // Provider errors surface as typed SearchProviderError.
+    const failing = createSearchProvider({ ...base, provider: "tavily" }, (async () => new Response("{}", { status: 500 })) as typeof fetch)!;
+    await expect(failing.search("x")).rejects.toMatchObject({ code: "search_http_500", status: 500 });
+  });
+});
+
+describe("cited company research with a configured web provider", () => {
+  it("sources jobs from the web as unverified leads and cites fetched pages in research and pitch", async () => {
+    const web = await startWebFixture();
+    env = await createTestEnv({
+      config: {
+        search: {
+          provider: "tavily",
+          apiKey: "test-search-key",
+          baseUrl: web.origin,
+          timeoutMs: 4000,
+          maxResults: 6,
+          allowPrivateHosts: true,
+          maxPageChars: 12000,
+        },
+      },
+    });
+    registerTalentKey(env);
+    const maya = await env.login("maya@talent.xeera.dev");
+    await connectTalentVaultio(env);
+    const conversationId = await completeIntake(env, maya);
+
+    // Jobs: Vaultio first, web results appended as clearly unverified leads.
+    const jobsResponse = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "find jobs" } });
+    const jobsCard = jobsResponse.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
+    expect(jobsCard.run).toMatchObject({ searched_web: true, web_status: "ok", vaultio_match_count: 1, vaultio_external_count: 1, web_count: 2 });
+    expect(jobsCard.run.provider).toBe("vaultio+tavily");
+    const webJobs = jobsCard.run.jobs.filter((job: any) => job.source === "web_search");
+    expect(webJobs).toHaveLength(2);
+    for (const job of webJobs) {
+      expect(job).toMatchObject({ source: "web_search", confidence: "web_result_unverified", company: null, source_label: "tavily web search" });
+      expect(job.caveat).toMatch(/not fetched or verified/i);
+    }
+    // Search request went to our configured provider with the key and a role-based query.
+    expect(web.searchRequests).toHaveLength(1);
+    expect(web.searchRequests[0].authorization).toBe("Bearer test-search-key");
+    expect(web.searchRequests[0].query).toMatch(/Senior Account Executive/);
+    expect(web.searchRequests[0].query).toMatch(/job hiring/i);
+    expect(env.fake.requests.filter((request) => request.route === "GET /talent/jobs/matches")).toHaveLength(1);
+
+    // Research the cached external BrightSmile job → two web pages fetched and quoted.
+    const externalJob = jobsCard.run.jobs.find((job: any) => job.source === "vaultio_external_cache");
+    const researchResponse = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "Research BrightSmile Software", job_id: externalJob.id },
+    });
+    const research = researchResponse.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "company_research").report;
+    expect(research.web_research_status).toBe("completed");
+    expect(research.search_provider).toBe("tavily");
+    expect(research.job.company).toBe("BrightSmile Software");
+    expect(web.searchRequests.length).toBeGreaterThanOrEqual(3); // two research queries + the job search
+    expect(web.searchRequests.slice(1).every((request) => /BrightSmile Software/.test(request.query))).toBe(true);
+    expect(web.pageRequests.sort()).toEqual(["/about", "/careers"]);
+
+    const webCitations = research.citations.filter((citation: any) => citation.source_kind === "web_page");
+    expect(webCitations.length).toBeGreaterThanOrEqual(2);
+    for (const citation of webCitations) {
+      expect(citation.url).toMatch(/\/(about|careers)$/);
+      expect(citation.title).toMatch(/BrightSmile Software/);
+      expect(citation.quote.length).toBeGreaterThan(30);
+      expect(Number.isNaN(Date.parse(citation.fetched_at))).toBe(false);
+      const pageText = extractReadableText(citation.url.endsWith("/about") ? ABOUT_HTML : CAREERS_HTML).text;
+      expect(pageText).toContain(citation.quote); // verbatim, not paraphrased
+    }
+    expect(webCitations.map((citation: any) => citation.quote).join(" ")).toMatch(/founded in 2018|practice-management tools|hiring Sales Closers/);
+
+    const sourcesByUrl = new Map(research.sources.map((source: any) => [source.url, source]));
+    const aboutSource: any = [...sourcesByUrl.values()].find((source: any) => String(source.url).endsWith("/about"));
+    const careersSource: any = [...sourcesByUrl.values()].find((source: any) => String(source.url).endsWith("/careers"));
+    expect(aboutSource).toMatchObject({ status: "fetched", http_status: 200, provider: "tavily" });
+    expect(aboutSource.char_count).toBeGreaterThan(100);
+    expect(aboutSource.query).toMatch(/BrightSmile Software/);
+    expect(careersSource).toMatchObject({ status: "fetched", http_status: 200 });
+
+    // Every claim in every section carries citation ids that resolve to real citations.
+    const citationIds = new Set(research.citations.map((citation: any) => citation.id));
+    const webSection = research.sections.find((section: any) => /fetched public pages/i.test(section.heading));
+    expect(webSection).toBeTruthy();
+    for (const section of research.sections) {
+      for (const claim of section.claims) {
+        expect(claim.text).toBeTruthy();
+        expect(claim.quote).toBeTruthy();
+        expect(claim.citation_ids.length).toBeGreaterThan(0);
+        for (const id of claim.citation_ids) expect(citationIds.has(id)).toBe(true);
+      }
+    }
+    for (const claim of webSection.claims) {
+      const citation = research.citations.find((item: any) => item.id === claim.citation_ids[0]);
+      expect(claim.text).toBe(citation.quote);
+      expect(claim.quote).toBe(citation.quote);
+      expect(citation.source_kind).toBe("web_page");
+    }
+    expect(research.notices).toEqual([]);
+    expect(research.disclosure).toMatch(/does not invent employer facts/i);
+    expect(research.solution_angle.cautions.join(" ")).toMatch(/verbatim quote\(s\) from 2 fetched page\(s\)/);
+    expect(research.solution_angle.summary).toMatch(/Vaultio-verified B2B Sales/);
+    expect(research.solution_angle.job_needs.length).toBeGreaterThan(0);
+
+    // Pitch uses the cited research and still is never sent by Xeera.
+    const pitchResponse = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "draft pitch" } });
+    const pitch = pitchResponse.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "pitch").pitch;
+    expect(pitch.sent_by_xeera).toBe(false);
+    expect(pitch.delivery).toBe("draft_ready_not_sent");
+    expect(pitch.citations_used.some((citation: any) => /\/about$/.test(citation.url) && citation.quote && citation.fetched_at)).toBe(true);
+    expect(pitch.body).toContain(webCitations[0].url);
+    expect(pitch.body).toMatch(/not sent by Xeera/i);
+    const approved = await env.json(`/api/talent/pitches/${pitch.id}/approve`, { method: "POST", cookie: maya });
+    expect(approved.body.data.status).toBe("approved");
+    const exported = await env.json(`/api/talent/pitches/${pitch.id}/export?format=json`, { cookie: maya });
+    const parsed = JSON.parse(exported.body.data.content);
+    expect(parsed.citations_used.some((citation: any) => citation.url.endsWith("/careers") && ABOUT_HTML !== undefined && citation.quote)).toBe(true);
+    expect(parsed.sent_by_xeera).toBe(false);
+    expect(JSON.stringify(exported.body)).not.toContain("test-search-key");
+
+    // Researching a web-sourced lead fetches its listing page and cites real listing text.
+    const webJob = webJobs.find((job: any) => job.url.endsWith("/about"));
+    expect(webJob).toBeTruthy();
+    const webResearchResponse = await env.json("/api/talent/research", { method: "POST", cookie: maya, body: { sourced_job_id: webJob.id } });
+    expect(webResearchResponse.status).toBe(201);
+    const webResearch = webResearchResponse.body.data;
+    expect(webResearch.job.source).toBe("web_search");
+    expect(webResearch.job.job_description).toMatch(/BrightSmile Software builds practice-management tools for dental clinics across the United Kingdom/);
+    const fetchedListing = webResearch.citations.find((citation: any) => citation.url === webJob.url && citation.source_kind === "web_page");
+    expect(fetchedListing).toBeTruthy();
+    expect(fetchedListing.title).toMatch(/fetched listing page/);
+    expect(fetchedListing.fetched_at).not.toBe(webJob.retrieved_at);
+    expect(webResearch.sections[0].heading).toBe("What the listing asks for");
+    expect(webResearch.sections[0].claims.length).toBeGreaterThan(0);
+    for (const claim of webResearch.sections[0].claims) {
+      for (const id of claim.citation_ids) {
+        const citation = webResearch.citations.find((item: any) => item.id === id);
+        expect(citation.url).toBeTruthy();
+        expect(citation.quote).toBeTruthy();
+        expect(citation.fetched_at).toBeTruthy();
+      }
+    }
+    // The refreshed listing text is persisted on the sourced job record.
+    const refreshedJob = await env.json(`/api/talent/jobs/${webJob.id}`, { cookie: maya });
+    expect(refreshedJob.body.data.listing_kind).toBe("web_page");
+    expect(refreshedJob.body.data.description).toContain("BrightSmile Software");
+    // Ledger never contains the search provider key.
+    const ledger = await env.json("/api/ledger", { cookie: maya });
+    expect(JSON.stringify(ledger.body)).not.toContain("test-search-key");
+  });
+
+  it("degrades honestly when a fetched page fails or search errors", async () => {
+    const broken = await startWebFixture({ results: "broken" });
+    env = await createTestEnv({
+      config: {
+        search: {
+          provider: "tavily",
+          apiKey: "test-search-key",
+          baseUrl: broken.origin,
+          timeoutMs: 4000,
+          maxResults: 6,
+          allowPrivateHosts: true,
+          maxPageChars: 12000,
+        },
+      },
+    });
+    registerTalentKey(env);
+    const maya = await env.login("maya@talent.xeera.dev");
+    await connectTalentVaultio(env);
+    const conversationId = await completeIntake(env, maya);
+    const jobsResponse = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "find jobs" } });
+    const jobsCard = jobsResponse.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
+    const externalJob = jobsCard.run.jobs.find((job: any) => job.source === "vaultio_external_cache");
+    const researchResponse = await env.json("/api/talent/research", { method: "POST", cookie: maya, body: { sourced_job_id: externalJob.id } });
+    expect(researchResponse.status).toBe(201);
+    const research = researchResponse.body.data;
+    expect(research.web_research_status).toBe("partial");
+    expect(research.citations.filter((citation: any) => citation.source_kind === "web_page")).toHaveLength(0);
+    expect(research.sources.some((source: any) => source.status === "failed" && /http_404/.test(source.error))).toBe(true);
+    expect(research.notices.join(" ")).toMatch(/none could be fetched/i);
+    expect(research.notices.join(" ")).toMatch(/not treated as cited evidence/i);
+    expect(research.sections.every((section: any) => /listing/i.test(section.heading))).toBe(true);
+    expect(research.solution_angle.cautions.join(" ")).toMatch(/No public pages were fetched/i);
+
+    // A web lead whose listing page cannot be fetched falls back to its search snippet, honestly labelled.
+    const brokenWebJob = jobsCard.run.jobs.find((job: any) => job.source === "web_search");
+    expect(brokenWebJob).toBeTruthy();
+    const brokenWebResearch = await env.json("/api/talent/research", { method: "POST", cookie: maya, body: { sourced_job_id: brokenWebJob.id } });
+    expect(brokenWebResearch.status).toBe(201);
+    const snippetListing = brokenWebResearch.body.data.citations.find((citation: any) => citation.url === brokenWebJob.url);
+    expect(snippetListing).toBeTruthy();
+    expect(snippetListing.source_kind).toBe("search_result");
+    expect(snippetListing.quote).toContain("This page does not exist");
+    expect(brokenWebResearch.body.data.notices.join(" ")).toMatch(/Could not fetch the listing page/i);
+    expect(brokenWebResearch.body.data.notices.join(" ")).toMatch(/search-result snippet/i);
+
+    await env.cleanup();
+    env = null;
+    await new Promise<void>((resolve) => server!.close(() => resolve()));
+    server = null;
+
+    const failing = await startWebFixture({ results: "search_error" });
+    env = await createTestEnv({
+      config: {
+        search: {
+          provider: "tavily",
+          apiKey: "test-search-key",
+          baseUrl: failing.origin,
+          timeoutMs: 4000,
+          maxResults: 6,
+          allowPrivateHosts: true,
+          maxPageChars: 12000,
+        },
+      },
+    });
+    registerTalentKey(env);
+    const maya2 = await env.login("maya@talent.xeera.dev");
+    await connectTalentVaultio(env);
+    const conversationId2 = await completeIntake(env, maya2);
+    const jobs2 = await env.json(`/api/conversations/${conversationId2}/messages`, { method: "POST", cookie: maya2, body: { content: "find jobs" } });
+    const jobsCard2 = jobs2.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
+    expect(jobsCard2.run).toMatchObject({ searched_web: true, web_status: "error", web_count: 0, vaultio_match_count: 1, vaultio_external_count: 1 });
+    expect(jobsCard2.run.web_message).toMatch(/Web search failed/i);
+    const jobs2Message = jobs2.body.data.messages.at(-1).content;
+    expect(jobs2Message).toMatch(/Web search \(unverified leads\): 0/);
+
+    const externalJob2 = jobsCard2.run.jobs.find((job: any) => job.source === "vaultio_external_cache");
+    const research2 = await env.json("/api/talent/research", { method: "POST", cookie: maya2, body: { sourced_job_id: externalJob2.id } });
+    expect(research2.status).toBe(201);
+    expect(research2.body.data.web_research_status).toBe("no_results");
+    expect(research2.body.data.sources).toHaveLength(0);
+    expect(research2.body.data.notices.join(" ")).toMatch(/Web search failed/i);
+    expect(research2.body.data.solution_angle.cautions.join(" ")).toMatch(/No public pages were fetched/i);
+  });
+});
+
+describe("talent verification report guidance", () => {
+  it("never upgrades labels and deep-links verification steps for an incomplete profile", () => {
+    const profile = buildTalentProfile();
+    profile.bio = null;
+    profile.profession = null;
+    profile.skills = ["Negotiation", "Pipeline Management"];
+    profile.is_verified = false;
+    profile.verified_profile = null;
+    const evidence = buildTalentEvidence();
+    evidence.online_presence = null;
+    evidence.verified_skill_assessments = [];
+    evidence.evidence_items = [
+      { ...evidence.evidence_items[1], skill: "Negotiation", status: "partial", evidence_summary: "Some negotiation work evidence." },
+    ];
+    evidence.pending_assessments = [];
+
+    const report = buildTalentVerificationReport({
+      organizationId: "org",
+      reportId: "rep-1",
+      generatedAt: "2026-12-17T10:00:00.000Z",
+      vaultioAppBaseUrl: "https://vaultio.tech/",
+      profile,
+      evidence,
+      intake: { ...emptyIntake(), skills: "B2B Sales, CRM" },
+    });
+
+    expect(report.verified_skills).toEqual([expect.objectContaining({ skill: "Negotiation", status: "partial" })]);
+    expect(report.strengths).toEqual([]);
+    expect(report.gaps).toEqual(expect.arrayContaining([
+      expect.objectContaining({ skill: "Pipeline Management", status: "not_shown" }),
+      expect.objectContaining({ skill: "B2B Sales", status: "not_shown" }),
+      expect.objectContaining({ skill: "CRM", status: "not_shown" }),
+    ]));
+    expect(report.gaps.every((gap) => gap.status !== "proven")).toBe(true);
+    const kinds = report.verification_steps.map((step) => step.kind);
+    expect(kinds).toEqual(expect.arrayContaining(["skill_assessment", "github", "profile", "jobs"]));
+    expect(report.verification_steps.filter((step) => step.url === "https://vaultio.tech/profile").length).toBeGreaterThanOrEqual(2);
+    expect(report.verification_steps.every((step) => step.url.startsWith("https://vaultio.tech/"))).toBe(true);
+    expect(report.notices.join(" ")).toMatch(/not marked as verified/i);
+    expect(report.notices.join(" ")).toMatch(/No skills are labelled proven yet/i);
+    expect(report.talent.id).toBe(TALENT_PROFILE_ID);
+    expect(report.online_presence).toBeNull();
+  });
+});

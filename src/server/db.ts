@@ -1,0 +1,463 @@
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+/**
+ * Local durable store for Xeera. It mirrors the Xeera-owned tables in
+ * migrations/0001_xeera_schema.sql (PostgreSQL + RLS for hosted deployments).
+ * SQLite is used locally so the MVP runs without Docker or a hosted database.
+ * Tenant scoping is enforced in every query through organization_id and
+ * verified again at the route layer.
+ */
+export const SCHEMA_SQL = `
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS organizations (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  account_type TEXT NOT NULL DEFAULT 'company' CHECK (account_type IN ('company','talent')),
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  auth_subject TEXT NOT NULL UNIQUE,
+  email TEXT NOT NULL UNIQUE,
+  display_name TEXT,
+  password_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS organization_members (
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('owner','admin','recruiter','talent','viewer')),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (organization_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS integrations (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL,
+  account_type TEXT NOT NULL DEFAULT 'company' CHECK (account_type IN ('company','talent')),
+  external_account_id TEXT,
+  external_account_name TEXT,
+  base_url TEXT,
+  credential_ref TEXT NOT NULL,
+  scopes TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','reauthorization_required','revoked','error')),
+  key_fingerprint TEXT,
+  last_verified_at TEXT,
+  last_error TEXT,
+  last_error_code TEXT,
+  connected_by TEXT REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (organization_id, provider)
+);
+
+CREATE TABLE IF NOT EXISTS integration_secrets (
+  id TEXT PRIMARY KEY,
+  integration_id TEXT NOT NULL UNIQUE REFERENCES integrations(id) ON DELETE CASCADE,
+  ciphertext TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  channel TEXT NOT NULL DEFAULT 'web' CHECK (channel IN ('web','whatsapp','api')),
+  title TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS conversations_org_updated_idx ON conversations(organization_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('user','assistant','tool','system')),
+  content TEXT NOT NULL,
+  metadata TEXT NOT NULL DEFAULT '{}',
+  dedupe_key TEXT UNIQUE,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_conversation_created_idx ON messages(conversation_id, created_at);
+
+CREATE TABLE IF NOT EXISTS missions (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  requested_by TEXT NOT NULL REFERENCES users(id),
+  conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+  mission_type TEXT NOT NULL,
+  objective TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued'
+    CHECK (status IN ('queued','running','awaiting_approval','completed','blocked','failed','cancelled')),
+  external_role_id TEXT,
+  role_title TEXT,
+  input TEXT NOT NULL DEFAULT '{}',
+  progress TEXT NOT NULL DEFAULT '{}',
+  checkpoint TEXT NOT NULL DEFAULT '{}',
+  result TEXT,
+  error TEXT,
+  idempotency_key TEXT,
+  started_at TEXT,
+  finished_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (organization_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS missions_org_created_idx ON missions(organization_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS candidate_refs (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  mission_id TEXT REFERENCES missions(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL DEFAULT 'vaultio',
+  external_candidate_id TEXT NOT NULL,
+  external_role_id TEXT,
+  display_name TEXT,
+  evidence_snapshot TEXT NOT NULL DEFAULT '{}',
+  source_updated_at TEXT,
+  retrieved_at TEXT NOT NULL,
+  UNIQUE (organization_id, mission_id, provider, external_candidate_id, external_role_id)
+);
+
+CREATE TABLE IF NOT EXISTS screening_reports (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL UNIQUE REFERENCES missions(id) ON DELETE CASCADE,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  external_role_id TEXT NOT NULL,
+  criteria TEXT NOT NULL DEFAULT '{}',
+  summary TEXT NOT NULL DEFAULT '{}',
+  methodology_version TEXT NOT NULL,
+  generated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS screening_reports_org_idx ON screening_reports(organization_id, generated_at DESC);
+
+CREATE TABLE IF NOT EXISTS screening_findings (
+  id TEXT PRIMARY KEY,
+  report_id TEXT NOT NULL REFERENCES screening_reports(id) ON DELETE CASCADE,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  external_candidate_id TEXT NOT NULL,
+  candidate_name TEXT,
+  evidence_status TEXT NOT NULL CHECK (evidence_status IN ('proven','partial','not_shown','not_assessed')),
+  strengths TEXT NOT NULL DEFAULT '[]',
+  gaps TEXT NOT NULL DEFAULT '[]',
+  evidence_refs TEXT NOT NULL DEFAULT '[]',
+  skills TEXT NOT NULL DEFAULT '[]',
+  profile_summary TEXT NOT NULL DEFAULT '{}',
+  assessment_attempts TEXT NOT NULL DEFAULT '[]',
+  confidence REAL,
+  confidence_label TEXT NOT NULL DEFAULT '',
+  human_review_required INTEGER NOT NULL DEFAULT 1,
+  review_priority REAL NOT NULL DEFAULT 0,
+  priority_explanation TEXT NOT NULL DEFAULT '',
+  uncertainty_notes TEXT NOT NULL DEFAULT '[]',
+  untrusted_content_flags TEXT NOT NULL DEFAULT '[]',
+  suggested_next_step TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS screening_findings_report_idx ON screening_findings(report_id, review_priority DESC);
+
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+  requested_from TEXT NOT NULL REFERENCES users(id),
+  action_type TEXT NOT NULL,
+  action_payload TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','expired','executed')),
+  execution_status TEXT NOT NULL DEFAULT 'not_started' CHECK (execution_status IN ('not_started','queued','started','retrying','succeeded','failed','blocked')),
+  decided_by TEXT REFERENCES users(id),
+  decided_at TEXT,
+  consent TEXT,
+  result TEXT,
+  last_error TEXT,
+  idempotency_key TEXT UNIQUE,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS approvals_org_status_idx ON approvals(organization_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS tool_executions (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  mission_id TEXT REFERENCES missions(id) ON DELETE CASCADE,
+  tool_name TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  input_hash TEXT NOT NULL,
+  input TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'started' CHECK (status IN ('started','succeeded','failed','retrying','blocked')),
+  result TEXT,
+  error TEXT,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  actor_type TEXT NOT NULL DEFAULT 'agent',
+  actor_id TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tool_executions_mission_idx ON tool_executions(mission_id, started_at);
+
+CREATE TABLE IF NOT EXISTS action_ledger (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  mission_id TEXT REFERENCES missions(id) ON DELETE SET NULL,
+  actor_type TEXT NOT NULL CHECK (actor_type IN ('user','agent','system','integration')),
+  actor_id TEXT,
+  action TEXT NOT NULL,
+  target_type TEXT,
+  target_id TEXT,
+  status TEXT NOT NULL,
+  explanation TEXT,
+  evidence TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS action_ledger_org_created_idx ON action_ledger(organization_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS incidents (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  mission_id TEXT REFERENCES missions(id) ON DELETE SET NULL,
+  severity TEXT NOT NULL CHECK (severity IN ('low','medium','high','critical')),
+  category TEXT NOT NULL,
+  description TEXT NOT NULL,
+  recovery_plan TEXT,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','contained','resolved','waived')),
+  created_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS outbox_events (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  aggregate_type TEXT NOT NULL,
+  aggregate_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  payload TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','processing','published','failed')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 5,
+  available_at TEXT NOT NULL,
+  locked_at TEXT,
+  last_error TEXT,
+  dedupe_key TEXT UNIQUE,
+  created_at TEXT NOT NULL,
+  published_at TEXT
+);
+CREATE INDEX IF NOT EXISTS outbox_pending_idx ON outbox_events(status, available_at);
+
+CREATE TABLE IF NOT EXISTS webhook_events (
+  id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  provider_event_id TEXT NOT NULL,
+  received_at TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  UNIQUE (provider, provider_event_id)
+);
+
+-- Pending OAuth (PKCE) handshakes for "Connect Vaultio". The verifier is
+-- encrypted with the server master key and the state is stored hashed.
+CREATE TABLE IF NOT EXISTS integration_oauth_states (
+  state_hash TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  account_type TEXT NOT NULL CHECK (account_type IN ('company','talent')),
+  verifier_ciphertext TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  scopes TEXT NOT NULL DEFAULT '[]',
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+-- Talent workspace: conversational intake, verified report snapshots, job
+-- sourcing, cited company research, pitch drafts, schedules and activity.
+CREATE TABLE IF NOT EXISTS talent_profiles (
+  organization_id TEXT PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  step TEXT NOT NULL DEFAULT 'intake',
+  intake TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS talent_reports (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL,
+  provider TEXT NOT NULL DEFAULT 'vaultio',
+  report TEXT NOT NULL,
+  generated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS talent_reports_org_idx ON talent_reports(organization_id, generated_at DESC);
+
+CREATE TABLE IF NOT EXISTS job_sourcing_runs (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  meta TEXT NOT NULL DEFAULT '{}',
+  notes TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS job_sourcing_runs_org_idx ON job_sourcing_runs(organization_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS sourced_jobs (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES job_sourcing_runs(id) ON DELETE CASCADE,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL DEFAULT 0,
+  job TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sourced_jobs_org_idx ON sourced_jobs(organization_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS research_reports (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL,
+  sourced_job_id TEXT,
+  company TEXT,
+  role_title TEXT NOT NULL,
+  report TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS research_reports_org_idx ON research_reports(organization_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS pitch_drafts (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL,
+  research_report_id TEXT,
+  sourced_job_id TEXT,
+  status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','approved','changes_requested')),
+  draft TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pitch_drafts_org_idx ON pitch_drafts(organization_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS schedules (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('job_scan','evidence_check','reminder')),
+  cadence TEXT NOT NULL CHECK (cadence IN ('daily','weekly','monthly','once')),
+  time_of_day TEXT NOT NULL DEFAULT '09:00',
+  day_of_week INTEGER,
+  day_of_month INTEGER,
+  timezone_offset_minutes INTEGER NOT NULL DEFAULT 0,
+  next_run_at TEXT NOT NULL,
+  last_run_at TEXT,
+  last_status TEXT,
+  last_result TEXT,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','paused')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS schedules_due_idx ON schedules(status, next_run_at);
+
+CREATE TABLE IF NOT EXISTS activity_events (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  detail TEXT,
+  status TEXT NOT NULL DEFAULT 'info' CHECK (status IN ('ok','info','warning','error')),
+  refs TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS activity_events_org_idx ON activity_events(organization_id, created_at DESC);
+`;
+
+export interface RunResult {
+  changes: number;
+  lastInsertRowid: number;
+}
+
+export class XeeraDb {
+  readonly sqlite: DatabaseSync;
+  readonly filePath: string;
+
+  constructor(filePath: string) {
+    this.filePath = filePath;
+    if (filePath !== ":memory:") {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    }
+    this.sqlite = new DatabaseSync(filePath);
+    if (filePath !== ":memory:") this.sqlite.exec("PRAGMA journal_mode = WAL;");
+    this.sqlite.exec("PRAGMA busy_timeout = 5000;");
+    this.sqlite.exec(SCHEMA_SQL);
+    // Lightweight additive migration for local databases created before
+    // account types existed. CREATE TABLE IF NOT EXISTS does not add columns.
+    this.ensureColumn("organizations", "account_type", "TEXT NOT NULL DEFAULT 'company'");
+    this.ensureColumn("integrations", "account_type", "TEXT NOT NULL DEFAULT 'company'");
+  }
+
+  private ensureColumn(table: string, column: string, ddl: string): void {
+    const columns = this.sqlite.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!columns.some((item) => item.name === column)) {
+      this.sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+    }
+  }
+
+  run(sql: string, ...params: Array<string | number | null>): RunResult {
+    const result = this.sqlite.prepare(sql).run(...params);
+    return { changes: Number(result.changes), lastInsertRowid: Number(result.lastInsertRowid) };
+  }
+
+  get<T = Record<string, unknown>>(sql: string, ...params: Array<string | number | null>): T | undefined {
+    return this.sqlite.prepare(sql).get(...params) as T | undefined;
+  }
+
+  all<T = Record<string, unknown>>(sql: string, ...params: Array<string | number | null>): T[] {
+    return this.sqlite.prepare(sql).all(...params) as T[];
+  }
+
+  /** Run a function inside a write transaction. Nested calls are flattened. */
+  transaction<T>(fn: () => T): T {
+    if (this.sqlite.isTransaction) return fn();
+    this.sqlite.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.sqlite.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.sqlite.exec("ROLLBACK");
+      } catch {
+        // ignore rollback failures
+      }
+      throw error;
+    }
+  }
+
+  close(): void {
+    this.sqlite.close();
+  }
+}
+
+export function parseJson<T>(value: unknown, fallback: T): T {
+  if (typeof value !== "string" || value.length === 0) return fallback;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
+}

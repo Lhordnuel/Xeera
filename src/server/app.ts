@@ -1,0 +1,722 @@
+import fs from "node:fs";
+import path from "node:path";
+import { Hono, type Context } from "hono";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+import { serveStatic } from "@hono/node-server/serve-static";
+import { ZodError } from "zod";
+import type { ApprovalView, LedgerEntryView, MessageAction } from "../shared/domain";
+import { PolicyError } from "./agent/policy";
+import { ToolExecutor, toolExecutionView } from "./agent/executor";
+import { ApprovalError } from "./approvals/service";
+import {
+  AuthError,
+  changePassword,
+  login,
+  logout,
+  readSession,
+  register,
+  SESSION_COOKIE,
+  switchOrganization,
+  updateDisplayName,
+  type AuthSession,
+} from "./auth";
+import { ChatError } from "./chat/service";
+import type { AppServices } from "./context";
+import { newId } from "./crypto";
+import { parseJson } from "./db";
+import { IntegrationError } from "./integrations/store";
+import { MissionError } from "./missions/service";
+import { AUTH_RATE_LIMIT, CHAT_RATE_LIMIT, MemoryRateLimiter, OAUTH_RATE_LIMIT } from "./rateLimit";
+import { ScheduleError } from "./schedules/service";
+import { TalentError } from "./talent/service";
+import { VaultioApiError, VaultioSchemaError } from "./vaultio/client";
+
+type AppEnv = { Variables: { auth: AuthSession } };
+
+class HttpError extends Error {
+  status: number;
+  code: string;
+  details?: unknown;
+  constructor(status: number, code: string, message: string, details?: unknown) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+async function readJson(c: Context): Promise<Record<string, unknown>> {
+  try {
+    const body = await c.req.json();
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new HttpError(400, "validation_error", "Request body must be a JSON object.");
+    }
+    return body as Record<string, unknown>;
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(400, "validation_error", "Request body must be valid JSON.");
+  }
+}
+
+function errorPayload(error: unknown): { status: number; body: { error: { code: string; message: string; details?: unknown } } } {
+  if (error instanceof AuthError) return { status: error.status, body: { error: { code: error.code, message: error.message } } };
+  if (error instanceof IntegrationError) {
+    return { status: error.status, body: { error: { code: error.code, message: error.message, ...(error.details !== undefined ? { details: error.details } : {}) } } };
+  }
+  if (error instanceof MissionError) return { status: error.status, body: { error: { code: error.code, message: error.message } } };
+  if (error instanceof ApprovalError) {
+    return { status: error.status, body: { error: { code: error.code, message: error.message, ...(error.details !== undefined ? { details: error.details } : {}) } } };
+  }
+  if (error instanceof ChatError) return { status: error.status, body: { error: { code: error.code, message: error.message } } };
+  if (error instanceof TalentError) {
+    return { status: error.status, body: { error: { code: error.code, message: error.message, ...(error.details !== undefined ? { details: error.details } : {}) } } };
+  }
+  if (error instanceof ScheduleError) {
+    return { status: error.status, body: { error: { code: error.code, message: error.message, ...(error.details !== undefined ? { details: error.details } : {}) } } };
+  }
+  if (error instanceof HttpError) {
+    return { status: error.status, body: { error: { code: error.code, message: error.message, ...(error.details !== undefined ? { details: error.details } : {}) } } };
+  }
+  if (error instanceof PolicyError) {
+    return { status: 403, body: { error: { code: error.code, message: error.message, details: { decision: error.decision } } } };
+  }
+  if (error instanceof ZodError) {
+    return {
+      status: 400,
+      body: { error: { code: "validation_error", message: "Request validation failed.", details: error.issues } },
+    };
+  }
+  if (error instanceof VaultioSchemaError) {
+    return { status: 502, body: { error: { code: "provider_schema", message: "Vaultio returned a response Xeera did not recognise. No state was written." } } };
+  }
+  if (error instanceof VaultioApiError) {
+    return {
+      status: error.isTransient ? 503 : 502,
+      body: {
+        error: {
+          code: `vaultio_${error.code}`,
+          message: error.message,
+          details: { provider_status: error.status, provider_request_id: error.requestId },
+        },
+      },
+    };
+  }
+  console.error("[xeera] unhandled route error", error);
+  return { status: 500, body: { error: { code: "internal_error", message: "The request could not be completed." } } };
+}
+
+function setSessionCookie(c: Context, token: string, config: AppServices["config"]): void {
+  setCookie(c, SESSION_COOKIE, token, {
+    httpOnly: true,
+    sameSite: "Lax",
+    secure: config.cookieSecure,
+    path: "/",
+    maxAge: config.sessionTtlDays * 24 * 60 * 60,
+  });
+}
+
+function sessionPayload(session: AuthSession) {
+  return {
+    user: session.user,
+    organization: session.organization,
+    account_type: session.accountType,
+    memberships: session.memberships.map((m) => ({ id: m.id, name: m.name, role: m.role, account_type: m.account_type })),
+  };
+}
+
+export function createApp(services: AppServices): Hono<AppEnv> {
+  const { db, config } = services;
+  const app = new Hono<AppEnv>();
+  const limiter = new MemoryRateLimiter();
+
+  const clientKey = (c: Context<AppEnv>): string => {
+    const forwarded = c.req.header("x-forwarded-for");
+    const ip = forwarded ? forwarded.split(",")[0].trim() : "";
+    return ip || "local";
+  };
+  const enforceRateLimit = (c: Context<AppEnv>, key: string, rule: { windowMs: number; max: number }): Response | null => {
+    const result = limiter.check(key, rule);
+    c.header("X-RateLimit-Limit", String(rule.max));
+    c.header("X-RateLimit-Remaining", String(result.remaining));
+    if (result.allowed) return null;
+    c.header("Retry-After", String(result.retryAfterSeconds));
+    return c.json(
+      { error: { code: "rate_limited", message: "Too many requests. Try again shortly." } },
+      429,
+    );
+  };
+
+  // Security headers on every response (API + static SPA).
+  app.use("*", async (c, next) => {
+    await next();
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("Referrer-Policy", "strict-origin-when-cross-origin");
+    c.header("X-Frame-Options", "DENY");
+    c.header(
+      "Content-Security-Policy",
+      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+    );
+  });
+
+  const requireTalent = (c: Context<AppEnv>): AuthSession => {
+    const auth = c.get("auth");
+    if (auth.accountType !== "talent") {
+      throw new HttpError(403, "talent_account_required", "This is only available in a talent workspace.");
+    }
+    return auth;
+  };
+  const requireCompany = (c: Context<AppEnv>): AuthSession => {
+    const auth = c.get("auth");
+    if (auth.accountType !== "company") {
+      throw new HttpError(403, "company_account_required", "This is only available in a company workspace.");
+    }
+    return auth;
+  };
+
+  // ---------------------------------------------------------------------------
+  // Public endpoints
+  // ---------------------------------------------------------------------------
+  app.get("/api/health", (c) => c.json({ ok: true, service: "xeera", version: "0.1.0" }));
+
+  app.post("/api/auth/login", async (c) => {
+    const limited = enforceRateLimit(c, `auth:${clientKey(c)}`, AUTH_RATE_LIMIT);
+    if (limited) return limited;
+    const body = await readJson(c);
+    const result = login(db, body, config.sessionTtlDays);
+    setSessionCookie(c, result.token, config);
+    return c.json({ data: sessionPayload(result.session) });
+  });
+
+  app.post("/api/auth/register", async (c) => {
+    const limited = enforceRateLimit(c, `auth:${clientKey(c)}`, AUTH_RATE_LIMIT);
+    if (limited) return limited;
+    const body = await readJson(c);
+    const result = register(db, body, config.sessionTtlDays);
+    setSessionCookie(c, result.token, config);
+    return c.json({ data: sessionPayload(result.session) }, 201);
+  });
+
+  // Vaultio redirects the browser here after OAuth consent. The request has no
+  // Xeera session cookie; safety comes from the one-time server-side state row
+  // (hashed state + encrypted PKCE verifier) created when the signed-in user
+  // started the connection.
+  app.get("/api/integrations/vaultio/oauth/callback", async (c) => {
+    const result = await services.integrations.completeOAuth({
+      code: c.req.query("code") ?? null,
+      state: c.req.query("state") ?? null,
+      error: c.req.query("error") ?? null,
+      error_description: c.req.query("error_description") ?? null,
+    });
+    return c.redirect(result.redirect_url, 302);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Session middleware for everything else under /api
+  // ---------------------------------------------------------------------------
+  app.use("/api/*", async (c, next) => {
+    if (
+      c.req.path === "/api/health" ||
+      c.req.path === "/api/auth/login" ||
+      c.req.path === "/api/auth/register" ||
+      c.req.path === "/api/integrations/vaultio/oauth/callback"
+    ) {
+      return next();
+    }
+    const token = getCookie(c, SESSION_COOKIE);
+    const auth = readSession(db, token);
+    if (!auth) {
+      deleteCookie(c, SESSION_COOKIE, { path: "/" });
+      return c.json({ error: { code: "unauthorized", message: "Sign in to continue." } }, 401);
+    }
+    c.set("auth", auth);
+    return next();
+  });
+
+  app.get("/api/session", (c) => {
+    const auth = c.get("auth");
+    return c.json({ data: sessionPayload(auth) });
+  });
+
+  app.post("/api/auth/logout", (c) => {
+    logout(db, c.get("auth").sessionId);
+    deleteCookie(c, SESSION_COOKIE, { path: "/" });
+    return c.json({ data: { ok: true } });
+  });
+
+  app.patch("/api/auth/profile", async (c) => {
+    const auth = c.get("auth");
+    const body = await readJson(c);
+    const displayName = updateDisplayName(db, auth.user.id, body.display_name);
+    services.activity.record({
+      organizationId: auth.organization.id,
+      userId: auth.user.id,
+      kind: "account.profile_updated",
+      title: "Display name updated",
+      status: "info",
+    });
+    return c.json({ data: sessionPayload({ ...auth, user: { ...auth.user, display_name: displayName } }) });
+  });
+
+  app.post("/api/auth/password", async (c) => {
+    const auth = c.get("auth");
+    const body = await readJson(c);
+    changePassword(db, auth.user.id, auth.sessionId, {
+      current_password: body.current_password,
+      new_password: body.new_password,
+    });
+    services.activity.record({
+      organizationId: auth.organization.id,
+      userId: auth.user.id,
+      kind: "account.password_changed",
+      title: "Password changed",
+      detail: "Other sessions for this account were signed out.",
+      status: "info",
+    });
+    return c.json({ data: { ok: true } });
+  });
+
+  app.post("/api/session/organization", async (c) => {
+    const auth = c.get("auth");
+    const body = await readJson(c);
+    const updated = switchOrganization(db, auth, body.organization_id);
+    return c.json({ data: sessionPayload(updated) });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Vaultio connection (company + talent workspaces)
+  // ---------------------------------------------------------------------------
+  app.get("/api/integrations/vaultio", (c) => {
+    const orgId = c.get("auth").organization.id;
+    return c.json({ data: services.integrations.get(orgId) });
+  });
+
+  app.post("/api/integrations/vaultio/connect", async (c) => {
+    const auth = c.get("auth");
+    const body = await readJson(c);
+    const view = await services.integrations.connect(auth.organization.id, auth.user.id, {
+      api_key: body.api_key,
+      base_url: body.base_url,
+    });
+    return c.json({ data: view });
+  });
+
+  app.post("/api/integrations/vaultio/oauth/start", async (c) => {
+    const auth = c.get("auth");
+    const limited = enforceRateLimit(c, `oauth:${auth.user.id}`, OAUTH_RATE_LIMIT);
+    if (limited) return limited;
+    const body: Record<string, unknown> = await readJson(c).catch(() => ({}));
+    const result = services.integrations.startOAuth(auth.organization.id, auth.user.id, body);
+    return c.json({ data: result });
+  });
+
+  app.post("/api/integrations/vaultio/verify", async (c) => {
+    const auth = c.get("auth");
+    const view = await services.integrations.verify(auth.organization.id, auth.user.id);
+    return c.json({ data: view });
+  });
+
+  app.delete("/api/integrations/vaultio", (c) => {
+    const auth = c.get("auth");
+    const view = services.integrations.revoke(auth.organization.id, auth.user.id);
+    return c.json({ data: view });
+  });
+
+  // Roles panel: a read through the typed registry so scopes, audit and
+  // provider errors behave exactly like they do inside a mission.
+  app.get("/api/integrations/vaultio/roles", async (c) => {
+    const auth = requireCompany(c);
+    const orgId = auth.organization.id;
+    const { client, scopes, row } = services.integrations.clientFor(orgId);
+    const executor = new ToolExecutor(db, {
+      organizationId: orgId,
+      missionId: null,
+      userId: auth.user.id,
+      scopes,
+      client,
+    });
+    try {
+      const page = await executor.run<{ data: unknown[]; pagination: unknown }>(
+        "vaultio.list_roles",
+        { limit: 50 },
+        { idempotencyKey: `roles:${orgId}:${newId()}`, input: { limit: 50 } },
+      );
+      return c.json({ data: page.data, pagination: page.pagination });
+    } catch (error) {
+      if (error instanceof VaultioApiError && error.status === 401) {
+        services.integrations.markReauthorizationRequired(row.id, "invalid_credentials", error.message);
+        throw new IntegrationError("reauthorization_required", "Vaultio rejected the connected key. Reconnect to continue.", 409);
+      }
+      if (error instanceof VaultioApiError && error.status === 403) {
+        throw new IntegrationError("missing_scope", error.message, 409);
+      }
+      throw error;
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Conversations & chat
+  // ---------------------------------------------------------------------------
+  app.get("/api/conversations", (c) => {
+    const auth = c.get("auth");
+    return c.json({ data: services.chat.listConversations(auth.organization.id, auth.user.id) });
+  });
+
+  app.post("/api/conversations", async (c) => {
+    const auth = c.get("auth");
+    const body = await readJson(c);
+    return c.json({ data: services.chat.createConversation(auth.organization.id, auth.user.id, body.title) }, 201);
+  });
+
+  app.get("/api/conversations/:id", (c) => {
+    const auth = c.get("auth");
+    const detail = services.chat.getConversation(auth.organization.id, auth.user.id, c.req.param("id"));
+    return c.json({ data: detail });
+  });
+
+  app.post("/api/conversations/:id/messages", async (c) => {
+    const auth = c.get("auth");
+    const limited = enforceRateLimit(c, `chat:${auth.user.id}`, CHAT_RATE_LIMIT);
+    if (limited) return limited;
+    const body = await readJson(c);
+    const result = await services.chat.postMessage(auth.organization.id, auth.user.id, c.req.param("id"), body);
+    return c.json({ data: result });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Missions (company workspaces)
+  // ---------------------------------------------------------------------------
+  app.get("/api/missions", (c) => {
+    const auth = c.get("auth");
+    const list = services.missions.list(auth.organization.id, c.req.query("conversation_id") ?? null);
+    return c.json({ data: list });
+  });
+
+  app.post("/api/missions", async (c) => {
+    const auth = requireCompany(c);
+    const orgId = auth.organization.id;
+    const body = await readJson(c);
+    const roleId = typeof body.role_id === "string" ? body.role_id : "";
+    const conversationId = typeof body.conversation_id === "string" && body.conversation_id ? body.conversation_id : null;
+    if (conversationId) {
+      const owned = db.get<{ id: string }>(
+        `SELECT id FROM conversations WHERE id = ? AND organization_id = ? AND user_id = ?`,
+        conversationId,
+        orgId,
+        auth.user.id,
+      );
+      if (!owned) throw new HttpError(404, "not_found", "Conversation not found.");
+    }
+    const idempotencyKey = c.req.header("idempotency-key") ?? null;
+    const mission = services.missions.create({
+      organizationId: orgId,
+      userId: auth.user.id,
+      roleId,
+      conversationId,
+      idempotencyKey,
+    });
+    return c.json({ data: mission }, 201);
+  });
+
+  app.get("/api/missions/:id", (c) => {
+    const auth = c.get("auth");
+    const orgId = auth.organization.id;
+    const detail = services.missions.detail(orgId, c.req.param("id"));
+    if (!detail) throw new HttpError(404, "not_found", "Mission not found.");
+    const approvals = services.approvals.list(orgId).filter((approval) => approval.mission_id === detail.mission.id);
+    return c.json({ data: { ...detail, approvals } });
+  });
+
+  app.post("/api/missions/:id/resume", (c) => {
+    const auth = c.get("auth");
+    const mission = services.missions.resume(auth.organization.id, c.req.param("id"), auth.user.id);
+    return c.json({ data: mission });
+  });
+
+  app.post("/api/missions/:id/cancel", (c) => {
+    const auth = c.get("auth");
+    const mission = services.missions.cancel(auth.organization.id, c.req.param("id"), auth.user.id);
+    return c.json({ data: mission });
+  });
+
+  app.post("/api/missions/:id/approvals", async (c) => {
+    const auth = c.get("auth");
+    const body = await readJson(c);
+    const approval = services.approvals.create(auth.organization.id, auth.user.id, c.req.param("id"), body);
+    return c.json({ data: approval }, 201);
+  });
+
+  app.get("/api/missions/:id/tool-executions", (c) => {
+    const auth = c.get("auth");
+    const orgId = auth.organization.id;
+    const mission = services.missions.get(orgId, c.req.param("id"));
+    if (!mission) throw new HttpError(404, "not_found", "Mission not found.");
+    const rows = db.all<Record<string, any>>(
+      `SELECT * FROM tool_executions WHERE organization_id = ? AND mission_id = ? ORDER BY started_at ASC, rowid ASC LIMIT 500`,
+      orgId,
+      mission.id,
+    );
+    return c.json({ data: rows.map((row) => toolExecutionView(row)) });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Approvals
+  // ---------------------------------------------------------------------------
+  app.get("/api/approvals", (c) => {
+    const auth = c.get("auth");
+    return c.json({ data: services.approvals.list(auth.organization.id, c.req.query("status") ?? null) });
+  });
+
+  app.post("/api/approvals/:id/approve", async (c) => {
+    const auth = c.get("auth");
+    const body = await readJson(c);
+    const approval = services.approvals.approve(auth.organization.id, auth.user.id, c.req.param("id"), body);
+    return c.json({ data: approval });
+  });
+
+  app.post("/api/approvals/:id/reject", async (c) => {
+    const auth = c.get("auth");
+    const body: Record<string, unknown> = await readJson(c).catch(() => ({}));
+    const approval = services.approvals.reject(
+      auth.organization.id,
+      auth.user.id,
+      c.req.param("id"),
+      typeof body.reason === "string" ? body.reason : undefined,
+    );
+    return c.json({ data: approval });
+  });
+
+  app.post("/api/approvals/:id/retry", (c) => {
+    const auth = c.get("auth");
+    const approval = services.approvals.retryExecution(auth.organization.id, auth.user.id, c.req.param("id"));
+    return c.json({ data: approval });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Talent workspace: intake, verification report, job sourcing, research, pitch
+  // ---------------------------------------------------------------------------
+  app.get("/api/talent/profile", (c) => {
+    const auth = requireTalent(c);
+    return c.json({ data: services.talent.profileView(auth.organization.id, auth.user.id) });
+  });
+
+  app.put("/api/talent/intake", async (c) => {
+    const auth = requireTalent(c);
+    const body = await readJson(c);
+    const view = services.talent.saveIntakeAnswer(auth.organization.id, auth.user.id, body.field, body.value);
+    return c.json({ data: view });
+  });
+
+  app.get("/api/talent/report", (c) => {
+    const auth = requireTalent(c);
+    return c.json({ data: services.talent.latestReport(auth.organization.id) });
+  });
+
+  app.post("/api/talent/report", async (c) => {
+    const auth = requireTalent(c);
+    const report = await services.talent.generateVerificationReport(auth.organization.id, auth.user.id);
+    return c.json({ data: report });
+  });
+
+  app.get("/api/talent/jobs", (c) => {
+    const auth = requireTalent(c);
+    return c.json({ data: services.talent.latestRun(auth.organization.id) });
+  });
+
+  app.post("/api/talent/jobs/source", async (c) => {
+    const auth = requireTalent(c);
+    const run = await services.talent.sourceJobs(auth.organization.id, auth.user.id);
+    return c.json({ data: run });
+  });
+
+  app.get("/api/talent/jobs/:id", (c) => {
+    const auth = requireTalent(c);
+    return c.json({ data: services.talent.getJob(auth.organization.id, c.req.param("id")) });
+  });
+
+  app.get("/api/talent/research", (c) => {
+    const auth = requireTalent(c);
+    return c.json({ data: services.talent.listResearch(auth.organization.id) });
+  });
+
+  app.get("/api/talent/research/:id", (c) => {
+    const auth = requireTalent(c);
+    return c.json({ data: services.talent.getResearch(auth.organization.id, c.req.param("id")) });
+  });
+
+  app.post("/api/talent/research", async (c) => {
+    const auth = requireTalent(c);
+    const body = await readJson(c);
+    const report = await services.talent.researchJob(auth.organization.id, auth.user.id, {
+      sourced_job_id: body.sourced_job_id,
+      job_id: body.job_id,
+    });
+    return c.json({ data: report }, 201);
+  });
+
+  app.get("/api/talent/pitches", (c) => {
+    const auth = requireTalent(c);
+    return c.json({ data: services.talent.listPitches(auth.organization.id) });
+  });
+
+  app.get("/api/talent/pitches/:id", (c) => {
+    const auth = requireTalent(c);
+    return c.json({ data: services.talent.getPitch(auth.organization.id, c.req.param("id")) });
+  });
+
+  app.post("/api/talent/pitches", async (c) => {
+    const auth = requireTalent(c);
+    const body: Record<string, unknown> = await readJson(c).catch(() => ({}));
+    const pitch = await services.talent.draftPitch(auth.organization.id, auth.user.id, {
+      research_report_id: body.research_report_id,
+      sourced_job_id: body.sourced_job_id,
+    });
+    return c.json({ data: pitch }, 201);
+  });
+
+  app.patch("/api/talent/pitches/:id", async (c) => {
+    const auth = requireTalent(c);
+    const body = await readJson(c);
+    const pitch = services.talent.updatePitch(auth.organization.id, auth.user.id, c.req.param("id"), body);
+    return c.json({ data: pitch });
+  });
+
+  app.post("/api/talent/pitches/:id/approve", (c) => {
+    const auth = requireTalent(c);
+    const pitch = services.talent.approvePitch(auth.organization.id, auth.user.id, c.req.param("id"));
+    return c.json({ data: pitch });
+  });
+
+  app.post("/api/talent/pitches/:id/request-changes", async (c) => {
+    const auth = requireTalent(c);
+    const body = await readJson(c);
+    const pitch = services.talent.requestPitchChanges(auth.organization.id, auth.user.id, c.req.param("id"), body.feedback);
+    return c.json({ data: pitch });
+  });
+
+  app.get("/api/talent/pitches/:id/export", (c) => {
+    const auth = requireTalent(c);
+    const exported = services.talent.exportPitch(auth.organization.id, auth.user.id, c.req.param("id"), c.req.query("format") ?? "text");
+    return c.json({ data: exported });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Schedules, activity, and "Xeera's computer"
+  // ---------------------------------------------------------------------------
+  app.get("/api/schedules", (c) => {
+    const auth = c.get("auth");
+    return c.json({ data: services.schedules.list(auth.organization.id, auth.user.id) });
+  });
+
+  app.post("/api/schedules", async (c) => {
+    const auth = c.get("auth");
+    const body = await readJson(c);
+    const schedule = services.schedules.create(auth.organization.id, auth.user.id, body);
+    return c.json({ data: schedule }, 201);
+  });
+
+  app.patch("/api/schedules/:id", async (c) => {
+    const auth = c.get("auth");
+    const body = await readJson(c);
+    const schedule = services.schedules.update(auth.organization.id, auth.user.id, c.req.param("id"), body);
+    return c.json({ data: schedule });
+  });
+
+  app.delete("/api/schedules/:id", (c) => {
+    const auth = c.get("auth");
+    return c.json({ data: services.schedules.delete(auth.organization.id, auth.user.id, c.req.param("id")) });
+  });
+
+  app.post("/api/schedules/:id/run", async (c) => {
+    const auth = c.get("auth");
+    const schedule = await services.schedules.runNow(auth.organization.id, auth.user.id, c.req.param("id"));
+    return c.json({ data: schedule });
+  });
+
+  app.get("/api/activity", (c) => {
+    const auth = c.get("auth");
+    const limitRaw = Number(c.req.query("limit") ?? 50);
+    const limit = Number.isFinite(limitRaw) ? Math.min(200, Math.max(1, Math.floor(limitRaw))) : 50;
+    return c.json({ data: services.activity.list(auth.organization.id, limit) });
+  });
+
+  app.get("/api/computer", (c) => {
+    const auth = c.get("auth");
+    return c.json({ data: services.talent.getComputerSnapshot(auth.organization.id, auth.accountType) });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Audit ledger
+  // ---------------------------------------------------------------------------
+  app.get("/api/ledger", (c) => {
+    const auth = c.get("auth");
+    const orgId = auth.organization.id;
+    const missionId = c.req.query("mission_id") || null;
+    const limitRaw = Number(c.req.query("limit") ?? 100);
+    const limit = Number.isFinite(limitRaw) ? Math.min(200, Math.max(1, Math.floor(limitRaw))) : 100;
+    const rows = missionId
+      ? db.all<Record<string, any>>(
+          `SELECT l.*, COALESCE(u.display_name, u.email) AS actor_name FROM action_ledger l
+           LEFT JOIN users u ON u.id = l.actor_id
+           WHERE l.organization_id = ? AND l.mission_id = ? ORDER BY l.created_at DESC, l.rowid DESC LIMIT ?`,
+          orgId,
+          missionId,
+          limit,
+        )
+      : db.all<Record<string, any>>(
+          `SELECT l.*, COALESCE(u.display_name, u.email) AS actor_name FROM action_ledger l
+           LEFT JOIN users u ON u.id = l.actor_id
+           WHERE l.organization_id = ? ORDER BY l.created_at DESC, l.rowid DESC LIMIT ?`,
+          orgId,
+          limit,
+        );
+    const entries: LedgerEntryView[] = rows.map((row) => ({
+      id: row.id,
+      organization_id: row.organization_id,
+      mission_id: row.mission_id,
+      actor_type: row.actor_type,
+      actor_id: row.actor_id,
+      actor_name: row.actor_name ?? null,
+      action: row.action,
+      target_type: row.target_type,
+      target_id: row.target_id,
+      status: row.status,
+      explanation: row.explanation,
+      evidence: parseJson(row.evidence, {}),
+      created_at: row.created_at,
+    }));
+    return c.json({ data: entries });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Errors and static SPA
+  // ---------------------------------------------------------------------------
+  app.onError((error) => {
+    const { status, body } = errorPayload(error);
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
+    });
+  });
+
+  const distDir = path.resolve(process.cwd(), "dist");
+  const indexFile = path.join(distDir, "index.html");
+  if (fs.existsSync(indexFile)) {
+    const root = path.relative(process.cwd(), distDir).replace(/\\/g, "/") || ".";
+    app.use("/assets/*", serveStatic({ root }));
+    app.get("/favicon.ico", (c) => c.body(null, 204));
+  }
+
+  app.notFound((c) => {
+    if (c.req.path.startsWith("/api/") || c.req.path === "/api") {
+      return c.json({ error: { code: "not_found", message: "Endpoint not found." } }, 404);
+    }
+    if (fs.existsSync(indexFile)) {
+      return c.html(fs.readFileSync(indexFile, "utf8"));
+    }
+    return c.text("Xeera API is running. Start the web app with `npm run dev:web` or build it with `npm run build`.", 200);
+  });
+
+  return app;
+}
+
+export type { ApprovalView, MessageAction };

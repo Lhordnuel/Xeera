@@ -1,0 +1,615 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  ApprovalView,
+  CompanyResearchReport,
+  ConversationSummary,
+  IntegrationView,
+  MessageAction,
+  MessageCard,
+  MessageView,
+  MissionView,
+  PitchDraft,
+  ReportView,
+  TalentIntakeView,
+} from "../../shared/domain";
+import { api, errorMessage } from "../api";
+import { formatWhen, startVaultioOAuth } from "../oauth";
+import type { SessionInfo } from "../types";
+import {
+  ActionsRow,
+  ApprovalCardView,
+  ConnectCardView,
+  IntakeProgressCardView,
+  JobsCardView,
+  MissionProgressCardView,
+  MissionStatusCardView,
+  NoticeCardView,
+  PitchCardView,
+  ReportPanelView,
+  ResearchCardView,
+  RichText,
+  ScheduleCardView,
+  Spinner,
+  VerificationReportCardView,
+  type CardActions,
+} from "./cards";
+
+interface MissionDetail {
+  mission: MissionView;
+  report: ReportView | null;
+  approvals?: ApprovalView[];
+}
+
+type Panel =
+  | { id: string; kind: "mission"; mission: MissionView }
+  | { id: string; kind: "report"; mission: MissionView; report: ReportView | null; approvals: ApprovalView[] }
+  | { id: string; kind: "approvals"; approvals: ApprovalView[] }
+  | { id: string; kind: "pitch"; pitch: PitchDraft }
+  | { id: string; kind: "research"; report: CompanyResearchReport };
+
+const STEP_LABEL: Record<string, string> = {
+  intake: "Getting to know you",
+  connect: "Connect Vaultio",
+  verify: "Verified report",
+  jobs: "Finding jobs",
+  research: "Company research",
+  pitch: "Pitch draft",
+  ready: "Ready to send",
+};
+
+function renderCard(card: MessageCard, actions: CardActions, key: number) {
+  switch (card.type) {
+    case "intake_progress":
+      return <IntakeProgressCardView key={key} card={card} />;
+    case "connect_vaultio":
+      return <ConnectCardView key={key} card={card} actions={actions} />;
+    case "verification_report":
+      return <VerificationReportCardView key={key} card={card} actions={actions} />;
+    case "jobs":
+      return <JobsCardView key={key} card={card} actions={actions} />;
+    case "company_research":
+      return <ResearchCardView key={key} card={card} actions={actions} />;
+    case "pitch":
+      return <PitchCardView key={key} pitch={card.pitch} actions={actions} />;
+    case "schedule":
+      return <ScheduleCardView key={key} card={card} />;
+    case "mission":
+      return <MissionProgressCardView key={key} card={card} actions={actions} />;
+    case "notice":
+      return <NoticeCardView key={key} card={card} />;
+    case "approvals":
+      return (
+        <div key={key} className="cards">
+          {card.approvals.map((approval) => <ApprovalCardView key={approval.id} approval={approval} actions={actions} />)}
+        </div>
+      );
+    default:
+      return null;
+  }
+}
+
+export function ChatView({
+  session,
+  onOpenSettings,
+  onToast,
+  oauthNotice,
+}: {
+  session: SessionInfo;
+  onOpenSettings: () => void;
+  onToast: (tone: "good" | "bad" | "info", message: string) => void;
+  oauthNotice: string | null;
+}) {
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<MessageView[]>([]);
+  const [panels, setPanels] = useState<Panel[]>([]);
+  const [integration, setIntegration] = useState<IntegrationView | null>(null);
+  const [talentView, setTalentView] = useState<TalentIntakeView | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [sending, setSending] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [listening, setListening] = useState(false);
+  const [voiceHint, setVoiceHint] = useState(false);
+  const endRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const refreshTalent = useCallback(async () => {
+    if (session.account_type !== "talent") return;
+    try { setTalentView(await api.get<TalentIntakeView>("/api/talent/profile")); } catch { /* ignore */ }
+  }, [session.account_type]);
+
+  const loadConversation = useCallback(async (id: string) => {
+    const detail = await api.get<{ conversation: ConversationSummary; messages: MessageView[] }>(`/api/conversations/${id}`);
+    setMessages(detail.messages);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [convs, integ] = await Promise.all([
+          api.get<ConversationSummary[]>("/api/conversations"),
+          api.get<IntegrationView | null>("/api/integrations/vaultio"),
+        ]);
+        if (cancelled) return;
+        setIntegration(integ);
+        let list = convs;
+        if (!list.length) {
+          const created = await api.post<ConversationSummary>("/api/conversations", {});
+          list = [created];
+        }
+        if (cancelled) return;
+        setConversations(list);
+        setConversationId(list[0].id);
+        await loadConversation(list[0].id);
+        await refreshTalent();
+      } catch (err) {
+        if (!cancelled) setError(errorMessage(err));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [loadConversation, refreshTalent]);
+
+  // After returning from Vaultio consent, pick up the new connection state.
+  useEffect(() => {
+    if (!oauthNotice) return;
+    api.get<IntegrationView | null>("/api/integrations/vaultio").then(setIntegration).catch(() => {});
+    void refreshTalent();
+  }, [oauthNotice, refreshTalent]);
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [messages.length, panels.length, sending]);
+
+  // Live mission progress: while any mission is queued/running, poll the
+  // conversation and mission detail so the cards update without a dashboard.
+  const activeMissionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const message of messages) {
+      const cards = Array.isArray(message.metadata.cards) ? message.metadata.cards : [];
+      for (const card of cards) {
+        if (card.type === "mission" && ["queued", "running", "awaiting_approval"].includes(card.status)) ids.add(card.mission_id);
+      }
+    }
+    for (const panel of panels) {
+      if ((panel.kind === "mission" || panel.kind === "report") && ["queued", "running", "awaiting_approval"].includes(panel.mission.status)) {
+        ids.add(panel.mission.id);
+      }
+    }
+    return [...ids];
+  }, [messages, panels]);
+
+  useEffect(() => {
+    if (!conversationId || activeMissionIds.length === 0) return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const [detail, missionDetails] = await Promise.all([
+          api.get<{ conversation: ConversationSummary; messages: MessageView[] }>(`/api/conversations/${conversationId}`),
+          Promise.all(activeMissionIds.map((id) => api.get<MissionDetail>(`/api/missions/${id}`).catch(() => null))),
+        ]);
+        if (cancelled) return;
+        setMessages(detail.messages);
+        const fresh = missionDetails.filter((item): item is MissionDetail => Boolean(item));
+        if (fresh.length) {
+          setPanels((prev) => {
+            const next = [...prev];
+            for (const item of fresh) {
+              const index = next.findIndex((panel) => (panel.kind === "mission" || panel.kind === "report") && panel.mission.id === item.mission.id);
+              if (index >= 0) {
+                const panel = next[index];
+                if (panel.kind === "report") next[index] = { ...panel, mission: item.mission, report: item.report, approvals: item.approvals ?? panel.approvals };
+                else if (panel.kind === "mission") next[index] = { ...panel, mission: item.mission };
+              } else {
+                next.push({ id: `mission-${item.mission.id}`, kind: "mission", mission: item.mission });
+              }
+            }
+            return next;
+          });
+        }
+      } catch { /* transient — keep polling */ }
+    };
+    const timer = window.setInterval(() => void tick(), 2500);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [conversationId, activeMissionIds]);
+
+  async function selectConversation(id: string) {
+    if (id === conversationId) return;
+    setConversationId(id);
+    setPanels([]);
+    setError(null);
+    try { await loadConversation(id); } catch (err) { setError(errorMessage(err)); }
+  }
+
+  async function newChat() {
+    try {
+      const created = await api.post<ConversationSummary>("/api/conversations", {});
+      setConversations((prev) => [created, ...prev]);
+      setConversationId(created.id);
+      setMessages([]);
+      setPanels([]);
+      setError(null);
+    } catch (err) { onToast("bad", errorMessage(err)); }
+  }
+
+  const send = useCallback(async (payload: { content: string; action?: string; role_id?: string; job_id?: string }) => {
+    const content = payload.content.trim();
+    if (!content || !conversationId || sending) return;
+    setSending(true);
+    setError(null);
+    setDraft("");
+    if (textareaRef.current) textareaRef.current.style.height = "auto";
+    try {
+      const result = await api.post<{ conversation: ConversationSummary; messages: MessageView[]; mission: MissionView | null }>(
+        `/api/conversations/${conversationId}/messages`,
+        {
+          content,
+          ...(payload.action ? { action: payload.action } : {}),
+          ...(payload.role_id ? { role_id: payload.role_id } : {}),
+          ...(payload.job_id ? { job_id: payload.job_id } : {}),
+          timezone_offset_minutes: -new Date().getTimezoneOffset(),
+          client_message_id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        },
+      );
+      setMessages(result.messages);
+      const list = await api.get<ConversationSummary[]>("/api/conversations").catch(() => null);
+      if (list) setConversations(list);
+      api.get<IntegrationView | null>("/api/integrations/vaultio").then(setIntegration).catch(() => {});
+      void refreshTalent();
+    } catch (err) {
+      setError(errorMessage(err));
+      setDraft(content);
+    } finally {
+      setSending(false);
+    }
+  }, [conversationId, sending, refreshTalent]);
+
+  async function handleConnect() {
+    try {
+      await startVaultioOAuth();
+    } catch (err) {
+      onToast("bad", errorMessage(err));
+      onOpenSettings();
+    }
+  }
+
+  async function openReport(missionId: string) {
+    try {
+      const detail = await api.get<MissionDetail>(`/api/missions/${missionId}`);
+      setPanels((prev) => [
+        ...prev.filter((panel) => !(panel.kind === "report" && panel.mission.id === missionId)),
+        { id: `report-${missionId}`, kind: "report", mission: detail.mission, report: detail.report, approvals: detail.approvals ?? [] },
+      ]);
+    } catch (err) { onToast("bad", errorMessage(err)); }
+  }
+
+  async function refreshMission(missionId: string) {
+    try {
+      const detail = await api.get<MissionDetail>(`/api/missions/${missionId}`);
+      setPanels((prev) => {
+        const index = prev.findIndex((panel) => (panel.kind === "mission" || panel.kind === "report") && panel.mission.id === missionId);
+        if (index < 0) return [...prev, { id: `mission-${missionId}-${Date.now()}`, kind: "mission", mission: detail.mission }];
+        const next = [...prev];
+        const panel = next[index];
+        if (panel.kind === "report") {
+          next[index] = { ...panel, mission: detail.mission, report: detail.report, approvals: detail.approvals ?? panel.approvals };
+        } else if (panel.kind === "mission") {
+          next[index] = { ...panel, mission: detail.mission };
+        }
+        return next;
+      });
+    } catch (err) { onToast("bad", errorMessage(err)); }
+  }
+
+  async function openApprovals() {
+    try {
+      const approvals = await api.get<ApprovalView[]>("/api/approvals");
+      setPanels((prev) => [...prev.filter((panel) => panel.kind !== "approvals"), { id: `approvals-${Date.now()}`, kind: "approvals", approvals }]);
+    } catch (err) { onToast("bad", errorMessage(err)); }
+  }
+
+  async function openLatestPitch() {
+    try {
+      const list = await api.get<PitchDraft[]>("/api/talent/pitches");
+      if (!list.length) { onToast("info", "No pitch draft yet."); return; }
+      setPanels((prev) => [...prev, { id: `pitch-${list[0].id}-${Date.now()}`, kind: "pitch", pitch: list[0] }]);
+    } catch (err) { onToast("bad", errorMessage(err)); }
+  }
+
+  async function openLatestResearch() {
+    try {
+      const list = await api.get<CompanyResearchReport[]>("/api/talent/research");
+      if (!list.length) { onToast("info", "No company research yet."); return; }
+      setPanels((prev) => [...prev, { id: `research-${list[0].id}-${Date.now()}`, kind: "research", report: list[0] }]);
+    } catch (err) { onToast("bad", errorMessage(err)); }
+  }
+
+  const cardActions: CardActions = useMemo(() => ({
+    busy: sending,
+    send,
+    connect: handleConnect,
+    openSettings: onOpenSettings,
+    toast: onToast,
+    openReport,
+    openApprovals,
+    refreshMission,
+  }), [sending, send, onOpenSettings, onToast]);
+
+  function handleAction(action: MessageAction) {
+    switch (action.kind) {
+      case "connect":
+        void handleConnect();
+        break;
+      case "screen_role":
+        if (action.role_id) void send({ content: action.label, action: "screen_role", role_id: action.role_id });
+        else if (action.prompt) void send({ content: action.prompt, action: "screen_role" });
+        else void send({ content: "Screen the applicants", action: "screen_role" });
+        break;
+      case "research_job":
+        if (action.job_id) void send({ content: action.label, action: "research_job", job_id: action.job_id });
+        break;
+      case "source_jobs":
+        void send({ content: "Find jobs", action: "source_jobs" });
+        break;
+      case "refresh_evidence":
+        void send({ content: "Refresh my report", action: "refresh_evidence" });
+        break;
+      case "draft_pitch":
+        void send({ content: "Draft my pitch", action: "draft_pitch" });
+        break;
+      case "open_report":
+        if (action.mission_id) void openReport(action.mission_id);
+        break;
+      case "open_mission":
+        if (action.mission_id) void refreshMission(action.mission_id);
+        break;
+      case "open_approvals":
+        void openApprovals();
+        break;
+      case "open_pitch":
+        void openLatestPitch();
+        break;
+      case "open_research":
+        void openLatestResearch();
+        break;
+      case "open_schedules":
+      case "open_profile":
+        onOpenSettings();
+        break;
+      case "open_computer":
+        onToast("info", "Xeera's activity is recorded in the audit ledger.");
+        break;
+      default:
+        if (action.prompt) void send({ content: action.prompt });
+        else if (action.label) void send({ content: action.label });
+    }
+  }
+
+  function toggleVoice() {
+    const w = window as any;
+    const SpeechRecognition = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      setVoiceHint(true);
+      window.setTimeout(() => setVoiceHint(false), 4000);
+      return;
+    }
+    try {
+      const recognition = new SpeechRecognition();
+      recognition.lang = navigator.language || "en-US";
+      recognition.interimResults = false;
+      recognition.maxAlternatives = 1;
+      recognition.onresult = (event: any) => {
+        const text = Array.from(event.results as ArrayLike<any>)
+          .map((result: any) => result?.[0]?.transcript ?? "")
+          .join(" ")
+          .trim();
+        if (text) setDraft((current) => (current ? `${current} ${text}` : text));
+      };
+      recognition.onend = () => setListening(false);
+      recognition.onerror = () => { setListening(false); setVoiceHint(true); };
+      setListening(true);
+      recognition.start();
+    } catch {
+      setVoiceHint(true);
+    }
+  }
+
+  function onDraftChange(value: string, element: HTMLTextAreaElement) {
+    setDraft(value);
+    element.style.height = "auto";
+    element.style.height = `${Math.min(element.scrollHeight, 160)}px`;
+  }
+
+  const connected = Boolean(integration && integration.status === "active");
+  const needsReconnect = integration?.status === "reauthorization_required" || integration?.status === "error";
+  const firstName = session.user.display_name.split(" ")[0] || session.user.display_name;
+  const stepLabel = talentView ? STEP_LABEL[talentView.step] ?? talentView.step : null;
+
+  return (
+    <div className="chat-shell">
+      <div className="chat-toolbar">
+        <select
+          className="conversation-select"
+          aria-label="Conversation"
+          value={conversationId ?? ""}
+          onChange={(event) => void selectConversation(event.target.value)}
+        >
+          {conversations.map((conversation) => (
+            <option key={conversation.id} value={conversation.id}>
+              {conversation.title?.slice(0, 60) || "New conversation"}
+            </option>
+          ))}
+        </select>
+        {stepLabel ? <span className="step-pill">{stepLabel}</span> : null}
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => void newChat()}>+ New chat</button>
+      </div>
+
+      <div className="chat-scroll">
+        <div className="chat-inner">
+          {loading ? (
+            <div className="chat-loading"><Spinner label="Loading your conversation…" /></div>
+          ) : (
+            <>
+              {messages.length === 0 && panels.length === 0 ? (
+                <div className="welcome">
+                  <div className="welcome-badge">Xeera · by Vaultio</div>
+                  <h1 className="welcome-title">Hi {firstName}.</h1>
+                  {session.account_type === "talent" ? (
+                    <p className="welcome-text">
+                      {talentView?.next_question
+                        ? talentView.next_question
+                        : "Tell me what you're looking for and I'll take it from there — verified evidence, sourced jobs, cited company research and a pitch you approve before anything leaves Xeera."}
+                    </p>
+                  ) : (
+                    <p className="welcome-text">
+                      Tell me which role to screen — for example “Screen the applicants for Appointment Sitter”. I'll read the Vaultio records, label every requirement honestly and never contact or reject anyone.
+                    </p>
+                  )}
+                  <div className="welcome-chips">
+                    {session.account_type === "talent" ? (
+                      <>
+                        {talentView?.step === "connect" ? <button type="button" className="chip" onClick={() => void handleConnect()}>Connect Vaultio</button> : null}
+                        {talentView?.step === "jobs" ? <button type="button" className="chip" onClick={() => void send({ content: "Find jobs", action: "source_jobs" })}>Find jobs</button> : null}
+                        {talentView?.step === "research" ? <button type="button" className="chip" onClick={() => void send({ content: "Find jobs", action: "source_jobs" })}>Find jobs</button> : null}
+                        {talentView?.step === "pitch" ? <button type="button" className="chip" onClick={() => void send({ content: "Draft my pitch", action: "draft_pitch" })}>Draft my pitch</button> : null}
+                        {talentView?.step === "ready" ? <button type="button" className="chip" onClick={() => void openLatestPitch()}>Open my pitch</button> : null}
+                        <button type="button" className="chip" onClick={() => void send({ content: "What can you do?" })}>What can you do?</button>
+                      </>
+                    ) : (
+                      <>
+                        <button type="button" className="chip" onClick={() => void send({ content: "Screen the applicants" })}>Screen the applicants</button>
+                        <button type="button" className="chip" onClick={() => void openApprovals()}>Approvals</button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              ) : null}
+
+              {messages.map((message) => {
+                const cards = Array.isArray(message.metadata.cards) ? message.metadata.cards : [];
+                const actions = Array.isArray(message.metadata.actions) ? message.metadata.actions : [];
+                const isUser = message.role === "user";
+                return (
+                  <div key={message.id} className={`msg ${isUser ? "msg-user" : "msg-assistant"}`}>
+                    {!isUser ? <div className="avatar" aria-hidden="true">X</div> : null}
+                    <div className="msg-body">
+                      <div className={`bubble ${isUser ? "bubble-user" : "bubble-assistant"}`}>
+                        {isUser ? <div className="bubble-plain">{message.content}</div> : <RichText text={message.content} />}
+                      </div>
+                      <div className="msg-meta"><span className="msg-time">{formatWhen(message.created_at).split(", ").slice(-1)[0]}</span></div>
+                      {cards.length > 0 ? <div className="cards">{cards.map((card, index) => renderCard(card, cardActions, index))}</div> : null}
+                      <ActionsRow actions={actions} onAction={handleAction} busy={sending} />
+                    </div>
+                  </div>
+                );
+              })}
+
+              {panels.map((panel) => {
+                if (panel.kind === "mission") {
+                  return <div key={panel.id} className="panel-row"><MissionStatusCardView mission={panel.mission} actions={cardActions} /></div>;
+                }
+                if (panel.kind === "report") {
+                  return (
+                    <div key={panel.id} className="panel-row">
+                      <ReportPanelView mission={panel.mission} report={panel.report} approvals={panel.approvals} actions={cardActions} />
+                    </div>
+                  );
+                }
+                if (panel.kind === "approvals") {
+                  return (
+                    <div key={panel.id} className="panel-row">
+                      {panel.approvals.length === 0 ? (
+                        <section className="card card-compact"><div className="card-kicker">Approvals</div><p className="muted small">No assessment invitations yet. Open a completed screening report and choose “Prepare invitation” on a finding.</p></section>
+                      ) : (
+                        <div className="cards">
+                          {panel.approvals.map((approval) => (
+                            <ApprovalCardView key={`${approval.id}-${approval.status}-${approval.execution_status}-${approval.updated_at}`} approval={approval} actions={cardActions} onUpdated={(updated) => {
+                              setPanels((prev) => prev.map((item) => item.kind === "approvals"
+                                ? { ...item, approvals: item.approvals.map((a) => (a.id === updated.id ? updated : a)) }
+                                : item.kind === "report"
+                                  ? { ...item, approvals: item.approvals.map((a) => (a.id === updated.id ? updated : a)) }
+                                  : item));
+                            }} />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+                if (panel.kind === "pitch") {
+                  return <div key={panel.id} className="panel-row"><PitchCardView pitch={panel.pitch} actions={cardActions} /></div>;
+                }
+                return <div key={panel.id} className="panel-row"><ResearchCardView card={{ type: "company_research", report: panel.report }} actions={cardActions} /></div>;
+              })}
+
+              {sending ? (
+                <div className="msg msg-assistant">
+                  <div className="avatar" aria-hidden="true">X</div>
+                  <div className="msg-body"><div className="bubble bubble-assistant typing"><span /><span /><span /></div></div>
+                </div>
+              ) : null}
+              <div ref={endRef} />
+            </>
+          )}
+        </div>
+      </div>
+
+      <div className="composer-wrap">
+        <div className="composer-inner">
+          {!connected ? (
+            <div className="connect-banner">
+              <span>{needsReconnect ? "Your Vaultio connection needs attention." : "Vaultio isn't connected yet."}</span>
+              <div className="connect-banner-actions">
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => void handleConnect()}>{needsReconnect ? "Reconnect" : "Connect Vaultio"}</button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenSettings}>Use a key</button>
+              </div>
+            </div>
+          ) : null}
+          {voiceHint ? <div className="voice-hint">Voice input isn't available in this browser yet — type your message instead.</div> : null}
+          {error ? <div className="composer-error">{error}</div> : null}
+          <form
+            className="composer"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void send({ content: draft });
+            }}
+          >
+            <textarea
+              ref={textareaRef}
+              className="composer-input"
+              rows={1}
+              value={draft}
+              disabled={sending || loading}
+              placeholder={session.account_type === "talent" ? "Message Xeera…" : "Which role should I screen?"}
+              aria-label="Message Xeera"
+              onChange={(event) => onDraftChange(event.target.value, event.target)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey) {
+                  event.preventDefault();
+                  void send({ content: draft });
+                }
+              }}
+            />
+            <button type="button" className={`icon-btn ${listening ? "listening" : ""}`} onClick={toggleVoice} aria-label="Voice input" title="Voice input">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="9" y="2" width="6" height="12" rx="3" />
+                <path d="M5 10a7 7 0 0 0 14 0" />
+                <path d="M12 17v5" />
+              </svg>
+            </button>
+            <button type="submit" className="send-btn" disabled={sending || loading || !draft.trim()} aria-label="Send message">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 19V5" />
+                <path d="m5 12 7-7 7 7" />
+              </svg>
+            </button>
+          </form>
+          <p className="composer-foot">Xeera never sends messages, rejects candidates or invents evidence. You stay in control.</p>
+        </div>
+      </div>
+    </div>
+  );
+}

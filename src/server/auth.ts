@@ -1,0 +1,366 @@
+import type { AccountType, SessionUser } from "../shared/domain";
+import { hashPassword, newId, nowIso, randomToken, sha256Hex, verifyPassword } from "./crypto";
+import type { XeeraDb } from "./db";
+
+export const SESSION_COOKIE = "xeera_session";
+
+interface UserRow {
+  id: string;
+  auth_subject: string;
+  email: string;
+  display_name: string | null;
+  password_hash: string;
+  created_at: string;
+}
+
+interface SessionRow {
+  id: string;
+  user_id: string;
+  organization_id: string;
+  expires_at: string;
+}
+
+export interface MembershipRow {
+  id: string;
+  name: string;
+  role: string;
+  account_type: AccountType;
+}
+
+export interface AuthSession {
+  sessionId: string;
+  user: SessionUser;
+  organization: { id: string; name: string };
+  accountType: AccountType;
+  memberships: MembershipRow[];
+}
+
+/**
+ * Local development seed accounts. They are created once, only when the
+ * database is empty AND seeding is explicitly enabled (XEERA_SEED_ACCOUNTS=true,
+ * which the test harness sets). They are invented people at invented companies
+ * on reserved .xeera.dev addresses — never real Vaultio users or customers.
+ * Production deployments register real accounts instead.
+ */
+const SEED_ORGS = [
+  { id: "a1b2c3d4-0001-4000-8000-000000000001", name: "Acme Labs", account_type: "company" as AccountType },
+  { id: "a1b2c3d4-0002-4000-8000-000000000002", name: "Beta Labs", account_type: "company" as AccountType },
+  { id: "a1b2c3d4-0003-4000-8000-000000000003", name: "Maya Chen — Talent", account_type: "talent" as AccountType },
+] as const;
+
+const SEED_USERS = [
+  {
+    id: "b1b2c3d4-0001-4000-8000-000000000001",
+    email: "owner@acme.xeera.dev",
+    display_name: "Avery Quinn",
+    organization_id: SEED_ORGS[0].id,
+    role: "owner",
+  },
+  {
+    id: "b1b2c3d4-0002-4000-8000-000000000002",
+    email: "recruiter@acme.xeera.dev",
+    display_name: "Riley Shah",
+    organization_id: SEED_ORGS[0].id,
+    role: "recruiter",
+  },
+  {
+    id: "b1b2c3d4-0003-4000-8000-000000000003",
+    email: "owner@beta.xeera.dev",
+    display_name: "Casey Brooks",
+    organization_id: SEED_ORGS[1].id,
+    role: "owner",
+  },
+  {
+    id: "b1b2c3d4-0004-4000-8000-000000000004",
+    email: "recruiter@beta.xeera.dev",
+    display_name: "Taylor Kim",
+    organization_id: SEED_ORGS[1].id,
+    role: "recruiter",
+  },
+  {
+    id: "b1b2c3d4-0005-4000-8000-000000000005",
+    email: "maya@talent.xeera.dev",
+    display_name: "Maya Chen",
+    organization_id: SEED_ORGS[2].id,
+    role: "talent",
+  },
+] as const;
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/**
+ * Seed local development accounts. Created once, only when the database is
+ * empty, and never recreated after a password change. Disabled by default.
+ */
+export function seedLocalAccounts(db: XeeraDb, password: string): void {
+  const count = db.get<{ count: number }>(`SELECT COUNT(*) AS count FROM users`);
+  if ((count?.count ?? 0) > 0) return;
+  const createdAt = nowIso();
+  const passwordHash = hashPassword(password);
+  db.transaction(() => {
+    for (const org of SEED_ORGS) {
+      db.run(
+        `INSERT INTO organizations (id, name, account_type, created_at) VALUES (?, ?, ?, ?)`,
+        org.id,
+        org.name,
+        org.account_type,
+        createdAt,
+      );
+    }
+    for (const user of SEED_USERS) {
+      db.run(
+        `INSERT INTO users (id, auth_subject, email, display_name, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+        user.id,
+        `local:${user.id}`,
+        user.email,
+        user.display_name,
+        passwordHash,
+        createdAt,
+      );
+      db.run(
+        `INSERT INTO organization_members (organization_id, user_id, role, created_at) VALUES (?, ?, ?, ?)`,
+        user.organization_id,
+        user.id,
+        user.role,
+        createdAt,
+      );
+    }
+  });
+}
+
+export class AuthError extends Error {
+  code: string;
+  status: number;
+  constructor(code: string, message: string, status = 401) {
+    super(message);
+    this.name = "AuthError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+function normalizeAccountType(value: unknown): AccountType {
+  return value === "talent" ? "talent" : "company";
+}
+
+export function membershipsForUser(db: XeeraDb, userId: string): MembershipRow[] {
+  return db
+    .all<Omit<MembershipRow, "account_type"> & { account_type: string }>(
+      `SELECT o.id, o.name, o.account_type, m.role FROM organization_members m
+       JOIN organizations o ON o.id = m.organization_id
+       WHERE m.user_id = ? ORDER BY o.name`,
+      userId,
+    )
+    .map((row) => ({ ...row, account_type: normalizeAccountType(row.account_type) }));
+}
+
+function createSession(
+  db: XeeraDb,
+  user: Pick<UserRow, "id" | "email" | "display_name">,
+  memberships: MembershipRow[],
+  active: MembershipRow,
+  ttlDays: number,
+): { token: string; session: AuthSession } {
+  const token = randomToken(32);
+  const sessionId = newId();
+  const createdAt = nowIso();
+  const expiresAt = new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000).toISOString();
+  db.run(
+    `INSERT INTO sessions (id, user_id, organization_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+    sessionId,
+    user.id,
+    active.id,
+    sha256Hex(token),
+    expiresAt,
+    createdAt,
+  );
+  return {
+    token,
+    session: {
+      sessionId,
+      user: {
+        id: user.id,
+        email: user.email,
+        display_name: user.display_name ?? user.email,
+        organizations: memberships.map((m) => ({ id: m.id, name: m.name, role: m.role })),
+      },
+      organization: { id: active.id, name: active.name },
+      accountType: active.account_type,
+      memberships,
+    },
+  };
+}
+
+export function login(
+  db: XeeraDb,
+  input: { email?: unknown; password?: unknown; organization_id?: unknown },
+  ttlDays: number,
+): { token: string; session: AuthSession } {
+  const email = typeof input.email === "string" ? input.email.trim().toLowerCase() : "";
+  const password = typeof input.password === "string" ? input.password : "";
+  if (!email || !password) throw new AuthError("invalid_credentials", "Enter your email and password.", 400);
+
+  const user = db.get<UserRow>(`SELECT * FROM users WHERE email = ?`, email);
+  // Always run a password comparison to avoid a trivial timing oracle.
+  const valid = user ? verifyPassword(password, user.password_hash) : verifyPassword(password, hashPassword("not-a-real-password"));
+  if (!user || !valid) throw new AuthError("invalid_credentials", "Email or password is incorrect.", 401);
+
+  const memberships = membershipsForUser(db, user.id);
+  if (!memberships.length) throw new AuthError("no_organization", "This account has no workspace access.", 403);
+  const requested = typeof input.organization_id === "string" ? input.organization_id : null;
+  const active = requested ? memberships.find((m) => m.id === requested) : memberships[0];
+  if (!active) throw new AuthError("forbidden", "You do not have access to that workspace.", 403);
+  return createSession(db, user, memberships, active, ttlDays);
+}
+
+export function register(
+  db: XeeraDb,
+  input: {
+    email?: unknown;
+    password?: unknown;
+    display_name?: unknown;
+    account_type?: unknown;
+    company_name?: unknown;
+  },
+  ttlDays: number,
+): { token: string; session: AuthSession } {
+  const email = typeof input.email === "string" ? input.email.trim().toLowerCase() : "";
+  const password = typeof input.password === "string" ? input.password : "";
+  const displayName = typeof input.display_name === "string" ? input.display_name.trim() : "";
+  const accountType: AccountType = input.account_type === "talent" ? "talent" : "company";
+  const companyName = typeof input.company_name === "string" ? input.company_name.trim() : "";
+
+  if (!EMAIL_RE.test(email) || email.length > 254) {
+    throw new AuthError("validation_error", "Enter a valid email address.", 400);
+  }
+  if (password.length < 8 || password.length > 200) {
+    throw new AuthError("validation_error", "Password must be between 8 and 200 characters.", 400);
+  }
+  if (displayName.length < 1 || displayName.length > 120) {
+    throw new AuthError("validation_error", "Enter your name (up to 120 characters).", 400);
+  }
+  if (accountType === "company" && (companyName.length < 2 || companyName.length > 120)) {
+    throw new AuthError("validation_error", "Enter your company name (2–120 characters).", 400);
+  }
+  if (db.get<{ id: string }>(`SELECT id FROM users WHERE email = ?`, email)) {
+    throw new AuthError("email_taken", "An account with that email already exists. Sign in instead.", 409);
+  }
+
+  const createdAt = nowIso();
+  const userId = newId();
+  const organizationId = newId();
+  const organizationName = accountType === "talent" ? `${displayName} — Talent` : companyName;
+  const role = accountType === "talent" ? "talent" : "owner";
+  const passwordHash = hashPassword(password);
+
+  db.transaction(() => {
+    db.run(`INSERT INTO organizations (id, name, account_type, created_at) VALUES (?, ?, ?, ?)`, organizationId, organizationName, accountType, createdAt);
+    db.run(
+      `INSERT INTO users (id, auth_subject, email, display_name, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      userId,
+      `local:${userId}`,
+      email,
+      displayName,
+      passwordHash,
+      createdAt,
+    );
+    db.run(
+      `INSERT INTO organization_members (organization_id, user_id, role, created_at) VALUES (?, ?, ?, ?)`,
+      organizationId,
+      userId,
+      role,
+      createdAt,
+    );
+  });
+
+  const memberships: MembershipRow[] = [{ id: organizationId, name: organizationName, role, account_type: accountType }];
+  return createSession(db, { id: userId, email, display_name: displayName }, memberships, memberships[0], ttlDays);
+}
+
+export function readSession(db: XeeraDb, token: string | undefined | null): AuthSession | null {
+  if (!token) return null;
+  const row = db.get<SessionRow & { email: string; display_name: string | null }>(
+    `SELECT s.id, s.user_id, s.organization_id, s.expires_at, u.email, u.display_name
+     FROM sessions s JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ?`,
+    sha256Hex(token),
+  );
+  if (!row) return null;
+  if (Date.parse(row.expires_at) <= Date.now()) {
+    db.run(`DELETE FROM sessions WHERE id = ?`, row.id);
+    return null;
+  }
+  const memberships = membershipsForUser(db, row.user_id);
+  const active = memberships.find((m) => m.id === row.organization_id);
+  if (!active) {
+    // Membership removed while the session was alive: fail closed.
+    db.run(`DELETE FROM sessions WHERE id = ?`, row.id);
+    return null;
+  }
+  return {
+    sessionId: row.id,
+    user: {
+      id: row.user_id,
+      email: row.email,
+      display_name: row.display_name ?? row.email,
+      organizations: memberships.map((m) => ({ id: m.id, name: m.name, role: m.role })),
+    },
+    organization: { id: active.id, name: active.name },
+    accountType: active.account_type,
+    memberships,
+  };
+}
+
+export function switchOrganization(db: XeeraDb, session: AuthSession, organizationId: unknown): AuthSession {
+  if (typeof organizationId !== "string") throw new AuthError("validation_error", "organization_id is required.", 400);
+  const membership = session.memberships.find((m) => m.id === organizationId);
+  if (!membership) throw new AuthError("forbidden", "You do not have access to that workspace.", 403);
+  db.run(`UPDATE sessions SET organization_id = ? WHERE id = ?`, membership.id, session.sessionId);
+  return {
+    ...session,
+    organization: { id: membership.id, name: membership.name },
+    accountType: membership.account_type,
+  };
+}
+
+export function logout(db: XeeraDb, sessionId: string): void {
+  db.run(`DELETE FROM sessions WHERE id = ?`, sessionId);
+}
+
+export function updateDisplayName(db: XeeraDb, userId: string, displayName: unknown): string {
+  const clean = typeof displayName === "string" ? displayName.trim() : "";
+  if (clean.length < 1 || clean.length > 120) {
+    throw new AuthError("validation_error", "Enter your name (up to 120 characters).", 400);
+  }
+  db.run(`UPDATE users SET display_name = ? WHERE id = ?`, clean, userId);
+  return clean;
+}
+
+/**
+ * Change the signed-in user's password. Verifies the current password, stores
+ * the new scrypt hash, and revokes every other session for that user while
+ * keeping the current session alive.
+ */
+export function changePassword(
+  db: XeeraDb,
+  userId: string,
+  sessionId: string,
+  input: { current_password?: unknown; new_password?: unknown },
+): void {
+  const current = typeof input.current_password === "string" ? input.current_password : "";
+  const next = typeof input.new_password === "string" ? input.new_password : "";
+  if (!current) throw new AuthError("validation_error", "Enter your current password.", 400);
+  if (next.length < 8 || next.length > 200) {
+    throw new AuthError("validation_error", "New password must be between 8 and 200 characters.", 400);
+  }
+  const user = db.get<UserRow>(`SELECT * FROM users WHERE id = ?`, userId);
+  if (!user) throw new AuthError("unauthorized", "Sign in to continue.", 401);
+  if (!verifyPassword(current, user.password_hash)) {
+    throw new AuthError("invalid_credentials", "Current password is incorrect.", 401);
+  }
+  const passwordHash = hashPassword(next);
+  db.transaction(() => {
+    db.run(`UPDATE users SET password_hash = ? WHERE id = ?`, passwordHash, userId);
+    db.run(`DELETE FROM sessions WHERE user_id = ? AND id <> ?`, userId, sessionId);
+  });
+}
