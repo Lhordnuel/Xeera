@@ -365,3 +365,66 @@ export async function changePassword(
     await db.run(`DELETE FROM sessions WHERE user_id = ? AND id <> ?`, userId, sessionId);
   });
 }
+
+export const PASSWORD_RESET_TTL_MINUTES = 30;
+
+/**
+ * Create a one-time password reset token for an account. Returns null when the
+ * email is unknown so callers can respond with a generic message (no account
+ * enumeration). Only the SHA-256 hash of the token is stored.
+ */
+export async function createPasswordReset(
+  db: XeeraDb,
+  input: { email?: unknown },
+): Promise<{ token: string; email: string; display_name: string } | null> {
+  const email = typeof input.email === "string" ? input.email.trim().toLowerCase() : "";
+  if (!EMAIL_RE.test(email)) throw new AuthError("validation_error", "Enter a valid email address.", 400);
+  const user = await db.get<UserRow>(`SELECT * FROM users WHERE email = ?`, email);
+  if (!user) return null;
+  const token = randomToken(32);
+  const createdAt = nowIso();
+  const expiresAt = new Date(Date.now() + PASSWORD_RESET_TTL_MINUTES * 60 * 1000).toISOString();
+  await db.transaction(async () => {
+    await db.run(`DELETE FROM password_reset_tokens WHERE user_id = ? AND used_at IS NULL`, user.id);
+    await db.run(
+      `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`,
+      newId(),
+      user.id,
+      sha256Hex(token),
+      expiresAt,
+      createdAt,
+    );
+  });
+  return { token, email: user.email, display_name: user.display_name ?? user.email };
+}
+
+/**
+ * Consume a one-time reset token and set a new password. Every existing session
+ * for the account is revoked so a stolen session cannot survive a reset.
+ */
+export async function resetPassword(db: XeeraDb, input: { token?: unknown; new_password?: unknown }): Promise<{ email: string }> {
+  const token = typeof input.token === "string" ? input.token.trim() : "";
+  const next = typeof input.new_password === "string" ? input.new_password : "";
+  if (!token) throw new AuthError("validation_error", "The reset link is missing its token.", 400);
+  if (next.length < 8 || next.length > 200) {
+    throw new AuthError("validation_error", "New password must be between 8 and 200 characters.", 400);
+  }
+  const invalid = () => new AuthError("invalid_token", "This reset link is invalid or has expired. Request a new one.", 400);
+  const row = await db.get<{ id: string; user_id: string; expires_at: string; used_at: string | null }>(
+    `SELECT id, user_id, expires_at, used_at FROM password_reset_tokens WHERE token_hash = ?`,
+    sha256Hex(token),
+  );
+  if (!row || row.used_at || Date.parse(row.expires_at) <= Date.now()) throw invalid();
+  const user = await db.get<UserRow>(`SELECT * FROM users WHERE id = ?`, row.user_id);
+  if (!user) throw invalid();
+  const passwordHash = hashPassword(next);
+  const timestamp = nowIso();
+  await db.transaction(async () => {
+    const updated = await db.run(`UPDATE password_reset_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL`, timestamp, row.id);
+    if (updated.changes !== 1) throw invalid();
+    await db.run(`UPDATE users SET password_hash = ? WHERE id = ?`, passwordHash, user.id);
+    await db.run(`DELETE FROM sessions WHERE user_id = ?`, user.id);
+    await db.run(`DELETE FROM password_reset_tokens WHERE user_id = ? AND id <> ?`, user.id, row.id);
+  });
+  return { email: user.email };
+}

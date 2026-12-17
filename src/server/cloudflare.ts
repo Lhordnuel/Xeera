@@ -69,6 +69,11 @@ function workerConfig(env: WorkerEnv): Partial<XeeraConfig> {
     publicUrl,
     oauthRedirectUri: stringEnv(env, "XEERA_OAUTH_REDIRECT_URI") ?? `${publicUrl}/api/integrations/vaultio/oauth/callback`,
     seedAccounts: false,
+    email: {
+      resendApiKey: stringEnv(env, "RESEND_API_KEY"),
+      from: stringEnv(env, "XEERA_EMAIL_FROM") ?? "Xeera <onboarding@resend.dev>",
+      exposeResetLink: stringEnv(env, "XEERA_EXPOSE_RESET_LINK") === "true",
+    },
     ...(model ? { model } : {}),
   };
 }

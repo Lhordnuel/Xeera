@@ -71,6 +71,7 @@ export async function createTestEnv(options: {
     databaseUrl: null,
     databaseSsl: true,
     databaseSingleConnection: false,
+    email: { resendApiKey: null, from: "Xeera <test@xeera.dev>", exposeResetLink: true },
     cookieSecure: false,
     masterKey: "xeera-test-master-key-not-for-production",
     publicUrl: "http://localhost:8787",

@@ -384,6 +384,16 @@ CREATE TABLE IF NOT EXISTS activity_events (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS activity_events_org_idx ON activity_events(organization_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS password_reset_tokens_user_idx ON password_reset_tokens(user_id);
 `;
 
 export interface RunResult {

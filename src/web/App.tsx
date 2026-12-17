@@ -3,6 +3,7 @@ import { api } from "./api";
 import vaultioLogo from "./assets/vaultio-logo.webp";
 import { AuthScreen } from "./components/AuthScreen";
 import { ChatView } from "./components/ChatView";
+import { LandingPage } from "./components/LandingPage";
 import { SettingsView } from "./components/SettingsView";
 import type { SessionInfo } from "./types";
 
@@ -19,6 +20,9 @@ export default function App() {
   const [view, setView] = useState<View>("chat");
   const [toast, setToast] = useState<Toast | null>(null);
   const [oauthNotice, setOauthNotice] = useState<string | null>(null);
+  const [loggedOutView, setLoggedOutView] = useState<"landing" | "auth">("landing");
+  const [authMode, setAuthMode] = useState<"signin" | "signup">("signin");
+  const [resetToken, setResetToken] = useState<string | null>(null);
 
   const showToast = useCallback((tone: Toast["tone"], message: string) => {
     setToast({ id: Date.now(), tone, message });
@@ -33,6 +37,11 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     const params = new URLSearchParams(window.location.search);
+    const incomingResetToken = params.get("reset_token");
+    if (incomingResetToken) {
+      setResetToken(incomingResetToken);
+      params.delete("reset_token");
+    }
     const vaultio = params.get("vaultio");
     if (vaultio) {
       const reason = params.get("reason");
@@ -40,6 +49,8 @@ export default function App() {
       params.delete("vaultio");
       params.delete("reason");
       params.delete("account_type");
+    }
+    if (incomingResetToken || vaultio) {
       const query = params.toString();
       window.history.replaceState({}, "", `${window.location.pathname}${query ? `?${query}` : ""}`);
     }
@@ -59,6 +70,15 @@ export default function App() {
     setSession(null);
     setView("chat");
     setOauthNotice(null);
+    setLoggedOutView("landing");
+    setResetToken(null);
+  }
+
+  function signedIn(next: SessionInfo) {
+    setSession(next);
+    setView("chat");
+    setLoggedOutView("landing");
+    setResetToken(null);
   }
 
   if (session === undefined) {
@@ -71,7 +91,30 @@ export default function App() {
   }
 
   if (session === null) {
-    return <AuthScreen onSession={(next) => { setSession(next); setView("chat"); }} />;
+    if (resetToken) {
+      return (
+        <AuthScreen
+          resetToken={resetToken}
+          onSession={signedIn}
+          onBackToLanding={() => { setResetToken(null); setLoggedOutView("landing"); }}
+        />
+      );
+    }
+    if (loggedOutView === "landing") {
+      return (
+        <LandingPage
+          onSignIn={() => { setAuthMode("signin"); setLoggedOutView("auth"); }}
+          onGetStarted={() => { setAuthMode("signup"); setLoggedOutView("auth"); }}
+        />
+      );
+    }
+    return (
+      <AuthScreen
+        initialMode={authMode}
+        onSession={signedIn}
+        onBackToLanding={() => setLoggedOutView("landing")}
+      />
+    );
   }
 
   return (

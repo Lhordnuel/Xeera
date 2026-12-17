@@ -8,15 +8,18 @@ import { ApprovalError } from "./approvals/service";
 import {
   AuthError,
   changePassword,
+  createPasswordReset,
   login,
   logout,
   readSession,
   register,
+  resetPassword,
   SESSION_COOKIE,
   switchOrganization,
   updateDisplayName,
   type AuthSession,
 } from "./auth";
+import { passwordResetEmail, sendEmail } from "./email";
 import { ChatError } from "./chat/service";
 import type { AppServices } from "./context";
 import { newId } from "./crypto";
@@ -193,6 +196,39 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     return c.json({ data: sessionPayload(result.session) }, 201);
   });
 
+  // Password reset. The response is always the same generic message so the
+  // endpoint cannot be used to discover which emails have accounts. Outside
+  // production (or with XEERA_EXPOSE_RESET_LINK=true) the link is returned in
+  // the response for local testing; in production it is emailed via Resend.
+  app.post("/api/auth/forgot-password", async (c) => {
+    const limited = enforceRateLimit(c, `auth:${clientKey(c)}`, AUTH_RATE_LIMIT);
+    if (limited) return limited;
+    const body = await readJson(c);
+    const reset = await createPasswordReset(db, { email: body.email });
+    let resetUrl: string | null = null;
+    if (reset) {
+      resetUrl = `${config.publicUrl.replace(/\/+$/, "")}/?reset_token=${encodeURIComponent(reset.token)}`;
+      const mail = passwordResetEmail({ name: reset.display_name, resetUrl });
+      const sent = await sendEmail(config, { to: reset.email, subject: mail.subject, text: mail.text, html: mail.html });
+      if (!sent.sent) console.warn("[xeera] password reset email not sent:", sent.reason);
+    }
+    return c.json({
+      data: {
+        ok: true,
+        message: "If an account exists for that email, a reset link is on its way. The link expires in 30 minutes.",
+        ...(reset && resetUrl && config.email.exposeResetLink ? { reset_url: resetUrl } : {}),
+      },
+    });
+  });
+
+  app.post("/api/auth/reset-password", async (c) => {
+    const limited = enforceRateLimit(c, `auth:${clientKey(c)}`, AUTH_RATE_LIMIT);
+    if (limited) return limited;
+    const body = await readJson(c);
+    const result = await resetPassword(db, { token: body.token, new_password: body.new_password });
+    return c.json({ data: { ok: true, email: result.email } });
+  });
+
   // Vaultio redirects the browser here after OAuth consent. The request has no
   // Xeera session cookie; safety comes from the one-time server-side state row
   // (hashed state + encrypted PKCE verifier) created when the signed-in user
@@ -215,6 +251,8 @@ export function createApp(services: AppServices): Hono<AppEnv> {
       c.req.path === "/api/health" ||
       c.req.path === "/api/auth/login" ||
       c.req.path === "/api/auth/register" ||
+      c.req.path === "/api/auth/forgot-password" ||
+      c.req.path === "/api/auth/reset-password" ||
       c.req.path === "/api/integrations/vaultio/oauth/callback"
     ) {
       return next();

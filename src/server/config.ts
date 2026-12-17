@@ -36,6 +36,13 @@ export interface XeeraConfig {
   };
   seedPassword: string;
   seedAccounts: boolean;
+  email: {
+    /** Resend API key; when absent, reset emails are not sent (dev can expose the link). */
+    resendApiKey: string | null;
+    from: string;
+    /** Return the reset link in the API response (never enable in production). */
+    exposeResetLink: boolean;
+  };
   screening: {
     maxApplicants: number;
     batchSize: number;
@@ -168,6 +175,11 @@ export function loadConfig(overrides: Partial<XeeraConfig> = {}): XeeraConfig {
     seedPassword: overrides.seedPassword ?? process.env.XEERA_SEED_PASSWORD ?? "xeera-local-dev",
     // Local development seed accounts are opt-in only. Tests set this explicitly.
     seedAccounts: overrides.seedAccounts ?? process.env.XEERA_SEED_ACCOUNTS === "true",
+    email: overrides.email ?? {
+      resendApiKey: process.env.RESEND_API_KEY ?? null,
+      from: process.env.XEERA_EMAIL_FROM ?? "Xeera <onboarding@resend.dev>",
+      exposeResetLink: process.env.XEERA_EXPOSE_RESET_LINK === "true" || nodeEnv !== "production",
+    },
     screening: overrides.screening ?? {
       maxApplicants: intFromEnv("SCREENING_MAX_APPLICANTS", 100, 1, 500),
       batchSize: intFromEnv("SCREENING_BATCH_SIZE", 4, 1, 16),
