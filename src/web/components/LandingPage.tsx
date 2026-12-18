@@ -1,5 +1,6 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import vaultioLogo from "../assets/vaultio-logo.webp";
+import { HeroVisual, type HeroAudience } from "./HeroVisual";
 import { XeeraCharacter, XeeraFace } from "./XeeraFace";
 
 function ArrowRight({ className = "lp-i" }: { className?: string }) {
@@ -108,7 +109,43 @@ const EVIDENCE = [
   },
 ] as const;
 
-const CHIPS = ["I'm looking for my next role", "I'm hiring for a team", "How does Xeera work?"];
+const HERO_COPY: Record<
+  HeroAudience,
+  {
+    bubble: string;
+    headline: ReactNode;
+    sub: string;
+    placeholder: string;
+    chips: string[];
+  }
+> = {
+  talent: {
+    bubble: "Hi, I'm Xeera — tell me what you're looking for",
+    headline: (
+      <>
+        Tell me the <span className="lp-underline">job</span> you want.
+        <br />
+        <span className="lp-display-soft">I&rsquo;ll do the rest.</span>
+      </>
+    ),
+    sub: "No sign-up form — just a conversation with Xeera. Say what you're after, and when you're ready connect Vaultio so Xeera can read your verified evidence, find the job anywhere in the world, cite the research and draft the pitch you approve.",
+    placeholder: "Message Xeera — e.g. “I'm looking for a product design role”",
+    chips: ["I'm looking for my next role", "Find jobs anywhere in the world", "How does Xeera work?"],
+  },
+  hiring: {
+    bubble: "Hi, I'm Xeera — show me who's on your role",
+    headline: (
+      <>
+        See their <span className="lp-underline">evidence</span>,
+        <br />
+        <span className="lp-display-soft">before you interview.</span>
+      </>
+    ),
+    sub: "No sign-up form — just tell Xeera which role you're hiring for. She screens the applicants already on your Vaultio role, labels every skill honestly, emails approved assessment invites and follows up with anyone who hasn't started.",
+    placeholder: "Message Xeera — e.g. “Screen applicants for my Senior Backend role”",
+    chips: ["I'm hiring for a team", "Screen applicants on my role", "How does Xeera work?"],
+  },
+};
 
 export function LandingPage({
   onSignIn,
@@ -118,6 +155,8 @@ export function LandingPage({
   onStart: (prompt?: string) => void;
 }) {
   const [draft, setDraft] = useState("");
+  const [audience, setAudience] = useState<HeroAudience>("talent");
+  const copy = HERO_COPY[audience];
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -151,31 +190,45 @@ export function LandingPage({
       </header>
 
       <main>
-        {/* Hero — Xeera's face, personality and a live prompt */}
+        {/* Hero — Xeera's face, audience toggle, live prompt and an animated visual */}
         <section className="lp-hero">
           <div className="lp-glow" aria-hidden="true" />
           <div className="lp-blueprint" aria-hidden="true" />
           <div className="lp-wrap lp-hero-inner">
             <div className="lp-face-stage">
               <div className="lp-face-halo" aria-hidden="true" />
-              <XeeraCharacter size={226} mood="happy" title="Xeera" />
+              <XeeraCharacter size={226} mood={audience === "hiring" ? "listening" : "happy"} title="Xeera" />
               <div className="lp-face-bubble">
                 <span className="lp-face-dot" aria-hidden="true" />
-                Hi, I&rsquo;m Xeera — tell me what you&rsquo;re looking for
+                {copy.bubble}
                 <span className="lp-face-typing" aria-hidden="true"><i /><i /><i /></span>
               </div>
             </div>
 
+            <div className="lp-segment" role="tablist" aria-label="Choose your perspective">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={audience === "talent"}
+                className={audience === "talent" ? "lp-segment-btn lp-segment-on" : "lp-segment-btn"}
+                onClick={() => setAudience("talent")}
+              >
+                For talent
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={audience === "hiring"}
+                className={audience === "hiring" ? "lp-segment-btn lp-segment-on" : "lp-segment-btn"}
+                onClick={() => setAudience("hiring")}
+              >
+                For hiring teams
+              </button>
+            </div>
+
             <p className="lp-eyebrow">Xeera · AI work partner by Vaultio</p>
-            <h1 className="lp-display">
-              Tell me the <span className="lp-underline">job</span> you want.
-              <br />
-              <span className="lp-display-soft">I&rsquo;ll do the rest.</span>
-            </h1>
-            <p className="lp-lead lp-hero-lead">
-              No sign-up form — just a conversation with Xeera. Say what you&rsquo;re after, and when you&rsquo;re ready connect Vaultio so
-              Xeera can read your verified evidence, find the jobs, cite the research and draft the pitch you approve.
-            </p>
+            <h1 className="lp-display">{copy.headline}</h1>
+            <p className="lp-lead lp-hero-lead">{copy.sub}</p>
 
             <form className="lp-prompt-form" onSubmit={submit}>
               <span className="lp-prompt-face" aria-hidden="true">
@@ -185,14 +238,14 @@ export function LandingPage({
                 className="lp-prompt-input"
                 value={draft}
                 maxLength={500}
-                placeholder="Message Xeera — e.g. “I'm looking for a product design role”"
+                placeholder={copy.placeholder}
                 aria-label="Message Xeera"
                 onChange={(event) => setDraft(event.target.value)}
               />
               <button type="submit" className="lp-prompt-send" aria-label="Start chatting with Xeera">↑</button>
             </form>
             <div className="lp-hero-chips" aria-label="Suggested openers">
-              {CHIPS.map((chip) => (
+              {copy.chips.map((chip) => (
                 <button key={chip} type="button" className="lp-hero-chip" onClick={() => onStart(chip)}>
                   {chip}
                 </button>
@@ -203,47 +256,7 @@ export function LandingPage({
               <button type="button" className="lp-inline-link" onClick={onSignIn}>Sign in</button>
             </p>
 
-            {/* Chat preview — Boardy-style conversation with inline evidence card */}
-            <div className="lp-panel lp-chat-panel">
-              <div className="lp-chat-head">
-                <XeeraFace size={34} mood="idle" />
-                <div className="lp-chat-title">
-                  <b>Xeera</b>
-                  <span>online · backed by Vaultio evidence</span>
-                </div>
-                <span className="lp-chip">Illustrative</span>
-              </div>
-              <div className="lp-chat-body">
-                <div className="lp-bubble lp-bubble-user">I want a Senior Account Executive role at a SaaS company.</div>
-                <div className="lp-bubble lp-bubble-ai">Got it. What&rsquo;s your seniority, and which skills should I lead with?</div>
-                <div className="lp-bubble lp-bubble-user">6 years. B2B Sales, CRM and Negotiation.</div>
-                <div className="lp-bubble lp-bubble-ai">
-                  Here&rsquo;s your verified report: <b>B2B Sales — proven</b> by Vaultio Verified, <b>CRM — partial</b>, <b>Negotiation — not assessed</b>.
-                </div>
-                <div className="lp-report-card">
-                  <div className="lp-inline-row">
-                    <span className="lp-pill lp-tone-ok">Proven</span>
-                    <b>B2B Sales</b>
-                    <span>Vaultio Verified assessment met the bar.</span>
-                  </div>
-                  <div className="lp-inline-row">
-                    <span className="lp-pill lp-tone-warn">Partial</span>
-                    <b>CRM</b>
-                    <span>Some evidence — not fully verified.</span>
-                  </div>
-                  <div className="lp-inline-row">
-                    <span className="lp-pill lp-tone-accent">Not assessed</span>
-                    <b>Negotiation</b>
-                    <span>Claimed, not assessed yet.</span>
-                  </div>
-                </div>
-                <div className="lp-bubble lp-bubble-ai">Next I can find matching jobs, research the company with cited sources and draft a pitch for you to approve.</div>
-              </div>
-              <button type="button" className="lp-prompt" onClick={() => onStart()}>
-                <span className="lp-prompt-text">Message Xeera…</span>
-                <span className="lp-prompt-send" aria-hidden="true">↑</span>
-              </button>
-            </div>
+            <HeroVisual audience={audience} />
           </div>
         </section>
 
