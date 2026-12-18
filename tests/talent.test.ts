@@ -635,6 +635,35 @@ describe("talent flow through chat", () => {
     expect(report.status).toBe(409);
     expect(report.body.error.code).toBe("integration_missing");
   });
+
+  it("accepts Vaultio's real /talent/evidence payload shapes", async () => {
+    env = await createTestEnv();
+    registerTalentKey(env);
+    const maya = await env.login("maya@talent.xeera.dev");
+    await connectTalentVaultio(env);
+
+    // Vaultio returns `grade` as a JSON breakdown on graded assessments,
+    // online-presence confidence as a category, and flags as structured objects.
+    const evidence = env.fake.state.talentEvidence as any;
+    evidence.verified_skill_assessments[0].grade = {
+      role_title: "Senior Sales Closer",
+      passed: true,
+      pass_threshold: 70,
+      overall_score: 88,
+      skill_results: [{ skill: "B2B Sales", passed: true, overall_score: 88 }],
+    };
+    evidence.verified_skill_assessments[0].overall_score = "88";
+    evidence.online_presence.confidence = "high";
+    evidence.online_presence.flags = [
+      { platform: "github", type: "repo_activity", severity: "minor", description: "Activity signal." },
+    ];
+
+    const report = await env.json("/api/talent/report", { method: "POST", cookie: maya });
+    expect(report.status).toBe(200);
+    const check = report.body.data.assessment_checks.find((item: any) => item.id === evidence.verified_skill_assessments[0].id);
+    expect(check).toMatchObject({ overall_score: 88, grade: "Passed" });
+    expect(check.summary).toContain("grade Passed");
+  });
 });
 
 describe("schedules", () => {

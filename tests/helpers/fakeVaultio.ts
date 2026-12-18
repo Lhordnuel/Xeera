@@ -161,7 +161,7 @@ export function buildTalentEvidence(): VaultioTalentEvidence {
       linkedin_connected_at: null,
       linkedin_analysis: null,
       overall_score: 82,
-      confidence: 0.8,
+      confidence: "high",
       flags: [],
       analysis_status: "completed",
       analysis_error: null,

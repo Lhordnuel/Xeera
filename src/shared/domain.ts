@@ -615,8 +615,8 @@ export interface VaultioTalentOnlinePresence {
   linkedin_connected_at: string | null;
   linkedin_analysis: unknown;
   overall_score: number | null;
-  confidence: number | null;
-  flags: string[];
+  confidence: string | null;
+  flags: unknown[];
   analysis_status: string | null;
   analysis_error: string | null;
   last_analyzed_at: string | null;

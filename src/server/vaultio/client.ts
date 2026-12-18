@@ -51,6 +51,42 @@ const envelopeSchema = z.object({
   request_id: z.string(),
 });
 
+// Vaultio stores some values as Postgres numeric/text/JSON, so the same field
+// can arrive as a number or a numeric string. Normalise instead of rejecting.
+const nullableNumberFromApi = z
+  .union([z.number(), z.string(), z.null(), z.undefined()])
+  .transform((value): number | null => {
+    if (value === null || value === undefined || value === "") return null;
+    const parsed = typeof value === "number" ? value : Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  });
+
+const nullableStringFromApi = z
+  .union([z.string(), z.number(), z.boolean(), z.null(), z.undefined()])
+  .transform((value): string | null => {
+    if (value === null || value === undefined) return null;
+    return String(value);
+  });
+
+const flagsFromApi = z
+  .union([z.array(z.unknown()), z.null(), z.undefined()])
+  .transform((value) => value ?? []);
+
+// `grade` is a JSON grade breakdown on graded Vaultio Verified assessments
+// ({ passed, pass_threshold, overall_score, ... }) and a plain string (or null)
+// on legacy records. Reduce it to the short label Xeera displays.
+const gradeFromApi = z
+  .union([z.string(), z.number(), z.record(z.unknown()), z.null(), z.undefined()])
+  .transform((value): string | null => {
+    if (value === null || value === undefined) return null;
+    if (typeof value === "string") return value;
+    if (typeof value === "number") return String(value);
+    const label = value.label ?? value.letter ?? value.grade;
+    if (typeof label === "string") return label;
+    if (typeof value.passed === "boolean") return value.passed ? "Passed" : "Below pass mark";
+    return null;
+  });
+
 const roleSchema = z.object({
   id: z.string(), title: z.string(), description: z.string(), required_skills: z.array(z.string()),
   status: z.string(), role_domain: z.string().nullable(), experience_level: z.string().nullable(),
@@ -68,7 +104,7 @@ const evidenceItemSchema = z.object({
   skill: z.string(), status: z.enum(["proven", "partial", "not_assessed"]), evidence_summary: z.string(),
   artifact_refs: z.array(z.object({ type: z.string(), id: z.string() })),
   assessed_at: z.string().nullable(), assessment_version: z.string().nullable(), source: z.string(),
-  raw_relation: z.string().nullable().optional(), confidence: z.number().nullable().optional(),
+  raw_relation: z.string().nullable().optional(), confidence: nullableNumberFromApi,
   scores: z.record(z.unknown()).optional(),
 });
 
@@ -148,10 +184,10 @@ const talentAssessmentSchema = z.object({
   skill_names: z.array(z.string()).default([]),
   role_title: z.string().nullable(),
   status: z.string(),
-  mcq_score: z.number().nullable(),
-  practical_score: z.number().nullable(),
-  overall_score: z.number().nullable(),
-  grade: z.string().nullable(),
+  mcq_score: nullableNumberFromApi,
+  practical_score: nullableNumberFromApi,
+  overall_score: nullableNumberFromApi,
+  grade: gradeFromApi,
   started_at: z.string().nullable(),
   submitted_at: z.string().nullable(),
   completed_at: z.string().nullable(),
@@ -163,17 +199,19 @@ const talentAssessmentSchema = z.object({
 const onlinePresenceSchema = z.object({
   github_connected: z.boolean(),
   github_username: z.string().nullable(),
-  github_score: z.number().nullable(),
+  github_score: nullableNumberFromApi,
   github_connected_at: z.string().nullable(),
   github_analysis: z.unknown().optional(),
   linkedin_connected: z.boolean(),
   linkedin_profile_url: z.string().nullable(),
-  linkedin_score: z.number().nullable(),
+  linkedin_score: nullableNumberFromApi,
   linkedin_connected_at: z.string().nullable(),
   linkedin_analysis: z.unknown().optional(),
-  overall_score: z.number().nullable(),
-  confidence: z.number().nullable(),
-  flags: z.array(z.string()).default([]),
+  overall_score: nullableNumberFromApi,
+  // Vaultio stores confidence as a category ("high" | "moderate" | "low" | "insufficient").
+  confidence: nullableStringFromApi,
+  // Flags are structured objects ({ platform, type, severity, description }).
+  flags: flagsFromApi,
   analysis_status: z.string().nullable(),
   analysis_error: z.string().nullable(),
   last_analyzed_at: z.string().nullable(),
@@ -366,7 +404,9 @@ export class VaultioClient {
   private async rawRequest<T>(
     method: "GET" | "POST",
     path: string,
-    schema: z.ZodType<T>,
+    // Input is `any` because some schemas normalise API values (string → number),
+    // so input and output types differ; T must be inferred from the output only.
+    schema: z.ZodType<T, z.ZodTypeDef, any>,
     options: RequestOptions = {},
   ): Promise<{ data: T; pagination?: Pagination; requestId: string }> {
     const url = this.buildUrl(path, options.query);
