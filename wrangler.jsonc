@@ -36,6 +36,10 @@
     "VAULTIO_API_BASE_URL": "https://qnlvdeozmdoarhmkudwa.supabase.co/functions/v1/vaultio-api/api/v1",
     "VAULTIO_APP_BASE_URL": "https://vaultio.tech",
     "VAULTIO_OAUTH_AUTHORIZE_URL": "https://vaultio.tech/connect/xeera",
+    // Password-reset email sender. Uses the domain verified on the shared
+    // Resend account (the default onboarding@resend.dev only reaches the
+    // Resend account owner).
+    "XEERA_EMAIL_FROM": "Xeera <hello@update.vaultio.site>",
     // Optional narrative model gateway: Fireworks AI (OpenAI-compatible).
     // Activate by setting the FIREWORKS_API_KEY secret; without it the gateway
     // stays deterministic. Override MODEL_NAME / MODEL_BASE_URL as needed.

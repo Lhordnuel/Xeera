@@ -159,7 +159,10 @@ from the Worker's static assets (`dist/`), and Supabase Postgres as the database
   `XEERA_PUBLIC_URL`, and the Vaultio API/app URLs.
 - **Secrets** (set with `wrangler secret put <NAME> --name xeera` or the
   dashboard): `XEERA_MASTER_KEY` (64 hex / base64 32-byte key), `FIREWORKS_API_KEY`
-  (optional LLM gateway — see below) and optionally `DATABASE_URL` (fallback if
+  (optional LLM gateway — see below), `RESEND_API_KEY` (password-reset emails;
+  sender is `XEERA_EMAIL_FROM`, set in `wrangler.jsonc` to
+  `Xeera <hello@update.vaultio.site>` on the verified Vaultio sending domain)
+  and optionally `DATABASE_URL` (fallback if
   not using Hyperdrive), search-provider keys (`TAVILY_API_KEY` /
   `BRAVE_API_KEY` / `SERPER_API_KEY` / `FIRECRAWL_API_KEY` / `MONID_API_KEY`)
   and optional enrichment keys (`FIRECRAWL_API_KEY`, `HUNTER_API_KEY`,
