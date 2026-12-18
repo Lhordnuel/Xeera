@@ -1047,6 +1047,20 @@ export interface ActivityEvent {
   created_at: string;
 }
 
+// Durable, user-editable notes Xeera uses to know each person across chats.
+export type UserMemoryKind = "preference" | "fact" | "opinion" | "goal" | "style";
+export type UserMemorySource = "chat" | "user" | "intake";
+
+export interface UserMemoryView {
+  id: string;
+  kind: UserMemoryKind;
+  content: string;
+  salience: number;
+  source: UserMemorySource;
+  created_at: string;
+  updated_at: string;
+}
+
 // ---------------------------------------------------------------------------
 // Inline cards attached to chat messages (metadata.cards)
 // ---------------------------------------------------------------------------

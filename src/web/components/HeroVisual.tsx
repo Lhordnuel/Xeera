@@ -129,6 +129,54 @@ const ARC_POINTS: Array<{ points: Float32Array; steps: number }> = ARC_PAIRS.map
   return { points, steps };
 });
 
+interface GlobeGradients {
+  w: number;
+  h: number;
+  halo: CanvasGradient;
+  sphere: CanvasGradient;
+  landFill: CanvasGradient;
+  edge: CanvasGradient;
+  sheen: CanvasGradient;
+}
+
+// Gradients are created once per canvas size instead of every frame.
+const GLOBE_GRAD_CACHE = new WeakMap<HTMLCanvasElement, GlobeGradients>();
+
+function globeGradients(ctx: CanvasRenderingContext2D, canvas: HTMLCanvasElement): GlobeGradients {
+  const cached = GLOBE_GRAD_CACHE.get(canvas);
+  if (cached && cached.w === canvas.width && cached.h === canvas.height) return cached;
+
+  const halo = ctx.createRadialGradient(CX, CY, R * 0.6, CX, CY, R * 1.8);
+  halo.addColorStop(0, "rgba(47,108,242,0.16)");
+  halo.addColorStop(0.55, "rgba(47,108,242,0.06)");
+  halo.addColorStop(1, "rgba(47,108,242,0)");
+
+  const sphere = ctx.createRadialGradient(CX - R * 0.34, CY - R * 0.38, R * 0.1, CX, CY, R * 1.05);
+  sphere.addColorStop(0, "#ffffff");
+  sphere.addColorStop(0.42, "#eef4ff");
+  sphere.addColorStop(0.78, "#d5e4fc");
+  sphere.addColorStop(1, "#b4cff5");
+
+  const landFill = ctx.createLinearGradient(CX - R, CY - R, CX + R, CY + R);
+  landFill.addColorStop(0, "#5b93ff");
+  landFill.addColorStop(0.55, "#3370f2");
+  landFill.addColorStop(1, "#245ad2");
+
+  const edge = ctx.createRadialGradient(CX, CY, R * 0.55, CX, CY, R);
+  edge.addColorStop(0, "rgba(27,76,199,0)");
+  edge.addColorStop(0.75, "rgba(27,76,199,0.06)");
+  edge.addColorStop(1, "rgba(27,76,199,0.22)");
+
+  const sheen = ctx.createRadialGradient(CX - R * 0.36, CY - R * 0.42, 0, CX - R * 0.36, CY - R * 0.42, R * 0.9);
+  sheen.addColorStop(0, "rgba(255,255,255,0.5)");
+  sheen.addColorStop(0.5, "rgba(255,255,255,0.08)");
+  sheen.addColorStop(1, "rgba(255,255,255,0)");
+
+  const next: GlobeGradients = { w: canvas.width, h: canvas.height, halo, sphere, landFill, edge, sheen };
+  GLOBE_GRAD_CACHE.set(canvas, next);
+  return next;
+}
+
 function renderGlobe(canvas: HTMLCanvasElement, rotDeg: number, timeMs: number) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -136,6 +184,8 @@ function renderGlobe(canvas: HTMLCanvasElement, rotDeg: number, timeMs: number) 
   const scaleY = canvas.height / VIEW_H;
   ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
   ctx.clearRect(0, 0, VIEW_W, VIEW_H);
+
+  const gradients = globeGradients(ctx, canvas);
 
   const r = rotDeg * DEG;
   const cosR = Math.cos(r);
@@ -149,22 +199,13 @@ function renderGlobe(canvas: HTMLCanvasElement, rotDeg: number, timeMs: number) 
   };
 
   // Soft halo behind the sphere.
-  const halo = ctx.createRadialGradient(CX, CY, R * 0.6, CX, CY, R * 1.8);
-  halo.addColorStop(0, "rgba(47,108,242,0.16)");
-  halo.addColorStop(0.55, "rgba(47,108,242,0.06)");
-  halo.addColorStop(1, "rgba(47,108,242,0)");
-  ctx.fillStyle = halo;
+  ctx.fillStyle = gradients.halo;
   ctx.beginPath();
   ctx.arc(CX, CY, R * 1.8, 0, Math.PI * 2);
   ctx.fill();
 
   // Ocean sphere.
-  const sphere = ctx.createRadialGradient(CX - R * 0.34, CY - R * 0.38, R * 0.1, CX, CY, R * 1.05);
-  sphere.addColorStop(0, "#ffffff");
-  sphere.addColorStop(0.42, "#eef4ff");
-  sphere.addColorStop(0.78, "#d5e4fc");
-  sphere.addColorStop(1, "#b4cff5");
-  ctx.fillStyle = sphere;
+  ctx.fillStyle = gradients.sphere;
   ctx.beginPath();
   ctx.arc(CX, CY, R, 0, Math.PI * 2);
   ctx.fill();
@@ -215,11 +256,7 @@ function renderGlobe(canvas: HTMLCanvasElement, rotDeg: number, timeMs: number) 
   strokeGraticule("rgba(47,108,242,0.2)", 1);
 
   // Real land masses, clipped to the visible hemisphere.
-  const landFill = ctx.createLinearGradient(CX - R, CY - R, CX + R, CY + R);
-  landFill.addColorStop(0, "#5b93ff");
-  landFill.addColorStop(0.55, "#3370f2");
-  landFill.addColorStop(1, "#245ad2");
-  ctx.fillStyle = landFill;
+  ctx.fillStyle = gradients.landFill;
   ctx.strokeStyle = "rgba(255,255,255,0.4)";
   ctx.lineWidth = 0.7;
   ctx.lineJoin = "round";
@@ -294,20 +331,12 @@ function renderGlobe(canvas: HTMLCanvasElement, rotDeg: number, timeMs: number) 
   strokeGraticule("rgba(255,255,255,0.16)", 0.9);
 
   // Shading: edge darkening + top-left sheen + rim.
-  const edge = ctx.createRadialGradient(CX, CY, R * 0.55, CX, CY, R);
-  edge.addColorStop(0, "rgba(27,76,199,0)");
-  edge.addColorStop(0.75, "rgba(27,76,199,0.06)");
-  edge.addColorStop(1, "rgba(27,76,199,0.22)");
-  ctx.fillStyle = edge;
+  ctx.fillStyle = gradients.edge;
   ctx.beginPath();
   ctx.arc(CX, CY, R, 0, Math.PI * 2);
   ctx.fill();
 
-  const sheen = ctx.createRadialGradient(CX - R * 0.36, CY - R * 0.42, 0, CX - R * 0.36, CY - R * 0.42, R * 0.9);
-  sheen.addColorStop(0, "rgba(255,255,255,0.5)");
-  sheen.addColorStop(0.5, "rgba(255,255,255,0.08)");
-  sheen.addColorStop(1, "rgba(255,255,255,0)");
-  ctx.fillStyle = sheen;
+  ctx.fillStyle = gradients.sheen;
   ctx.beginPath();
   ctx.arc(CX, CY, R, 0, Math.PI * 2);
   ctx.fill();
@@ -380,6 +409,19 @@ function GlobeScene() {
   const lastTRef = useRef(0);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const visibleRef = useRef(true);
+
+  // Only animate while the scene is actually on screen.
+  useEffect(() => {
+    const wrap = wrapRef.current;
+    if (!wrap || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => { visibleRef.current = entries.some((entry) => entry.isIntersecting); },
+      { rootMargin: "120px" },
+    );
+    observer.observe(wrap);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -408,7 +450,14 @@ function GlobeScene() {
     let raf = 0;
     let last = performance.now();
     let lastPaint = 0;
+    let lastFrame = 0;
     const loop = (now: number) => {
+      raf = requestAnimationFrame(loop);
+      // Offscreen or backgrounded: skip all work (rotation resumes on return).
+      if (!visibleRef.current || document.hidden) {
+        last = now;
+        return;
+      }
       const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
       last = now;
       if (!draggingRef.current) {
@@ -420,12 +469,17 @@ function GlobeScene() {
           if (!reduce) rotRef.current += 4 * dt;
         }
       }
-      renderGlobe(canvas, rotRef.current, reduce ? 0 : now);
-      if (now - lastPaint > 32) {
-        lastPaint = now;
-        setRot(rotRef.current);
+      // The globe turns 4°/s — 30fps is indistinguishable and halves the
+      // per-frame polygon/graticule cost.
+      if (now - lastFrame >= 33) {
+        lastFrame = now;
+        renderGlobe(canvas, rotRef.current, reduce ? 0 : now);
+        // Overlay chips/labels only need ~10fps to track a slow rotation.
+        if (now - lastPaint > 100) {
+          lastPaint = now;
+          setRot(rotRef.current);
+        }
       }
-      raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
@@ -821,6 +875,17 @@ function Hourglass() {
     let raf = 0;
     let last = 0;
     let disposed = false;
+    let onScreen = true;
+
+    // Stop simulating/painting while the hourglass is scrolled out of view.
+    let observer: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== "undefined") {
+      observer = new IntersectionObserver(
+        (entries) => { onScreen = entries.some((entry) => entry.isIntersecting); },
+        { rootMargin: "100px" },
+      );
+      observer.observe(button);
+    }
 
     function resizeIfNeeded(): void {
       const dpr = Math.min(2.5, window.devicePixelRatio || 1);
@@ -1046,6 +1111,11 @@ function Hourglass() {
 
     function frame(now: number): void {
       if (disposed) return;
+      raf = window.requestAnimationFrame(frame);
+      if (!onScreen || document.hidden) {
+        last = now;
+        return;
+      }
       const dt = last ? Math.min(0.05, (now - last) / 1000) : 0.016;
       last = now;
 
@@ -1080,7 +1150,6 @@ function Hourglass() {
       }
 
       renderFrame(now, motion.rotation);
-      raf = window.requestAnimationFrame(frame);
     }
 
     // --- Interaction: click/tap flips, sideways drag tilts then flips ---
@@ -1162,6 +1231,7 @@ function Hourglass() {
 
     return () => {
       disposed = true;
+      observer?.disconnect();
       window.cancelAnimationFrame(raf);
       button.removeEventListener("pointerdown", onPointerDown);
       button.removeEventListener("pointermove", onPointerMove);

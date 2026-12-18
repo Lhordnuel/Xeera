@@ -56,7 +56,13 @@ snapshots, its own workflow state, approvals and audit trail locally (SQLite).
 2. **Chat + Settings only** — a Vaultio-branded, mobile-first chat assistant with
    inline cards for everything (intake, connect, verified report, jobs, company
    research, pitch drafts, schedules, mission status, screening reports and
-   approval cards). Settings holds the Vaultio connection and schedules.
+   approval cards). Settings holds the Vaultio connection, schedules, and
+   **What Xeera remembers** — durable notes it learns about each person across
+   chats (preferences, style, facts, opinions, goals), which the user can add,
+   delete or clear at any time. In chat, saying “remember …” or “forget …”
+   updates the same notes. Xeera has a real voice: opinionated, direct, willing
+   to push back and hold its position, and it doesn't funnel casual messages
+   into a workflow menu.
 2. **Connect Vaultio** — approve read-only access in Vaultio (OAuth-style
    authorize + PKCE S256 + one-time code) or paste a scoped per-account API key
    from Vaultio → Settings → API access. Company keys get roles/applicants/
@@ -185,9 +191,11 @@ from the Worker's static assets (`dist/`), and Supabase Postgres as the database
   aggregate-count narrative — labels, ranking, research claims and pitch
   content remain deterministic and evidence-checked.
 - **Migrations**: apply `migrations/0001_xeera_schema.sql` through
-  `0007_xeera_signin_oauth.sql` to the Supabase database (e.g.
+  `0008_xeera_user_memory.sql` to the Supabase database (e.g.
   `supabase db query --linked --file migrations/0001_xeera_schema.sql`).
-  `0007` adds `signin_oauth_states` for **Continue with Vaultio** sign-in.
+  `0007` adds `signin_oauth_states` for **Continue with Vaultio** sign-in;
+  `0008` adds server-only `user_memories` (RLS enabled, no client grants) for
+  per-user notes Xeera carries across conversations.
 - **Worker runtime notes**: services and a single `pg` client are created per
   request and disposed via `ctx.waitUntil` (Workers sockets cannot cross request
   boundaries). A cron trigger (`* * * * *`) runs `scheduled()` which drains the
@@ -242,11 +250,12 @@ src/
                  fetch with Firecrawl/Monid fallbacks, enrichment adapters (Sprout Data,
                  Hunter, Monid.ai)
     schedules/       recurring prompts + next-run computation
+    memory/          per-user durable notes (extraction, dedupe, forget/clear)
     chat/            conversational orchestration for recruiter + talent flows
     worker/          outbox primitives + worker loop (also ticks schedules)
   web/               React UI: Vaultio-branded chat + settings only, inline cards
 tests/               Vitest suites + fake Vaultio (company/talent/OAuth) + test environment
-migrations/          PostgreSQL schema with RLS (0001 core, 0002 talent/account types)
+migrations/          PostgreSQL schema with RLS (0001 core, 0002 talent, 0008 user memory)
 docs/                architecture, security, API contract, webhooks
 ```
 

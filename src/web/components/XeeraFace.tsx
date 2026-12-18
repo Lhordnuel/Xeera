@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { memo, useId } from "react";
 
 export type XeeraMood = "idle" | "thinking" | "happy" | "listening";
 
@@ -118,6 +118,7 @@ function Eyes({
   rx,
   ry,
   arcSpan,
+  animated = true,
 }: {
   ids: ReturnType<typeof useSvgIds>;
   leftX: number;
@@ -126,18 +127,22 @@ function Eyes({
   rx: number;
   ry: number;
   arcSpan: number;
+  animated?: boolean;
 }) {
   const half = arcSpan / 2;
   const peak = cy - ry * 1.95;
   const baseY = cy + ry * 0.42;
   const arc = (cx: number) => `M${cx - half} ${baseY} Q${cx} ${peak} ${cx + half} ${baseY}`;
+  // The glow filter (feGaussianBlur) is the most expensive part of the face;
+  // static instances (chat message avatars) skip it entirely.
+  const glow = animated ? `url(#${ids.glow})` : undefined;
   return (
     <>
-      <g className="xc-eyes xc-eyes-happy" filter={`url(#${ids.glow})`}>
+      <g className="xc-eyes xc-eyes-happy" filter={glow}>
         <path d={arc(leftX)} fill="none" stroke={`url(#${ids.eye})`} strokeWidth={ry * 0.58} strokeLinecap="round" transform={`rotate(-6 ${leftX} ${cy})`} />
         <path d={arc(rightX)} fill="none" stroke={`url(#${ids.eye})`} strokeWidth={ry * 0.58} strokeLinecap="round" transform={`rotate(6 ${rightX} ${cy})`} />
       </g>
-      <g className="xc-eyes-open" filter={`url(#${ids.glow})`}>
+      <g className="xc-eyes-open" filter={glow}>
         <g className="xc-eye-open xc-eye-open-l">
           <ellipse cx={leftX} cy={cy} rx={rx} ry={ry} fill={`url(#${ids.eye})`} />
           <ellipse cx={leftX} cy={cy + ry * 0.08} rx={rx * 0.52} ry={ry * 0.6} fill="#ffffff" opacity="0.78" />
@@ -154,21 +159,24 @@ function Eyes({
 }
 
 /** Head-only Xeera — avatars, chat bubbles, small marks. */
-export function XeeraFace({
+function XeeraFaceInner({
   size = 40,
   mood = "idle",
   className = "",
   title,
+  animated = true,
 }: {
   size?: number;
   mood?: XeeraMood;
   className?: string;
   title?: string;
+  /** Static instances skip the glow filter and all CSS animations (cheap to paint). */
+  animated?: boolean;
 }) {
   const ids = useSvgIds();
   return (
     <span
-      className={`xf xc-${mood}${className ? ` ${className}` : ""}`}
+      className={`xf xc-${mood}${animated ? "" : " xc-static"}${className ? ` ${className}` : ""}`}
       style={{ width: size, height: size }}
       role={title ? "img" : undefined}
       aria-label={title}
@@ -197,7 +205,7 @@ export function XeeraFace({
           <path d="M52 71 C61 63 79 60 96 62" fill="none" stroke="#ffffff" strokeOpacity="0.15" strokeWidth="3.6" strokeLinecap="round" />
           <path d="M48 82 C49 78 52 75 56 73" fill="none" stroke="#ffffff" strokeOpacity="0.08" strokeWidth="3" strokeLinecap="round" />
 
-          <Eyes ids={ids} leftX={61} rightX={99} cy={90} rx={9} ry={12} arcSpan={21} />
+          <Eyes ids={ids} leftX={61} rightX={99} cy={90} rx={9} ry={12} arcSpan={21} animated={animated} />
 
           {/* Thinking dots */}
           <g className="xc-think-dots" fill="#7fb0ff">
@@ -212,8 +220,10 @@ export function XeeraFace({
   );
 }
 
+export const XeeraFace = memo(XeeraFaceInner);
+
 /** Full-body Xeera — the landing-page character, waving. */
-export function XeeraCharacter({
+function XeeraCharacterInner({
   size = 200,
   mood = "happy",
   className = "",
@@ -335,3 +345,5 @@ export function XeeraCharacter({
     </span>
   );
 }
+
+export const XeeraCharacter = memo(XeeraCharacterInner);

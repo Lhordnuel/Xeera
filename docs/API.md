@@ -122,6 +122,23 @@ talent_profile_required`, `422 invalid_credentials`, `422 insufficient_scopes`
 integration_missing`, `409 integration_revoked`, `409
 reauthorization_required`, `409 missing_scope`.
 
+### User memory (what Xeera remembers)
+
+| Method & path | Purpose |
+| --- | --- |
+| `GET /api/memories` | Caller's durable notes in the active organisation (most salient first, max 100): `{ id, kind, content, salience, source, created_at, updated_at }`. `kind` is `preference \| fact \| opinion \| goal \| style`; `source` is `chat \| user \| intake`. |
+| `POST /api/memories` | Body `{ content (2–220), kind? }`; saves a note (201), deduplicating by normalized content. Rejects credentials/payment/ID/contact data with `400 validation_error`. |
+| `DELETE /api/memories/:id` | Forgets one note owned by the caller in this organisation (`404 not_found` otherwise). |
+| `DELETE /api/memories` | Clears all of the caller's notes in this organisation; returns `{ deleted }`. |
+
+Notes are scoped to `(organization_id, user_id)` and injected into the
+workspace chat system prompt with the person's display name. Chat messages also
+teach notes deterministically: explicit “remember …” requests, clear
+first-person preferences/style/facts/opinions/goals, and talent intake answers.
+“Forget …” in chat deletes matching notes. Only explicit self-disclosures are
+stored — never inferred trivia — and sensitive strings (passwords, codes,
+payment details, government IDs, emails, long digit strings) are dropped.
+
 ### Conversations and chat
 
 | Method & path | Purpose |
@@ -135,6 +152,12 @@ Chat behaviour (recruiter, `company` workspaces):
 
 - A repeated `client_message_id` in the same conversation returns the existing
   state without inserting another message or mission.
+- When a model is configured, messages about how Xeera or a workflow works
+  (“How do you screen applicants?”) are answered conversationally by the model
+  rather than intercepted by intent regexes. Free-form replies come from the
+  model with the persona prompt, the user's display name and their saved notes;
+  a canned script is never sent as a fallback (`503 model_unavailable` if every
+  configured endpoint fails).
 - `action: "screen_role"` / `role_id` / screening verbs ("screen", "review
   applicants", …) start screening. If a role matches the message it is chosen;
   otherwise Xeera lists role chips (`{ label, kind: "screen_role", role_id }`).

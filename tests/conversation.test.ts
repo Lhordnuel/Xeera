@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import type { XeeraConfig } from "../src/server/config";
 import { generateConversationReply } from "../src/server/model/conversation";
 import { ModelUnavailableError } from "../src/server/model/endpoints";
-import { createTestEnv, type TestEnv } from "./helpers/testEnv";
+import { connectVaultio, createTestEnv, type TestEnv } from "./helpers/testEnv";
 
 function modelConfig(baseUrl: string, fallbackBaseUrl?: string): XeeraConfig["model"] {
   return {
@@ -145,6 +145,38 @@ describe("workspace chat answers with the model (no scripted fallback)", () => {
     expect(modelServer.calls[0].body.messages[0].role).toBe("system");
     expect(modelServer.calls[0].body.messages[0].content).toMatch(/never invent Vaultio data/i);
     expect(modelServer.calls[0].body.messages.at(-1)).toEqual({ role: "user", content: "How are you different from a normal ATS?" });
+  });
+
+  it("sends the persona and saved memory to the model and answers a how-do-you question instead of hijacking it", async () => {
+    modelServer = await startModelServer(() => ({
+      content: "Honestly? I read the applicants on the role and their Vaultio-verified evidence, then label each requirement.",
+    }));
+    env = await createTestEnv({ config: { model: modelConfig(modelServer.url) } });
+    await connectVaultio(env);
+    const cookie = await env.login("recruiter@acme.xeera.dev");
+    await env.json("/api/memories", {
+      method: "POST",
+      cookie,
+      body: { kind: "style", content: "Prefers short, direct answers" },
+    });
+    const created = await env.json("/api/conversations", { method: "POST", cookie, body: {} });
+    const sent = await env.json(`/api/conversations/${created.body.data.id}/messages`, {
+      method: "POST",
+      cookie,
+      body: { content: "How do you screen applicants?" },
+    });
+    expect(sent.status).toBe(200);
+    expect(sent.body.data.messages.at(-1).content).toBe(
+      "Honestly? I read the applicants on the role and their Vaultio-verified evidence, then label each requirement.",
+    );
+    expect(modelServer.calls).toHaveLength(1);
+    const system: string = modelServer.calls[0].body.messages[0].content;
+    expect(system).toMatch(/not a yes-man/i);
+    expect(system).toMatch(/hold your position/i);
+    expect(system).toMatch(/never invent Vaultio data/i);
+    expect(system).toMatch(/What you remember about this user/i);
+    expect(system).toContain("Prefers short, direct answers");
+    expect(system).toMatch(/This message is free-form, not a workflow command/i);
   });
 
   it("falls back to DeepSeek when the primary model fails", async () => {

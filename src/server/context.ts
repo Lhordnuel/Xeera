@@ -7,6 +7,7 @@ import { resolveMasterKey } from "./crypto";
 import { SqliteXeeraDb, type XeeraDb } from "./db";
 import { DiscoveryService } from "./discovery/service";
 import { IntegrationStore } from "./integrations/store";
+import { UserMemoryService } from "./memory/service";
 import { MissionService } from "./missions/service";
 import { PostgresDb } from "./pgDb";
 import { ScheduleService } from "./schedules/service";
@@ -20,6 +21,7 @@ export interface AppServices {
   missions: MissionService;
   approvals: ApprovalService;
   activity: ActivityLog;
+  memory: UserMemoryService;
   talent: TalentService;
   schedules: ScheduleService;
   chat: ChatService;
@@ -46,13 +48,14 @@ export async function createServices(options: CreateServicesOptions = {}): Promi
   if (options.seed ?? config.seedAccounts) await seedLocalAccounts(db, config.seedPassword);
 
   const activity = new ActivityLog(db);
+  const memory = new UserMemoryService(db);
   const integrations = new IntegrationStore(db, config, masterKey);
   const missions = new MissionService(db, config, integrations);
   missions.setActivity(activity);
   const approvals = new ApprovalService(db, config, integrations);
   const talent = new TalentService(db, config, integrations, activity);
   const schedules = new ScheduleService(db, activity);
-  const chat = new ChatService(db, config, integrations, missions, talent, schedules, activity, approvals);
+  const chat = new ChatService(db, config, integrations, missions, talent, schedules, activity, approvals, memory);
   schedules.setRunner((input) => chat.runPrompt(input.organizationId, input.userId, input.prompt, input.title));
   const discovery = new DiscoveryService(db, config, masterKey, integrations, chat, activity);
   const worker = new OutboxWorker(db, config, missions, approvals, schedules);
@@ -66,6 +69,7 @@ export async function createServices(options: CreateServicesOptions = {}): Promi
     missions,
     approvals,
     activity,
+    memory,
     talent,
     schedules,
     chat,

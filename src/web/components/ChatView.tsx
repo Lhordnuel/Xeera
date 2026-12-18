@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ApprovalView,
   CompanyResearchReport,
@@ -89,6 +89,40 @@ function renderCard(card: MessageCard, actions: CardActions, key: number) {
   }
 }
 
+/**
+ * One chat message. Memoized so mission polling (and any parent re-render)
+ * doesn't re-render the whole transcript — each row only re-renders when its
+ * own message, cards or the busy flag actually change.
+ */
+const MessageRow = memo(function MessageRow({
+  message,
+  actions,
+  onAction,
+  busy,
+}: {
+  message: MessageView;
+  actions: CardActions;
+  onAction: (action: MessageAction) => void;
+  busy: boolean;
+}) {
+  const cards = Array.isArray(message.metadata.cards) ? message.metadata.cards : [];
+  const messageActions = Array.isArray(message.metadata.actions) ? message.metadata.actions : [];
+  const isUser = message.role === "user";
+  return (
+    <div className={`msg ${isUser ? "msg-user" : "msg-assistant"}`}>
+      {!isUser ? <div className="avatar avatar-face" aria-hidden="true"><XeeraFace size={28} mood="idle" animated={false} /></div> : null}
+      <div className="msg-body">
+        <div className={`bubble ${isUser ? "bubble-user" : "bubble-assistant"}`}>
+          {isUser ? <div className="bubble-plain">{message.content}</div> : <RichText text={message.content} />}
+        </div>
+        <div className="msg-meta"><span className="msg-time">{formatWhen(message.created_at).split(", ").slice(-1)[0]}</span></div>
+        {cards.length > 0 ? <div className="cards">{cards.map((card, index) => renderCard(card, actions, index))}</div> : null}
+        <ActionsRow actions={messageActions} onAction={onAction} busy={busy} />
+      </div>
+    </div>
+  );
+});
+
 export function ChatView({
   session,
   onOpenSettings,
@@ -115,6 +149,11 @@ export function ChatView({
   const [connecting, setConnecting] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  // Read by the mission-poll loop without re-subscribing it on every keystroke.
+  const sendingRef = useRef(false);
+  const messagesRef = useRef<MessageView[]>([]);
+
+  useEffect(() => { messagesRef.current = messages; }, [messages]);
 
   const refreshTalent = useCallback(async () => {
     if (session.account_type !== "talent") return;
@@ -188,28 +227,49 @@ export function ChatView({
     if (!conversationId || activeMissionIds.length === 0) return;
     let cancelled = false;
     const tick = async () => {
+      // No point polling a background tab — resume on the next visible tick.
+      if (document.hidden) return;
       try {
         const [detail, missionDetails] = await Promise.all([
           api.get<{ conversation: ConversationSummary; messages: MessageView[] }>(`/api/conversations/${conversationId}`),
           Promise.all(activeMissionIds.map((id) => api.get<MissionDetail>(`/api/missions/${id}`).catch(() => null))),
         ]);
         if (cancelled) return;
-        setMessages(detail.messages);
+        // Don't clobber an optimistic message while a send is in flight, and
+        // don't re-render the transcript when the payload hasn't changed.
+        if (!sendingRef.current && JSON.stringify(messagesRef.current) !== JSON.stringify(detail.messages)) {
+          setMessages(detail.messages);
+        }
         const fresh = missionDetails.filter((item): item is MissionDetail => Boolean(item));
         if (fresh.length) {
           setPanels((prev) => {
+            let changed = false;
             const next = [...prev];
             for (const item of fresh) {
               const index = next.findIndex((panel) => (panel.kind === "mission" || panel.kind === "report") && panel.mission.id === item.mission.id);
               if (index >= 0) {
-                const panel = next[index];
-                if (panel.kind === "report") next[index] = { ...panel, mission: item.mission, report: item.report, approvals: item.approvals ?? panel.approvals };
-                else if (panel.kind === "mission") next[index] = { ...panel, mission: item.mission };
+                const panel = next[index] as Extract<Panel, { kind: "mission" | "report" }>;
+                const missionSame = JSON.stringify(panel.mission) === JSON.stringify(item.mission);
+                if (panel.kind === "report") {
+                  const approvals = item.approvals ?? panel.approvals;
+                  if (!missionSame
+                    || JSON.stringify(panel.report) !== JSON.stringify(item.report)
+                    || JSON.stringify(panel.approvals) !== JSON.stringify(approvals)) {
+                    next[index] = { ...panel, mission: item.mission, report: item.report, approvals };
+                    changed = true;
+                  }
+                } else if (panel.kind === "mission") {
+                  if (!missionSame) {
+                    next[index] = { ...panel, mission: item.mission };
+                    changed = true;
+                  }
+                }
               } else {
                 next.push({ id: `mission-${item.mission.id}`, kind: "mission", mission: item.mission });
+                changed = true;
               }
             }
-            return next;
+            return changed ? next : prev;
           });
         }
       } catch { /* transient — keep polling */ }
@@ -244,6 +304,18 @@ export function ChatView({
     setError(null);
     setDraft("");
     if (textareaRef.current) textareaRef.current.style.height = "auto";
+    // Show the user's message immediately — the reply is what's worth waiting
+    // for, not an echo of what was just typed.
+    const optimistic: MessageView = {
+      id: `optimistic-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+      conversation_id: conversationId,
+      role: "user",
+      content,
+      metadata: {},
+      created_at: new Date().toISOString(),
+    };
+    setMessages((prev) => [...prev, optimistic]);
+    sendingRef.current = true;
     try {
       const result = await api.post<{ conversation: ConversationSummary; messages: MessageView[]; mission: MissionView | null }>(
         `/api/conversations/${conversationId}/messages`,
@@ -262,14 +334,16 @@ export function ChatView({
       api.get<IntegrationView | null>("/api/integrations/vaultio").then(setIntegration).catch(() => {});
       void refreshTalent();
     } catch (err) {
+      setMessages((prev) => prev.filter((message) => message.id !== optimistic.id));
       setError(errorMessage(err));
       setDraft(content);
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   }, [conversationId, sending, refreshTalent]);
 
-  async function handleConnect() {
+  const handleConnect = useCallback(async () => {
     if (connecting) return;
     setConnecting(true);
     try {
@@ -279,9 +353,9 @@ export function ChatView({
       onToast("bad", errorMessage(err));
       onOpenSettings();
     }
-  }
+  }, [connecting, onToast, onOpenSettings]);
 
-  async function openReport(missionId: string) {
+  const openReport = useCallback(async (missionId: string) => {
     try {
       const detail = await api.get<MissionDetail>(`/api/missions/${missionId}`);
       setPanels((prev) => [
@@ -289,9 +363,9 @@ export function ChatView({
         { id: `report-${missionId}`, kind: "report", mission: detail.mission, report: detail.report, approvals: detail.approvals ?? [] },
       ]);
     } catch (err) { onToast("bad", errorMessage(err)); }
-  }
+  }, [onToast]);
 
-  async function refreshMission(missionId: string) {
+  const refreshMission = useCallback(async (missionId: string) => {
     try {
       const detail = await api.get<MissionDetail>(`/api/missions/${missionId}`);
       setPanels((prev) => {
@@ -307,30 +381,30 @@ export function ChatView({
         return next;
       });
     } catch (err) { onToast("bad", errorMessage(err)); }
-  }
+  }, [onToast]);
 
-  async function openApprovals() {
+  const openApprovals = useCallback(async () => {
     try {
       const approvals = await api.get<ApprovalView[]>("/api/approvals");
       setPanels((prev) => [...prev.filter((panel) => panel.kind !== "approvals"), { id: `approvals-${Date.now()}`, kind: "approvals", approvals }]);
     } catch (err) { onToast("bad", errorMessage(err)); }
-  }
+  }, [onToast]);
 
-  async function openLatestPitch() {
+  const openLatestPitch = useCallback(async () => {
     try {
       const list = await api.get<PitchDraft[]>("/api/talent/pitches");
       if (!list.length) { onToast("info", "No pitch draft yet."); return; }
       setPanels((prev) => [...prev, { id: `pitch-${list[0].id}-${Date.now()}`, kind: "pitch", pitch: list[0] }]);
     } catch (err) { onToast("bad", errorMessage(err)); }
-  }
+  }, [onToast]);
 
-  async function openLatestResearch() {
+  const openLatestResearch = useCallback(async () => {
     try {
       const list = await api.get<CompanyResearchReport[]>("/api/talent/research");
       if (!list.length) { onToast("info", "No company research yet."); return; }
       setPanels((prev) => [...prev, { id: `research-${list[0].id}-${Date.now()}`, kind: "research", report: list[0] }]);
     } catch (err) { onToast("bad", errorMessage(err)); }
-  }
+  }, [onToast]);
 
   const cardActions: CardActions = useMemo(() => ({
     busy: sending,
@@ -341,9 +415,9 @@ export function ChatView({
     openReport,
     openApprovals,
     refreshMission,
-  }), [sending, send, onOpenSettings, onToast]);
+  }), [sending, send, handleConnect, onOpenSettings, onToast, openReport, openApprovals, refreshMission]);
 
-  function handleAction(action: MessageAction) {
+  const handleAction = useCallback((action: MessageAction) => {
     switch (action.kind) {
       case "connect":
         void handleConnect();
@@ -397,7 +471,7 @@ export function ChatView({
         if (action.prompt) void send({ content: action.prompt });
         else if (action.label) void send({ content: action.label });
     }
-  }
+  }, [send, handleConnect, onOpenSettings, onToast, openReport, refreshMission, openApprovals, openLatestPitch, openLatestResearch]);
 
   function toggleVoice() {
     const w = window as any;
@@ -441,6 +515,32 @@ export function ChatView({
 
   return (
     <div className="chat-shell">
+      <aside className="chat-sidebar" aria-label="Conversations">
+        <div className="chat-sidebar-head">
+          <span className="chat-sidebar-title">Chats</span>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void newChat()}>+ New</button>
+        </div>
+        <nav className="chat-sidebar-list">
+          {conversations.map((conversation) => {
+            const active = conversation.id === conversationId;
+            return (
+              <button
+                key={conversation.id}
+                type="button"
+                className={`chat-sidebar-item${active ? " active" : ""}`}
+                aria-current={active ? "true" : undefined}
+                title={conversation.title ?? "New conversation"}
+                onClick={() => void selectConversation(conversation.id)}
+              >
+                <span className="chat-sidebar-item-title">{conversation.title?.slice(0, 60) || "New conversation"}</span>
+                {conversation.last_message ? <span className="chat-sidebar-item-preview">{conversation.last_message.slice(0, 80)}</span> : null}
+              </button>
+            );
+          })}
+        </nav>
+      </aside>
+
+      <div className="chat-main">
       <div className="chat-toolbar">
         <select
           className="conversation-select"
@@ -500,24 +600,9 @@ export function ChatView({
                 </div>
               ) : null}
 
-              {messages.map((message) => {
-                const cards = Array.isArray(message.metadata.cards) ? message.metadata.cards : [];
-                const actions = Array.isArray(message.metadata.actions) ? message.metadata.actions : [];
-                const isUser = message.role === "user";
-                return (
-                  <div key={message.id} className={`msg ${isUser ? "msg-user" : "msg-assistant"}`}>
-                    {!isUser ? <div className="avatar avatar-face" aria-hidden="true"><XeeraFace size={28} mood="idle" /></div> : null}
-                    <div className="msg-body">
-                      <div className={`bubble ${isUser ? "bubble-user" : "bubble-assistant"}`}>
-                        {isUser ? <div className="bubble-plain">{message.content}</div> : <RichText text={message.content} />}
-                      </div>
-                      <div className="msg-meta"><span className="msg-time">{formatWhen(message.created_at).split(", ").slice(-1)[0]}</span></div>
-                      {cards.length > 0 ? <div className="cards">{cards.map((card, index) => renderCard(card, cardActions, index))}</div> : null}
-                      <ActionsRow actions={actions} onAction={handleAction} busy={sending} />
-                    </div>
-                  </div>
-                );
-              })}
+              {messages.map((message) => (
+                <MessageRow key={message.id} message={message} actions={cardActions} onAction={handleAction} busy={sending} />
+              ))}
 
               {panels.map((panel) => {
                 if (panel.kind === "mission") {
@@ -559,7 +644,7 @@ export function ChatView({
 
               {sending ? (
                 <div className="msg msg-assistant">
-                  <div className="avatar avatar-face" aria-hidden="true"><XeeraFace size={28} mood="idle" /></div>
+                  <div className="avatar avatar-face" aria-hidden="true"><XeeraFace size={28} mood="thinking" /></div>
                   <div className="msg-body"><div className="bubble bubble-assistant typing"><span /><span /><span /></div></div>
                 </div>
               ) : null}
@@ -627,6 +712,7 @@ export function ChatView({
           </form>
           <p className="composer-foot">Xeera never sends messages, rejects candidates or invents evidence. You stay in control.</p>
         </div>
+      </div>
       </div>
     </div>
   );

@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import type { ActivityEvent, IntegrationView, ScheduleCadence, ScheduleKind, ScheduleView } from "../../shared/domain";
+import type { ActivityEvent, IntegrationView, ScheduleCadence, ScheduleKind, ScheduleView, UserMemoryKind, UserMemoryView } from "../../shared/domain";
 import { api, errorMessage } from "../api";
 import { formatWhen, startVaultioOAuth } from "../oauth";
 import type { SessionInfo } from "../types";
@@ -11,6 +11,14 @@ const KIND_LABEL: Record<ScheduleKind, string> = {
   job_scan: "Job scan",
   evidence_check: "Evidence check",
   reminder: "Reminder",
+};
+
+const MEMORY_KIND_LABEL: Record<UserMemoryKind, string> = {
+  preference: "Preference",
+  fact: "Fact",
+  opinion: "Opinion",
+  goal: "Goal",
+  style: "Style",
 };
 
 function cadenceText(schedule: Pick<ScheduleView, "cadence" | "time_of_day" | "day_of_week" | "day_of_month">): string {
@@ -51,6 +59,13 @@ export function SettingsView({
   const [dayOfWeek, setDayOfWeek] = useState(1);
   const [dayOfMonth, setDayOfMonth] = useState(1);
 
+  const [memories, setMemories] = useState<UserMemoryView[]>([]);
+  const [memoriesLoading, setMemoriesLoading] = useState(true);
+  const [memoryBusy, setMemoryBusy] = useState(false);
+  const [memoryError, setMemoryError] = useState<string | null>(null);
+  const [memoryInput, setMemoryInput] = useState("");
+  const [memoryKind, setMemoryKind] = useState<UserMemoryKind>("preference");
+
   const [activity, setActivity] = useState<ActivityEvent[]>([]);
   const [displayName, setDisplayName] = useState(session.user.display_name);
   const [profileBusy, setProfileBusy] = useState(false);
@@ -80,6 +95,12 @@ export function SettingsView({
         const events = await api.get<ActivityEvent[]>("/api/activity?limit=12");
         if (!cancelled) setActivity(events);
       } catch { /* empty */ }
+      try {
+        const notes = await api.get<UserMemoryView[]>("/api/memories");
+        if (!cancelled) setMemories(notes);
+      } catch { /* empty */ } finally {
+        if (!cancelled) setMemoriesLoading(false);
+      }
     })();
     return () => { cancelled = true; };
   }, []);
@@ -260,6 +281,52 @@ export function SettingsView({
       setScheduleError(errorMessage(error));
     } finally {
       setScheduleBusy(false);
+    }
+  }
+
+  async function addMemory(event: FormEvent) {
+    event.preventDefault();
+    const content = memoryInput.trim();
+    if (content.length < 2) { setMemoryError("Tell Xeera something worth remembering."); return; }
+    setMemoryBusy(true);
+    setMemoryError(null);
+    try {
+      const saved = await api.post<UserMemoryView>("/api/memories", { content, kind: memoryKind });
+      setMemories((prev) => [saved, ...prev.filter((item) => item.id !== saved.id)]);
+      setMemoryInput("");
+      onToast("good", "Saved — Xeera will remember that.");
+    } catch (error) {
+      setMemoryError(errorMessage(error));
+    } finally {
+      setMemoryBusy(false);
+    }
+  }
+
+  async function deleteMemory(memory: UserMemoryView) {
+    setMemoryBusy(true);
+    setMemoryError(null);
+    try {
+      await api.delete(`/api/memories/${memory.id}`);
+      setMemories((prev) => prev.filter((item) => item.id !== memory.id));
+    } catch (error) {
+      setMemoryError(errorMessage(error));
+    } finally {
+      setMemoryBusy(false);
+    }
+  }
+
+  async function clearMemories() {
+    if (!window.confirm("Forget everything Xeera remembers about you? This can't be undone.")) return;
+    setMemoryBusy(true);
+    setMemoryError(null);
+    try {
+      await api.delete("/api/memories");
+      setMemories([]);
+      onToast("info", "Xeera forgot those notes.");
+    } catch (error) {
+      setMemoryError(errorMessage(error));
+    } finally {
+      setMemoryBusy(false);
     }
   }
 
@@ -445,6 +512,68 @@ export function SettingsView({
                     <button type="button" className="btn btn-ghost btn-sm" disabled={scheduleBusy} onClick={() => void toggleSchedule(schedule)}>{schedule.status === "active" ? "Pause" : "Resume"}</button>
                     <button type="button" className="btn btn-ghost btn-sm" disabled={scheduleBusy} onClick={() => void runSchedule(schedule)}>Run now</button>
                     <button type="button" className="btn btn-ghost btn-sm danger" disabled={scheduleBusy} onClick={() => void deleteSchedule(schedule)}>Delete</button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        {/* ------------------------------------------------------------------ */}
+        <section className="panel">
+          <div className="panel-head">
+            <div>
+              <h2>What Xeera remembers</h2>
+              <p className="muted small">Notes Xeera keeps about you across chats — preferences, style, facts, opinions and goals. It learns from what you tell it; edit or forget anything here.</p>
+            </div>
+            {memories.length > 0 ? (
+              <button type="button" className="btn btn-ghost btn-sm danger" disabled={memoryBusy} onClick={() => void clearMemories()}>Forget all</button>
+            ) : null}
+          </div>
+
+          <form className="schedule-form" onSubmit={(event) => void addMemory(event)}>
+            <div className="field-row">
+              <label className="field">
+                <span>Kind</span>
+                <select className="input" value={memoryKind} disabled={memoryBusy} onChange={(event) => setMemoryKind(event.target.value as UserMemoryKind)}>
+                  {(Object.keys(MEMORY_KIND_LABEL) as UserMemoryKind[]).map((item) => (
+                    <option key={item} value={item}>{MEMORY_KIND_LABEL[item]}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span>Something to remember</span>
+                <input
+                  className="input"
+                  placeholder="e.g. Prefer short, direct answers; based in Lisbon"
+                  value={memoryInput}
+                  disabled={memoryBusy}
+                  maxLength={220}
+                  onChange={(event) => setMemoryInput(event.target.value)}
+                />
+              </label>
+            </div>
+            <button type="submit" className="btn btn-primary" disabled={memoryBusy || memoryInput.trim().length < 2}>
+              {memoryBusy ? "Saving…" : "Remember this"}
+            </button>
+          </form>
+
+          {memoryError ? <div className="inline-error">{memoryError}</div> : null}
+
+          {memoriesLoading ? (
+            <p className="muted small">Loading what Xeera remembers…</p>
+          ) : memories.length === 0 ? (
+            <p className="muted small">Nothing saved yet. Xeera picks things up as you chat — or add a note above.</p>
+          ) : (
+            <ul className="schedule-list">
+              {memories.map((memory) => (
+                <li key={memory.id} className="schedule-item">
+                  <div className="schedule-top">
+                    <div>
+                      <div className="skill-name">{memory.content}</div>
+                      <div className="muted small">{MEMORY_KIND_LABEL[memory.kind]} · saved {formatWhen(memory.updated_at)}</div>
+                    </div>
+                    <button type="button" className="btn btn-ghost btn-sm danger" disabled={memoryBusy} onClick={() => void deleteMemory(memory)}>Forget</button>
                   </div>
                 </li>
               ))}

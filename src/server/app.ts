@@ -26,6 +26,7 @@ import { newId } from "./crypto";
 import { parseJson } from "./db";
 import { DISCOVERY_COOKIE_MAX_AGE_SECONDS, DISCOVERY_COOKIE, DiscoveryError } from "./discovery/service";
 import { IntegrationError } from "./integrations/store";
+import { MemoryError } from "./memory/service";
 import { MissionError } from "./missions/service";
 import { ModelUnavailableError } from "./model/endpoints";
 import { AUTH_RATE_LIMIT, CHAT_RATE_LIMIT, DISCOVERY_BURST_RATE_LIMIT, MemoryRateLimiter, OAUTH_RATE_LIMIT } from "./rateLimit";
@@ -70,6 +71,7 @@ function errorPayload(error: unknown): { status: number; body: { error: { code: 
     return { status: error.status, body: { error: { code: error.code, message: error.message, ...(error.details !== undefined ? { details: error.details } : {}) } } };
   }
   if (error instanceof ChatError) return { status: error.status, body: { error: { code: error.code, message: error.message } } };
+  if (error instanceof MemoryError) return { status: error.status, body: { error: { code: error.code, message: error.message } } };
   if (error instanceof ModelUnavailableError) {
     // Safety net: a route that let the model error escape still gets an honest,
     // retryable 503 instead of a generic failure or a scripted reply.
@@ -510,6 +512,30 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     const body = await readJson(c);
     const result = await services.chat.postMessage(auth.organization.id, auth.user.id, c.req.param("id"), body);
     return c.json({ data: result });
+  });
+
+  // ---------------------------------------------------------------------------
+  // User memory — what Xeera remembers about the signed-in user
+  // ---------------------------------------------------------------------------
+  app.get("/api/memories", async (c) => {
+    const auth = c.get("auth");
+    return c.json({ data: await services.memory.list(auth.organization.id, auth.user.id) });
+  });
+
+  app.post("/api/memories", async (c) => {
+    const auth = c.get("auth");
+    const body = await readJson(c);
+    return c.json({ data: await services.memory.add(auth.organization.id, auth.user.id, body) }, 201);
+  });
+
+  app.delete("/api/memories/:id", async (c) => {
+    const auth = c.get("auth");
+    return c.json({ data: await services.memory.remove(auth.organization.id, auth.user.id, c.req.param("id")) });
+  });
+
+  app.delete("/api/memories", async (c) => {
+    const auth = c.get("auth");
+    return c.json({ data: await services.memory.clear(auth.organization.id, auth.user.id) });
   });
 
   // ---------------------------------------------------------------------------

@@ -462,6 +462,25 @@ CREATE TABLE IF NOT EXISTS invitation_deliveries (
   UNIQUE (organization_id, role_id, candidate_id)
 );
 CREATE INDEX IF NOT EXISTS invitation_deliveries_org_mission_idx ON invitation_deliveries(organization_id, mission_id);
+
+-- Durable notes Xeera remembers about each user across conversations
+-- (preferences, style, facts, opinions and goals). Scoped per user + workspace
+-- and editable/deletable by that user.
+CREATE TABLE IF NOT EXISTS user_memories (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('preference','fact','opinion','goal','style')),
+  content TEXT NOT NULL,
+  normalized TEXT NOT NULL,
+  salience INTEGER NOT NULL DEFAULT 2,
+  source TEXT NOT NULL DEFAULT 'chat' CHECK (source IN ('chat','user','intake')),
+  source_conversation_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (organization_id, user_id, normalized)
+);
+CREATE INDEX IF NOT EXISTS user_memories_user_idx ON user_memories(organization_id, user_id, updated_at DESC);
 `;
 
 export interface RunResult {
