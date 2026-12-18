@@ -9,6 +9,9 @@
   //                MODEL_BASE_URL/MODEL_NAME.
   // Optional enrichment secrets: FIRECRAWL_API_KEY, HUNTER_API_KEY, MONID_API_KEY,
   //                SPROUTS_API_KEY (each is optional and fails soft).
+  // Optional LLM fallback secret: DEEPSEEK_API_KEY (tried when Nexus/Fireworks
+  //                fails; DEEPSEEK_MODEL defaults to deepseek-flash and
+  //                DEEPSEEK_BASE_URL to https://api.deepseek.com).
   "name": "xeera",
   "main": "src/server/cloudflare.ts",
   "compatibility_date": "2025-09-01",

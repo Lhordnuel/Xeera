@@ -516,4 +516,81 @@ describe("discovery model gateway", () => {
     expect(deterministic.source).toBe("fallback");
     expect(deterministic.text).toMatch(/Xeera/);
   });
+
+  it("falls back to DeepSeek when the primary model fails or trips the guardrails", async () => {
+    const fallbackConfig = loadConfig({
+      nodeEnv: "test",
+      model: {
+        provider: "fireworks",
+        apiKey: "fw_test_key",
+        baseUrl: "https://model.test/v1",
+        name: "nexus",
+        timeoutMs: 2000,
+        fallback: { provider: "deepseek", apiKey: "ds_test_key", baseUrl: "https://api.deepseek.com", name: "deepseek-flash" },
+      },
+      discovery: { messageLimit: 25, windowHours: 24, maxMessageChars: 2000 },
+    });
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const fetchImpl = (async (url: any, init: any) => {
+      calls.push({ url: String(url), init });
+      if (String(url).startsWith("https://model.test")) return new Response("upstream unavailable", { status: 503 });
+      return new Response(JSON.stringify({ choices: [{ message: { content: "DeepSeek here — what kind of role are you aiming for?" } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    const reply = await generateDiscoveryReply({
+      config: fallbackConfig,
+      history: [{ role: "assistant", content: "Hi" }, { role: "user", content: "I want a sales role" }],
+      intent: { audience: "talent" },
+      userMessageCount: 1,
+      remaining: 24,
+      limit: 25,
+      fetchImpl,
+    });
+    expect(reply).toEqual({ text: "DeepSeek here — what kind of role are you aiming for?", source: "model" });
+    expect(calls).toHaveLength(2);
+    expect(calls[0].url).toBe("https://model.test/v1/chat/completions");
+    expect(calls[1].url).toBe("https://api.deepseek.com/chat/completions");
+    expect((calls[1].init.headers as Record<string, string>).Authorization).toBe("Bearer ds_test_key");
+    expect(JSON.parse(String(calls[1].init.body))).toMatchObject({
+      model: "deepseek-flash",
+      thinking: { type: "disabled" },
+    });
+
+    // A guardrail-violating primary reply also gets one chance from DeepSeek.
+    const guardedCalls: string[] = [];
+    const guardedFetch = (async (url: any) => {
+      guardedCalls.push(String(url));
+      if (String(url).startsWith("https://model.test")) {
+        return new Response(JSON.stringify({ choices: [{ message: { content: "I've connected your Vaultio account and pulled your verified evidence." } }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: "Happy to help — are you looking for your next role or hiring?" } }] }), { status: 200 });
+    }) as typeof fetch;
+    const rescued = await generateDiscoveryReply({
+      config: fallbackConfig,
+      history: [{ role: "user", content: "Find me a job" }],
+      intent: { audience: "talent" },
+      userMessageCount: 1,
+      remaining: 24,
+      limit: 25,
+      fetchImpl: guardedFetch,
+    });
+    expect(guardedCalls).toHaveLength(2);
+    expect(rescued).toEqual({ text: "Happy to help — are you looking for your next role or hiring?", source: "model" });
+
+    // When both models fail, the deterministic reply is used.
+    const allBroken = (async () => { throw new Error("network down"); }) as typeof fetch;
+    const failed = await generateDiscoveryReply({
+      config: fallbackConfig,
+      history: [{ role: "user", content: "I'm hiring for a designer" }],
+      intent: { audience: "hiring" },
+      userMessageCount: 1,
+      remaining: 24,
+      limit: 25,
+      fetchImpl: allBroken,
+    });
+    expect(failed.source).toBe("fallback");
+    expect(failed.text).toMatch(/Vaultio/i);
+  });
 });

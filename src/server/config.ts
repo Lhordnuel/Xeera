@@ -1,3 +1,10 @@
+export interface ModelEndpoint {
+  provider: string;
+  apiKey: string | null;
+  baseUrl: string | null;
+  name: string | null;
+}
+
 export interface XeeraConfig {
   port: number;
   nodeEnv: string;
@@ -33,6 +40,8 @@ export interface XeeraConfig {
     baseUrl: string | null;
     name: string | null;
     timeoutMs: number;
+    /** Optional backup OpenAI-compatible endpoint (DeepSeek) tried when the primary model fails. */
+    fallback?: ModelEndpoint | null;
   };
   seedPassword: string;
   seedAccounts: boolean;
@@ -186,6 +195,30 @@ export const FIREWORKS_DEFAULT_MODEL = "nexus";
  * FIREWORKS_MODEL / MODEL_BASE_URL) or explicitly MODEL_PROVIDER=fireworks.
  * With no provider/key the gateway stays deterministic (no external call).
  */
+export const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+/**
+ * Default DeepSeek chat model. Matches the model Vaultio's DeepSeek client uses
+ * (DEEPSEEK_CHAT_MODEL_ID, default "deepseek-flash"). Override with
+ * DEEPSEEK_MODEL / DEEPSEEK_CHAT_MODEL_ID (e.g. "deepseek-chat").
+ */
+export const DEEPSEEK_DEFAULT_MODEL = "deepseek-flash";
+
+/**
+ * Detect the optional DeepSeek fallback endpoint. It is only used when a
+ * primary model (Fireworks/Nexus) is configured and fails; with no
+ * DEEPSEEK_API_KEY there is no fallback and behavior is unchanged.
+ */
+export function detectModelFallback(env: NodeJS.ProcessEnv): ModelEndpoint | null {
+  const apiKey = env.DEEPSEEK_API_KEY?.trim() || null;
+  if (!apiKey) return null;
+  return {
+    provider: "deepseek",
+    apiKey,
+    baseUrl: (env.DEEPSEEK_BASE_URL?.trim() || DEEPSEEK_BASE_URL).replace(/\/+$/, ""),
+    name: env.DEEPSEEK_MODEL?.trim() || env.DEEPSEEK_CHAT_MODEL_ID?.trim() || DEEPSEEK_DEFAULT_MODEL,
+  };
+}
+
 export function detectModelProvider(env: NodeJS.ProcessEnv): {
   provider: string;
   apiKey: string | null;
@@ -240,6 +273,7 @@ export function loadConfig(overrides: Partial<XeeraConfig> = {}): XeeraConfig {
     model: overrides.model ?? {
       ...detectModelProvider(process.env),
       timeoutMs: intFromEnv("MODEL_TIMEOUT_MS", 20_000, 1000, 120_000),
+      fallback: detectModelFallback(process.env),
     },
     seedPassword: overrides.seedPassword ?? process.env.XEERA_SEED_PASSWORD ?? "xeera-local-dev",
     // Local development seed accounts are opt-in only. Tests set this explicitly.

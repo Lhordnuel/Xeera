@@ -1,4 +1,5 @@
 import type { XeeraConfig } from "../config";
+import { chatCompletionsUrl, chatRequestBody, modelEndpoints } from "./endpoints";
 
 export interface DiscoveryTurn {
   role: "user" | "assistant";
@@ -124,8 +125,9 @@ function sanitizeModelText(raw: string): string | null {
 
 /**
  * Generate the next discovery reply. Uses the configured OpenAI-compatible
- * model gateway (Fireworks) when available; any failure, missing config or
- * guardrail violation falls back to deterministic replies.
+ * model gateway (Fireworks/Nexus) first, then the optional DeepSeek fallback
+ * when the primary fails, errors, times out or trips a guardrail. Any missing
+ * config or failure across all endpoints falls back to deterministic replies.
  */
 export async function generateDiscoveryReply(args: {
   config: XeeraConfig;
@@ -141,8 +143,9 @@ export async function generateDiscoveryReply(args: {
     text: fallbackReply({ history, intent, userMessageCount, remaining, limit }),
     source: "fallback",
   });
-  const { provider, apiKey, baseUrl, name, timeoutMs } = config.model;
-  if (provider === "deterministic" || !apiKey || !baseUrl || !name) return fallback();
+  const endpoints = modelEndpoints(config.model);
+  if (endpoints.length === 0) return fallback();
+  const { timeoutMs } = config.model;
 
   const contextNote = [
     "",
@@ -161,27 +164,31 @@ export async function generateDiscoveryReply(args: {
     .filter((turn) => turn.content.trim().length > 0)
     .map((turn) => ({ role: turn.role, content: turn.content }));
 
-  try {
-    const fetchImpl = args.fetchImpl ?? fetch;
-    const response = await fetchImpl(`${baseUrl.replace(/\/+$/, "")}/chat/completions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-      signal: AbortSignal.timeout(timeoutMs),
-      body: JSON.stringify({
-        model: name,
-        temperature: 0.6,
-        max_tokens: 240,
-        messages: [{ role: "system", content: `${SYSTEM_PROMPT}\n${contextNote}` }, ...turns],
-      }),
-    });
-    if (!response.ok) return fallback();
-    const body = await response.json().catch(() => null);
-    const content = body?.choices?.[0]?.message?.content;
-    if (typeof content !== "string") return fallback();
-    const clean = sanitizeModelText(content);
-    if (!clean) return fallback();
-    return { text: clean, source: "model" };
-  } catch {
-    return fallback();
+  const fetchImpl = args.fetchImpl ?? fetch;
+  for (const endpoint of endpoints) {
+    try {
+      const response = await fetchImpl(chatCompletionsUrl(endpoint), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${endpoint.apiKey}` },
+        signal: AbortSignal.timeout(timeoutMs),
+        body: JSON.stringify(
+          chatRequestBody(endpoint, {
+            temperature: 0.6,
+            max_tokens: 240,
+            messages: [{ role: "system", content: `${SYSTEM_PROMPT}\n${contextNote}` }, ...turns],
+          }),
+        ),
+      });
+      if (!response.ok) continue;
+      const body = await response.json().catch(() => null);
+      const content = body?.choices?.[0]?.message?.content;
+      if (typeof content !== "string") continue;
+      const clean = sanitizeModelText(content);
+      if (!clean) continue;
+      return { text: clean, source: "model" };
+    } catch {
+      // Network error, timeout or abort: try the next endpoint (fallback).
+    }
   }
+  return fallback();
 }

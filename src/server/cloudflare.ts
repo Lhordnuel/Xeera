@@ -50,6 +50,15 @@ function workerConfig(env: WorkerEnv): Partial<XeeraConfig> {
   const publicUrl = (stringEnv(env, "XEERA_PUBLIC_URL") ?? "http://localhost:8787").replace(/\/+$/, "");
   const fireworksKey = stringEnv(env, "FIREWORKS_API_KEY");
   const modelProvider = stringEnv(env, "MODEL_PROVIDER") ?? (fireworksKey ? "fireworks" : null);
+  const deepseekKey = stringEnv(env, "DEEPSEEK_API_KEY");
+  const modelFallback = deepseekKey
+    ? {
+        provider: "deepseek",
+        apiKey: deepseekKey,
+        baseUrl: (stringEnv(env, "DEEPSEEK_BASE_URL") ?? "https://api.deepseek.com").replace(/\/+$/, ""),
+        name: stringEnv(env, "DEEPSEEK_MODEL") ?? stringEnv(env, "DEEPSEEK_CHAT_MODEL_ID") ?? "deepseek-flash",
+      }
+    : null;
   const model = modelProvider
     ? {
         provider: modelProvider,
@@ -57,6 +66,7 @@ function workerConfig(env: WorkerEnv): Partial<XeeraConfig> {
         baseUrl: stringEnv(env, "MODEL_BASE_URL") ?? (modelProvider === "fireworks" ? "https://api.fireworks.ai/inference/v1" : null),
         name: stringEnv(env, "MODEL_NAME") ?? stringEnv(env, "FIREWORKS_MODEL") ?? (modelProvider === "fireworks" ? "nexus" : null),
         timeoutMs: 20_000,
+        ...(modelFallback ? { fallback: modelFallback } : {}),
       }
     : undefined;
   return {

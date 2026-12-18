@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ReportSummary } from "../src/shared/domain";
-import { detectModelProvider, FIREWORKS_BASE_URL, FIREWORKS_DEFAULT_MODEL, type XeeraConfig } from "../src/server/config";
+import { DEEPSEEK_BASE_URL, DEEPSEEK_DEFAULT_MODEL, detectModelFallback, detectModelProvider, FIREWORKS_BASE_URL, FIREWORKS_DEFAULT_MODEL, type XeeraConfig } from "../src/server/config";
 import { generateNarrative } from "../src/server/model/narrative";
 
 function buildSummary(): ReportSummary {
@@ -264,5 +264,148 @@ describe("Fireworks AI model provider", () => {
     expect(result.fallback_reason).toBeNull();
     expect(result.narrative).toContain("Five applicants were reviewed");
     expect(result.model).toMatchObject({ provider: "fireworks", model: FIREWORKS_DEFAULT_MODEL });
+  });
+});
+
+describe("DeepSeek fallback when Nexus fails", () => {
+  const deepseekFallback = {
+    provider: "deepseek",
+    apiKey: "ds_test_key",
+    baseUrl: DEEPSEEK_BASE_URL,
+    name: DEEPSEEK_DEFAULT_MODEL,
+  };
+  const nexusConfig = () =>
+    configFor({
+      provider: "fireworks",
+      apiKey: "fw_test_key",
+      baseUrl: FIREWORKS_BASE_URL,
+      name: FIREWORKS_DEFAULT_MODEL,
+      fallback: deepseekFallback,
+    });
+
+  it("detects DeepSeek from DEEPSEEK_API_KEY with model and URL overrides", () => {
+    expect(detectModelFallback({})).toBeNull();
+    expect(detectModelFallback({ DEEPSEEK_CHAT_MODEL_ID: "deepseek-chat" })).toBeNull();
+    expect(detectModelFallback({ DEEPSEEK_API_KEY: "ds_test_key" })).toEqual({
+      provider: "deepseek",
+      apiKey: "ds_test_key",
+      baseUrl: "https://api.deepseek.com",
+      name: "deepseek-flash",
+    });
+    expect(
+      detectModelFallback({
+        DEEPSEEK_API_KEY: "ds_test_key",
+        DEEPSEEK_MODEL: "deepseek-chat",
+        DEEPSEEK_BASE_URL: "https://proxy.example/v1/",
+      }),
+    ).toEqual({
+      provider: "deepseek",
+      apiKey: "ds_test_key",
+      baseUrl: "https://proxy.example/v1",
+      name: "deepseek-chat",
+    });
+  });
+
+  it("uses DeepSeek for the narrative when Nexus errors, and records the provider that answered", async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const fetchImpl = (async (url: any, init: any) => {
+      calls.push({ url: String(url), init });
+      if (String(url).startsWith(FIREWORKS_BASE_URL)) return modelResponse({}, false, 503);
+      return modelResponse({ narrative: "DeepSeek wrote this summary from aggregate counts." });
+    }) as unknown as typeof fetch;
+    const result = await generateNarrative({
+      summary: buildSummary(),
+      config: nexusConfig(),
+      fallbackNarrative: "FALLBACK NARRATIVE",
+      fetchImpl,
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[0].url).toBe("https://api.fireworks.ai/inference/v1/chat/completions");
+    expect(JSON.parse(String(calls[0].init.body)).model).toBe("nexus");
+    expect(calls[1].url).toBe("https://api.deepseek.com/chat/completions");
+    expect((calls[1].init.headers as Record<string, string>).Authorization).toBe("Bearer ds_test_key");
+    expect(JSON.parse(String(calls[1].init.body))).toMatchObject({
+      model: "deepseek-flash",
+      thinking: { type: "disabled" },
+      response_format: { type: "json_object" },
+    });
+    expect(result).toMatchObject({
+      narrative: "DeepSeek wrote this summary from aggregate counts.",
+      model: { provider: "deepseek", model: "deepseek-flash", prompt_version: "xeera-narrative/1.0" },
+      fallback_reason: null,
+    });
+  });
+
+  it("tries DeepSeek when Nexus output is rejected, and applies the same guardrails to DeepSeek", async () => {
+    const fetchImpl = (async (url: any) => {
+      if (String(url).startsWith(FIREWORKS_BASE_URL)) {
+        return modelResponse({ narrative: "We should reject the weakest candidates and advance the top two." });
+      }
+      return modelResponse({ narrative: "Five applicants were reviewed; evidence labels are shown per requirement." });
+    }) as unknown as typeof fetch;
+    const rescued = await generateNarrative({
+      summary: buildSummary(),
+      config: nexusConfig(),
+      fallbackNarrative: "FALLBACK NARRATIVE",
+      fetchImpl,
+    });
+    expect(rescued.narrative).toContain("Five applicants were reviewed");
+    expect(rescued.model.provider).toBe("deepseek");
+    expect(rescued.fallback_reason).toBeNull();
+
+    const badFallback = (async (url: any) => {
+      if (String(url).startsWith(FIREWORKS_BASE_URL)) return modelResponse({}, false, 500);
+      return modelResponse({ narrative: "I recommend you hire candidate A and decline the rest." });
+    }) as unknown as typeof fetch;
+    const rejected = await generateNarrative({
+      summary: buildSummary(),
+      config: nexusConfig(),
+      fallbackNarrative: "FALLBACK NARRATIVE",
+      fetchImpl: badFallback,
+    });
+    expect(rejected.narrative).toBe("FALLBACK NARRATIVE");
+    expect(rejected.fallback_reason).toBe("decision_language");
+    expect(rejected.model.provider).toBe("deepseek");
+    expect(rejected.model.used_for).toContain("fallback: decision language");
+  });
+
+  it("uses the deterministic narrative when both Nexus and DeepSeek fail", async () => {
+    const calls: string[] = [];
+    const fetchImpl = (async (url: any) => {
+      calls.push(String(url));
+      if (String(url).startsWith(FIREWORKS_BASE_URL)) throw new TypeError("fetch failed");
+      return modelResponse({}, false, 503);
+    }) as unknown as typeof fetch;
+    const result = await generateNarrative({
+      summary: buildSummary(),
+      config: nexusConfig(),
+      fallbackNarrative: "FALLBACK NARRATIVE",
+      fetchImpl,
+    });
+    expect(calls).toEqual([
+      "https://api.fireworks.ai/inference/v1/chat/completions",
+      "https://api.deepseek.com/chat/completions",
+    ]);
+    expect(result.narrative).toBe("FALLBACK NARRATIVE");
+    expect(result.fallback_reason).toBe("provider_http_503");
+    expect(result.model).toMatchObject({ provider: "deepseek", model: "deepseek-flash" });
+    expect(result.model.used_for).toContain("fallback: provider error");
+  });
+
+  it("does not call DeepSeek when Nexus succeeds", async () => {
+    const calls: string[] = [];
+    const fetchImpl = (async (url: any) => {
+      calls.push(String(url));
+      return modelResponse({ narrative: "Nexus answered directly." });
+    }) as unknown as typeof fetch;
+    const result = await generateNarrative({
+      summary: buildSummary(),
+      config: nexusConfig(),
+      fallbackNarrative: "FALLBACK NARRATIVE",
+      fetchImpl,
+    });
+    expect(calls).toEqual(["https://api.fireworks.ai/inference/v1/chat/completions"]);
+    expect(result.model.provider).toBe("fireworks");
+    expect(result.narrative).toBe("Nexus answered directly.");
   });
 });

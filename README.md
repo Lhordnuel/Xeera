@@ -159,7 +159,8 @@ from the Worker's static assets (`dist/`), and Supabase Postgres as the database
   `XEERA_PUBLIC_URL`, and the Vaultio API/app URLs.
 - **Secrets** (set with `wrangler secret put <NAME> --name xeera` or the
   dashboard): `XEERA_MASTER_KEY` (64 hex / base64 32-byte key), `FIREWORKS_API_KEY`
-  (optional LLM gateway — see below), `RESEND_API_KEY` (password-reset emails;
+  (optional LLM gateway — see below), `DEEPSEEK_API_KEY` (optional fallback
+  model when Nexus fails), `RESEND_API_KEY` (password-reset emails;
   sender is `XEERA_EMAIL_FROM`, set in `wrangler.jsonc` to
   `Xeera <hello@update.vaultio.site>` on the verified Vaultio sending domain)
   and optionally `DATABASE_URL` (fallback if
@@ -167,14 +168,20 @@ from the Worker's static assets (`dist/`), and Supabase Postgres as the database
   `BRAVE_API_KEY` / `SERPER_API_KEY` / `FIRECRAWL_API_KEY` / `MONID_API_KEY`)
   and optional enrichment keys (`FIRECRAWL_API_KEY`, `HUNTER_API_KEY`,
   `MONID_API_KEY`, `SPROUTS_API_KEY`).
-- **LLM (Fireworks AI)**: the optional narrative gateway uses Fireworks'
-  OpenAI-compatible API (`MODEL_PROVIDER=fireworks`,
+- **LLM (Fireworks AI + DeepSeek fallback)**: the optional model gateway
+  (report narrative and discovery chat replies) uses Fireworks' OpenAI-compatible
+  API (`MODEL_PROVIDER=fireworks`,
   `MODEL_BASE_URL=https://api.fireworks.ai/inference/v1`, `MODEL_NAME=nexus` —
   the Nexus router, which Fireworks' Nexus plan grants by default; pin a
   specific `accounts/fireworks/models/...` ID if your plan allows it). It
   activates when `FIREWORKS_API_KEY` is set; without it (or on any
-  provider/schema/guard failure) the report narrative stays deterministic. The
-  model only writes the short aggregate-count narrative — labels, ranking,
+  provider/schema/guard failure) the report narrative stays deterministic.
+  When `DEEPSEEK_API_KEY` is also set, DeepSeek's OpenAI-compatible API
+  (`https://api.deepseek.com`, `deepseek-flash` by default; override with
+  `DEEPSEEK_MODEL` / `DEEPSEEK_BASE_URL`) is tried as a fallback whenever Nexus
+  fails, errors, times out or returns output rejected by the guardrails. If
+  both fail, the deterministic narrative/reply is used. Models only write the
+  short aggregate-count narrative and discovery chat text — labels, ranking,
   research claims and pitch content remain deterministic and evidence-checked.
 - **Migrations**: apply `migrations/0001_xeera_schema.sql` through
   `0007_xeera_signin_oauth.sql` to the Supabase database (e.g.
