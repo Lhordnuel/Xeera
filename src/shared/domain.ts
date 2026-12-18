@@ -905,6 +905,43 @@ export interface SolutionAngle {
   cautions: string[];
 }
 
+export interface CompanyFirmographics {
+  name: string | null;
+  domain: string | null;
+  industry: string | null;
+  employee_count: string | null;
+  founded_year: string | null;
+  headquarters: string | null;
+  description: string | null;
+  linkedin_url: string | null;
+  website: string | null;
+  sources: Array<{ provider: string; url: string | null; fetched_at: string }>;
+}
+
+export interface OutreachContact {
+  name: string | null;
+  role: string | null;
+  company: string | null;
+  email: string | null;
+  email_status: "found" | "verified" | "not_found";
+  email_confidence: number | null;
+  linkedin_url: string | null;
+  phone: string | null;
+  source: string;
+  source_url: string | null;
+  caveat: string;
+}
+
+export interface OutreachEnrichment {
+  generated_at: string;
+  company: CompanyFirmographics | null;
+  contacts: OutreachContact[];
+  providers_configured: string[];
+  providers_used: string[];
+  notices: string[];
+  disclosure: string;
+}
+
 export interface CompanyResearchReport {
   id: string;
   organization_id: string;
@@ -926,6 +963,8 @@ export interface CompanyResearchReport {
   solution_angle: SolutionAngle;
   citations: Citation[];
   sources: ResearchSource[];
+  /** Outreach enrichment (firmographics + suggested contacts) from configured providers. */
+  enrichment?: OutreachEnrichment | null;
   disclosure: string;
   model: { provider: string; model: string; used_for: string };
 }

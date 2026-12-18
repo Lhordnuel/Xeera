@@ -62,6 +62,15 @@ export interface XeeraConfig {
     /** Minimum hours between follow-up reminders to the same candidate. */
     followUpCooldownHours: number;
   };
+  /** Optional enrichment providers for company research + outreach contacts. */
+  enrichment: {
+    timeoutMs: number;
+    maxContacts: number;
+    firecrawl: { apiKey: string | null; baseUrl: string };
+    hunter: { apiKey: string | null; baseUrl: string };
+    monid: { apiKey: string | null; baseUrl: string };
+    sprouts: { apiKey: string | null; baseUrl: string };
+  };
   worker: {
     enabled: boolean;
     pollMs: number;
@@ -99,22 +108,68 @@ function intFromEnv(name: string, fallback: number, min = 1, max = 100_000): num
 
 function detectSearchProvider(env: NodeJS.ProcessEnv): { provider: string; apiKey: string | null; baseUrl: string | null } {
   const explicit = (env.XEERA_SEARCH_PROVIDER ?? "").trim().toLowerCase();
-  const provider = explicit || (env.TAVILY_API_KEY ? "tavily" : env.BRAVE_API_KEY ? "brave" : env.SERPER_API_KEY ? "serper" : "none");
+  const provider = explicit || (
+    env.TAVILY_API_KEY ? "tavily"
+      : env.BRAVE_API_KEY ? "brave"
+        : env.SERPER_API_KEY ? "serper"
+          : env.FIRECRAWL_API_KEY ? "firecrawl"
+            : env.MONID_API_KEY ? "monid"
+              : "none"
+  );
   const apiKey = provider === "tavily"
     ? env.XEERA_SEARCH_API_KEY ?? env.TAVILY_API_KEY ?? null
     : provider === "brave"
       ? env.XEERA_SEARCH_API_KEY ?? env.BRAVE_API_KEY ?? null
       : provider === "serper"
         ? env.XEERA_SEARCH_API_KEY ?? env.SERPER_API_KEY ?? null
-        : env.XEERA_SEARCH_API_KEY ?? null;
+        : provider === "firecrawl"
+          ? env.XEERA_SEARCH_API_KEY ?? env.FIRECRAWL_API_KEY ?? null
+          : provider === "monid"
+            ? env.XEERA_SEARCH_API_KEY ?? env.MONID_API_KEY ?? null
+            : env.XEERA_SEARCH_API_KEY ?? null;
   const defaultBase = provider === "tavily"
     ? "https://api.tavily.com"
     : provider === "brave"
       ? "https://api.search.brave.com"
       : provider === "serper"
         ? "https://google.serper.dev"
-        : null;
+        : provider === "firecrawl"
+          ? "https://api.firecrawl.dev"
+          : provider === "monid"
+            ? "https://api.monid.ai"
+            : null;
   return { provider, apiKey, baseUrl: env.XEERA_SEARCH_BASE_URL ?? defaultBase };
+}
+
+/**
+ * Optional enrichment providers (all keys optional; each adapter degrades to
+ * "not configured" without blocking the others):
+ *   Firecrawl   FIRECRAWL_API_KEY   search + scrape fallback for research pages
+ *   Hunter      HUNTER_API_KEY      domain search for public professional contacts
+ *   Sprout Data SPROUTS_API_KEY     company records (firmographics)
+ *   Monid.ai    MONID_API_KEY       free-tier gateway: web search/fetch + people/email enrichment
+ */
+export function detectEnrichment(env: NodeJS.ProcessEnv): XeeraConfig["enrichment"] {
+  return {
+    timeoutMs: intFromEnv("XEERA_ENRICHMENT_TIMEOUT_MS", 12_000, 1000, 60_000),
+    maxContacts: intFromEnv("XEERA_ENRICHMENT_MAX_CONTACTS", 5, 1, 20),
+    firecrawl: {
+      apiKey: env.FIRECRAWL_API_KEY?.trim() || env.XEERA_FIRECRAWL_API_KEY?.trim() || null,
+      baseUrl: (env.FIRECRAWL_BASE_URL ?? "https://api.firecrawl.dev").replace(/\/+$/, ""),
+    },
+    hunter: {
+      apiKey: env.HUNTER_API_KEY?.trim() || env.XEERA_HUNTER_API_KEY?.trim() || null,
+      baseUrl: (env.HUNTER_BASE_URL ?? "https://api.hunter.io/v2").replace(/\/+$/, ""),
+    },
+    monid: {
+      apiKey: env.MONID_API_KEY?.trim() || env.XEERA_MONID_API_KEY?.trim() || null,
+      baseUrl: (env.MONID_BASE_URL ?? "https://api.monid.ai").replace(/\/+$/, ""),
+    },
+    sprouts: {
+      apiKey: env.SPROUTS_API_KEY?.trim() || env.SPROUTS_DATA_API_KEY?.trim() || env.XEERA_SPROUTS_API_KEY?.trim() || null,
+      baseUrl: (env.SPROUTS_BASE_URL ?? "https://api.sproutsdata.ai").replace(/\/+$/, ""),
+    },
+  };
 }
 
 export const FIREWORKS_BASE_URL = "https://api.fireworks.ai/inference/v1";
@@ -208,6 +263,7 @@ export function loadConfig(overrides: Partial<XeeraConfig> = {}): XeeraConfig {
       followUpMaxPerCandidate: intFromEnv("XEERA_FOLLOW_UP_MAX", 2, 1, 10),
       followUpCooldownHours: intFromEnv("XEERA_FOLLOW_UP_COOLDOWN_HOURS", 20, 1, 720),
     },
+    enrichment: overrides.enrichment ?? detectEnrichment(process.env),
     worker: overrides.worker ?? {
       enabled: process.env.XEERA_WORKER_ENABLED !== "false",
       pollMs: intFromEnv("OUTBOX_POLL_MS", 400, 25, 60_000),

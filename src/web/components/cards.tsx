@@ -379,6 +379,51 @@ export function ResearchCardView({ card, actions }: { card: { type: "company_res
         </details>
       ))}
 
+      {report.enrichment ? (
+        <details className="card-block details">
+          <summary>
+            <h4>
+              Company profile &amp; suggested contacts
+              {report.enrichment.providers_used.length > 0 ? ` · via ${report.enrichment.providers_used.join(", ")}` : ""}
+            </h4>
+          </summary>
+          {report.enrichment.company ? (
+            <ul className="plain-list">
+              {report.enrichment.company.name ? <li><b>{report.enrichment.company.name}</b>{report.enrichment.company.domain ? ` · ${report.enrichment.company.domain}` : ""}</li> : null}
+              {report.enrichment.company.industry ? <li>Industry: {report.enrichment.company.industry}</li> : null}
+              {report.enrichment.company.employee_count ? <li>Employees: {report.enrichment.company.employee_count}</li> : null}
+              {report.enrichment.company.founded_year ? <li>Founded: {report.enrichment.company.founded_year}</li> : null}
+              {report.enrichment.company.headquarters ? <li>Headquarters: {report.enrichment.company.headquarters}</li> : null}
+              {report.enrichment.company.description ? <li>{report.enrichment.company.description}</li> : null}
+              {report.enrichment.company.sources.map((source, index) => (
+                <li key={index} className="muted small">
+                  Source: {source.provider}
+                  {source.url ? <> · <a href={source.url} target="_blank" rel="noreferrer">{source.url}</a></> : null} · fetched {formatWhen(source.fetched_at)}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {report.enrichment.contacts.length > 0 ? (
+            <ul className="claim-list">
+              {report.enrichment.contacts.map((contact, index) => (
+                <li key={index}>
+                  <span>
+                    <b>{contact.name ?? "Unnamed contact"}</b>
+                    {contact.role ? ` — ${contact.role}` : ""}
+                    {contact.company ? ` · ${contact.company}` : ""}
+                    {contact.email ? <> · {contact.email} <em>({contact.email_status}{contact.email_confidence !== null ? `, ${contact.email_confidence}%` : ""})</em></> : " · no email found"}
+                    {contact.linkedin_url ? <> · <a href={contact.linkedin_url} target="_blank" rel="noreferrer">profile</a></> : null}
+                    <div className="muted small">{contact.caveat}</div>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {report.enrichment.notices.map((notice, index) => <p key={index} className="muted small">{notice}</p>)}
+          <p className="muted small">{report.enrichment.disclosure}</p>
+        </details>
+      ) : null}
+
       {report.citations.length > 0 ? (
         <details className="card-block details">
           <summary><h4>Citations ({report.citations.length})</h4></summary>

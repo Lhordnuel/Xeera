@@ -11,6 +11,7 @@ import type {
 } from "../../shared/domain";
 import type { XeeraConfig } from "../config";
 import { newId, nowIso } from "../crypto";
+import { enrichCompanyResearch, pageFetchFallbacks } from "../research/enrichment";
 import { fetchPage, SearchProviderError, type SearchProvider } from "../research/provider";
 
 const REFERENCE_STOP_WORDS = new Set([
@@ -106,6 +107,10 @@ export interface BuildResearchInput {
   model?: { provider: string; model: string };
   /** Extra honest notices from the caller (e.g. listing-page fetch failures). */
   extraNotices?: string[];
+  /** Optional enrichment providers (Sprout Data, Hunter, Monid.ai, Firecrawl). */
+  enrichment?: XeeraConfig["enrichment"];
+  /** Optional fetch override for enrichment providers (tests); defaults to global fetch. */
+  enrichmentFetchImpl?: typeof fetch;
 }
 
 /**
@@ -230,6 +235,7 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
           timeoutMs: search.timeoutMs,
           maxChars: search.maxPageChars,
           fetchImpl: input.fetchImpl,
+          ...(input.enrichment ? pageFetchFallbacks(input.enrichment) : {}),
         });
         fetchedPages += 1;
         source.status = "fetched";
@@ -296,6 +302,24 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
     unknowns.push("Company size, funding, culture and team structure were not verified from fetched public pages.");
   }
   unknowns.push("Verify time-sensitive facts on the linked pages before relying on them.");
+
+  // --- 4b. Optional enrichment (firmographics + suggested public contacts)
+  let enrichment: CompanyResearchReport["enrichment"] = null;
+  if (input.enrichment) {
+    enrichment = await enrichCompanyResearch({
+      config: input.enrichment,
+      company: job.company,
+      jobUrl: job.url,
+      citations,
+      fetchImpl: input.enrichmentFetchImpl,
+    });
+    if (enrichment) {
+      for (const notice of enrichment.notices) notices.push(notice);
+      if (enrichment.contacts.length) {
+        unknowns.push("Suggested outreach contacts are public professional data or provider suggestions, not consent or a verified email guarantee. Confirm before contacting anyone.");
+      }
+    }
+  }
 
   // --- 5. Solution angle
   const basisSource = input.talentReport?.verified_skills ?? [];
@@ -384,6 +408,7 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
     solution_angle,
     citations,
     sources,
+    enrichment,
     disclosure: "Company research is compiled only from the job listing and fetched pages cited here. Quotes are verbatim excerpts; claims without a citation are not made. Xeera does not invent employer facts.",
     model: {
       provider: input.model?.provider ?? "deterministic",

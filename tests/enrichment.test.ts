@@ -1,0 +1,503 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, expect, it } from "vitest";
+import type { Citation, SearchResult, SourcedJob } from "../src/shared/domain";
+import type { XeeraConfig } from "../src/server/config";
+import { detectEnrichment } from "../src/server/config";
+import { deriveCompanyDomain, enrichCompanyResearch, pageFetchFallbacks } from "../src/server/research/enrichment";
+import { createSearchProvider, fetchPage, type SearchProvider } from "../src/server/research/provider";
+import { buildCompanyResearch } from "../src/server/talent/research";
+
+type EnrichmentConfig = XeeraConfig["enrichment"];
+
+let server: Server | null = null;
+
+afterEach(async () => {
+  if (server) {
+    await new Promise<void>((resolve) => server!.close(() => resolve()));
+    server = null;
+  }
+});
+
+function baseEnrichment(overrides: Partial<EnrichmentConfig> = {}): EnrichmentConfig {
+  return {
+    timeoutMs: 3000,
+    maxContacts: 5,
+    firecrawl: { apiKey: null, baseUrl: "https://api.firecrawl.dev" },
+    hunter: { apiKey: null, baseUrl: "https://api.hunter.io/v2" },
+    monid: { apiKey: null, baseUrl: "https://api.monid.ai" },
+    sprouts: { apiKey: null, baseUrl: "https://api.sproutsdata.ai" },
+    ...overrides,
+  };
+}
+
+function json(res: ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+async function readBody(req: IncomingMessage): Promise<any> {
+  let raw = "";
+  for await (const chunk of req) raw += String(chunk);
+  try {
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function listen(handler: (req: IncomingMessage, res: ServerResponse, body: any) => void | Promise<void>): Promise<string> {
+  server = createServer(async (req, res) => {
+    const body = req.method === "POST" ? await readBody(req) : null;
+    await handler(req, res, body);
+  });
+  await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", () => resolve()));
+  const address = server.address() as AddressInfo;
+  return `http://127.0.0.1:${address.port}`;
+}
+
+function makeJob(overrides: Partial<SourcedJob> = {}): SourcedJob {
+  return {
+    id: "job-1",
+    organization_id: "org-1",
+    source: "vaultio_match",
+    source_label: "Vaultio",
+    vaultio_job_id: "vj-1",
+    title: "Senior Account Executive",
+    company: "BrightSmile Software",
+    location: "London, UK",
+    url: "https://brightsmile.co.uk/careers/account-executive",
+    description: "BrightSmile Software is hiring a Senior Account Executive to sell practice-management software to dental clinics in the United Kingdom.",
+    snippet: null,
+    salary: null,
+    job_type: "Full-time",
+    required_skills: ["B2B Sales", "CRM"],
+    match_score: 80,
+    match_reasons: [],
+    confidence: "vaultio_recommended",
+    caveat: "Listed in Vaultio.",
+    posted_at: "2026-12-01T00:00:00.000Z",
+    retrieved_at: "2026-12-17T00:00:00.000Z",
+    listing_kind: "vaultio_job_listing",
+    ...overrides,
+  };
+}
+
+describe("enrichment configuration", () => {
+  it("detects configured providers from env and keeps every key optional", () => {
+    const none = detectEnrichment({});
+    expect(none.firecrawl.apiKey).toBeNull();
+    expect(none.hunter.apiKey).toBeNull();
+    expect(none.monid.apiKey).toBeNull();
+    expect(none.sprouts.apiKey).toBeNull();
+
+    const all = detectEnrichment({
+      FIRECRAWL_API_KEY: "fc-key",
+      HUNTER_API_KEY: "hunter-key",
+      MONID_API_KEY: "monid-key",
+      SPROUTS_API_KEY: "sprout-key",
+    });
+    expect(all.firecrawl.apiKey).toBe("fc-key");
+    expect(all.hunter.apiKey).toBe("hunter-key");
+    expect(all.monid.apiKey).toBe("monid-key");
+    expect(all.sprouts.apiKey).toBe("sprout-key");
+    expect(all.firecrawl.baseUrl).toBe("https://api.firecrawl.dev");
+    expect(all.sprouts.baseUrl).toBe("https://api.sproutsdata.ai");
+  });
+
+  it("selects firecrawl or monid as the web search provider when configured", () => {
+    const base = { apiKey: "k", baseUrl: null, timeoutMs: 1000, maxResults: 5, allowPrivateHosts: false, maxPageChars: 5000 };
+    expect(createSearchProvider({ ...base, provider: "firecrawl" })?.name).toBe("firecrawl");
+    expect(createSearchProvider({ ...base, provider: "monid" })?.name).toBe("monid");
+    expect(createSearchProvider({ ...base, provider: "firecrawl", apiKey: null })).toBeNull();
+  });
+
+  it("derives a company domain from the job URL or cited pages, skipping job boards", () => {
+    expect(deriveCompanyDomain({
+      company: "BrightSmile Software",
+      jobUrl: "https://jobs.lever.co/brightsmile/123",
+      citations: [{ id: "c1", url: "https://www.brightsmile.co.uk/about", title: "About", quote: "q", fetched_at: "2026-12-17T00:00:00.000Z", source_kind: "web_page" }],
+    })).toBe("brightsmile.co.uk");
+    expect(deriveCompanyDomain({
+      company: "BrightSmile Software",
+      jobUrl: "https://www.linkedin.com/jobs/view/123",
+      citations: [],
+    })).toBeNull();
+  });
+});
+
+describe("Firecrawl + Monid search and page fetch adapters", () => {
+  it("normalises Firecrawl search results and sends the bearer key", async () => {
+    const calls: Array<{ url: string; init: any }> = [];
+    const fakeFetch = (async (url: any, init: any) => {
+      calls.push({ url: String(url), init });
+      return new Response(JSON.stringify({
+        success: true,
+        data: {
+          web: [
+            { title: "BrightSmile About", url: "https://brightsmile.co.uk/about", description: "Practice-management software for dental clinics.", score: 0.9 },
+            { title: "Duplicate", url: "https://brightsmile.co.uk/about", description: "dup" },
+            { title: "Bad", url: "javascript:alert(1)", description: "x" },
+          ],
+        },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    const provider = createSearchProvider(
+      { apiKey: "fc-key", baseUrl: "https://firecrawl.test", provider: "firecrawl", timeoutMs: 1000, maxResults: 3, allowPrivateHosts: false, maxPageChars: 5000 },
+      fakeFetch,
+    )!;
+    const results = await provider.search("BrightSmile Software company");
+    expect(calls[0].url).toBe("https://firecrawl.test/v2/search");
+    expect(calls[0].init.headers.Authorization).toBe("Bearer fc-key");
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ title: "BrightSmile About", url: "https://brightsmile.co.uk/about" });
+  });
+
+  it("polls Monid run results and maps the free tinyfish search output", async () => {
+    const calls: string[] = [];
+    const fakeFetch = (async (url: any, init: any) => {
+      calls.push(`${init?.method ?? "GET"} ${String(url)}`);
+      if (String(url).endsWith("/v1/run")) {
+        expect(JSON.parse(init.body)).toMatchObject({ provider: "tinyfish", endpoint: "/free/search" });
+        return new Response(JSON.stringify({ runId: "run-1", status: "RUNNING" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        runId: "run-1",
+        status: "COMPLETED",
+        output: { results: [{ position: 1, title: "BrightSmile", url: "https://brightsmile.co.uk", snippet: "Dental practice software." }] },
+      }), { status: 200 });
+    }) as typeof fetch;
+    const provider = createSearchProvider(
+      { apiKey: "monid-key", baseUrl: "https://monid.test", provider: "monid", timeoutMs: 1000, maxResults: 3, allowPrivateHosts: false, maxPageChars: 5000 },
+      fakeFetch,
+    )!;
+    const results = await provider.search("BrightSmile Software");
+    expect(calls[0]).toBe("POST https://monid.test/v1/run");
+    expect(calls[1]).toBe("GET https://monid.test/v1/runs/run-1");
+    expect(results).toEqual([expect.objectContaining({ title: "BrightSmile", url: "https://brightsmile.co.uk/", snippet: "Dental practice software." })]);
+  });
+
+  it("falls back to Firecrawl scrape or Monid fetch when the direct page fetch fails", async () => {
+    const fakeFetch = (async (url: any) => {
+      const target = String(url);
+      if (target === "https://brightsmile.co.uk/about") return new Response("blocked", { status: 403 });
+      if (target.endsWith("/v2/scrape")) {
+        return new Response(JSON.stringify({
+          success: true,
+          data: {
+            markdown: "# About BrightSmile\n\nBrightSmile Software builds practice-management tools for dental clinics across the United Kingdom.",
+            metadata: { title: "About BrightSmile", sourceURL: "https://brightsmile.co.uk/about", statusCode: 200 },
+          },
+        }), { status: 200 });
+      }
+      if (target.endsWith("/v1/run")) {
+        return new Response(JSON.stringify({
+          runId: "fetch-1",
+          status: "COMPLETED",
+          output: { results: [{ url: "https://brightsmile.co.uk/about", final_url: "https://brightsmile.co.uk/about", title: "About BrightSmile", text: "BrightSmile Software builds practice-management tools for dental clinics across the United Kingdom and Ireland." }] },
+        }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const viaFirecrawl = await fetchPage("https://brightsmile.co.uk/about", {
+      allowPrivateHosts: false,
+      timeoutMs: 1000,
+      maxChars: 5000,
+      fetchImpl: fakeFetch,
+      firecrawl: { apiKey: "fc-key", baseUrl: "https://firecrawl.test", timeoutMs: 1000 },
+      monid: { apiKey: "monid-key", baseUrl: "https://monid.test", timeoutMs: 1000 },
+    });
+    expect(viaFirecrawl.provider).toBe("firecrawl");
+    expect(viaFirecrawl.title).toBe("About BrightSmile");
+    expect(viaFirecrawl.text).toContain("practice-management tools");
+
+    const viaMonid = await fetchPage("https://brightsmile.co.uk/about", {
+      allowPrivateHosts: false,
+      timeoutMs: 1000,
+      maxChars: 5000,
+      fetchImpl: fakeFetch,
+      firecrawl: null,
+      monid: { apiKey: "monid-key", baseUrl: "https://monid.test", timeoutMs: 1000 },
+    });
+    expect(viaMonid.provider).toBe("monid");
+    expect(viaMonid.text).toContain("and Ireland");
+  });
+
+  it("builds fetch fallbacks only for configured providers", () => {
+    expect(pageFetchFallbacks(baseEnrichment())).toEqual({ firecrawl: null, monid: null });
+    const configured = pageFetchFallbacks(baseEnrichment({
+      firecrawl: { apiKey: "fc", baseUrl: "https://firecrawl.test" },
+      monid: { apiKey: "m", baseUrl: "https://monid.test" },
+    }));
+    expect(configured.firecrawl?.apiKey).toBe("fc");
+    expect(configured.monid?.baseUrl).toBe("https://monid.test");
+  });
+});
+
+describe("company + outreach enrichment", () => {
+  it("returns null when no enrichment provider is configured", async () => {
+    const result = await enrichCompanyResearch({
+      config: baseEnrichment(),
+      company: "BrightSmile Software",
+      jobUrl: "https://brightsmile.co.uk/careers/1",
+      citations: [],
+    });
+    expect(result).toBeNull();
+  });
+
+  it("combines Sprout Data firmographics with Hunter suggested contacts and never invents data on provider failure", async () => {
+    const seen: Array<{ path: string; headers: IncomingMessage["headers"]; body: any }> = [];
+    let hunterFails = false;
+    const origin = await listen((req, res, body) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      seen.push({ path: url.pathname + url.search, headers: req.headers, body });
+      if (url.pathname === "/v1/entities/companies") {
+        expect(req.headers["x-api-key"]).toBe("sprout-key");
+        expect(body).toEqual({ by: "domain", ids: ["brightsmile.co.uk"] });
+        json(res, 200, {
+          results: [{
+            id: "brightsmile.co.uk",
+            found: true,
+            matches: [{
+              account_name: "BrightSmile Software Ltd",
+              domain: "brightsmile.co.uk",
+              industry: "Dental software",
+              employee_count: 40,
+              founded_year: 2018,
+              city: "London",
+              country: "United Kingdom",
+              short_description: "Practice-management software for dental clinics.",
+              linkedin_url: "https://www.linkedin.com/company/brightsmile-software",
+            }],
+          }],
+        });
+        return;
+      }
+      if (url.pathname === "/v2/domain-search") {
+        expect(url.searchParams.get("domain")).toBe("brightsmile.co.uk");
+        expect(url.searchParams.get("api_key")).toBe("hunter-key");
+        if (hunterFails) {
+          json(res, 500, { errors: [{ details: "down" }] });
+          return;
+        }
+        json(res, 200, {
+          data: {
+            organization: { name: "BrightSmile Software", domain: "brightsmile.co.uk", industry: "Dental software" },
+            emails: [
+              { value: "not-an-email", first_name: "Bad", last_name: "Row", position: "Talent", confidence: 99 },
+              { value: "bob@brightsmile.co.uk", first_name: "Bob", last_name: "Jones", position: "Chief Executive Officer", confidence: 70 },
+              { value: "jane@brightsmile.co.uk", first_name: "Jane", last_name: "Doe", position: "Head of Talent Acquisition", confidence: 92, linkedin: "https://www.linkedin.com/in/janedoe", sources: [{ uri: "https://brightsmile.co.uk/team" }] },
+            ],
+          },
+        });
+        return;
+      }
+      json(res, 404, { error: "not found" });
+    });
+
+    const config = baseEnrichment({
+      sprouts: { apiKey: "sprout-key", baseUrl: origin },
+      hunter: { apiKey: "hunter-key", baseUrl: `${origin}/v2` },
+    });
+    const result = await enrichCompanyResearch({
+      config,
+      company: "BrightSmile Software",
+      jobUrl: "https://brightsmile.co.uk/careers/account-executive",
+      citations: [],
+    })!;
+
+    expect(result).not.toBeNull();
+    expect(result!.providers_configured).toEqual(["sprouts", "hunter"]);
+    expect(result!.providers_used).toEqual(["sprouts", "hunter"]);
+    expect(result!.company).toMatchObject({
+      name: "BrightSmile Software Ltd",
+      domain: "brightsmile.co.uk",
+      industry: "Dental software",
+      employee_count: "40",
+      founded_year: "2018",
+      headquarters: "London, United Kingdom",
+      linkedin_url: "https://www.linkedin.com/company/brightsmile-software",
+    });
+    expect(result!.company!.sources.map((source) => source.provider)).toEqual(["sprouts", "hunter"]);
+    // Recruiting-relevant contacts are ranked first; invalid emails are dropped.
+    expect(result!.contacts.map((contact) => contact.email)).toEqual(["jane@brightsmile.co.uk", "bob@brightsmile.co.uk"]);
+    expect(result!.contacts[0]).toMatchObject({
+      name: "Jane Doe",
+      role: "Head of Talent Acquisition",
+      email_status: "found",
+      email_confidence: 92,
+      source: "hunter",
+      source_url: "https://brightsmile.co.uk/team",
+    });
+    expect(result!.contacts[0].caveat).toMatch(/never contacts anyone automatically/i);
+    expect(result!.disclosure).toMatch(/not verified consent/i);
+
+    // Hunter failure is reported as a notice, not a crash, and Sprout data survives.
+    hunterFails = true;
+    const degraded = await enrichCompanyResearch({
+      config,
+      company: "BrightSmile Software",
+      jobUrl: "https://brightsmile.co.uk/careers/account-executive",
+      citations: [],
+    });
+    expect(degraded!.company?.name).toBe("BrightSmile Software Ltd");
+    expect(degraded!.contacts).toEqual([]);
+    expect(degraded!.providers_used).toEqual(["sprouts"]);
+    expect(degraded!.notices.join(" ")).toMatch(/Hunter enrichment failed/i);
+  });
+
+  it("uses Monid free-tier people search + people enrichment when Hunter is not configured", async () => {
+    const runs: Array<{ provider: string; endpoint: string; input: any }> = [];
+    const origin = await listen((req, res, body) => {
+      if (req.url === "/v1/run" && req.method === "POST") {
+        expect(req.headers.authorization).toBe("Bearer monid-key");
+        runs.push({ provider: body.provider, endpoint: body.endpoint, input: body.input });
+        if (body.endpoint === "/free/people/search-by-description") {
+          json(res, 200, {
+            status: "COMPLETED",
+            output: {
+              people: [
+                { name: "Other Person", title: "Recruiter", company: "Unrelated Corp", linkedinUrl: "https://www.linkedin.com/in/other" },
+                { name: "Sarah Blacklock", title: "Talent Lead", company: "BrightSmile Software", location: "London", linkedinUrl: "https://www.linkedin.com/in/sarah-blacklock" },
+              ],
+            },
+          });
+          return;
+        }
+        if (body.endpoint === "/free/people/enrich") {
+          json(res, 200, {
+            status: "COMPLETED",
+            output: { email: "sarah@brightsmile.co.uk", verified: true, confidence: 88 },
+          });
+          return;
+        }
+        if (body.endpoint === "/free/linkedin/enrich") {
+          json(res, 200, {
+            status: "COMPLETED",
+            output: { name: "Sarah Blacklock", title: "Talent Lead", headline: "Talent Lead at BrightSmile Software" },
+          });
+          return;
+        }
+      }
+      json(res, 404, { error: "not found" });
+    });
+
+    const config = baseEnrichment({ monid: { apiKey: "monid-key", baseUrl: origin } });
+    const result = await enrichCompanyResearch({
+      config,
+      company: "BrightSmile Software",
+      jobUrl: "https://brightsmile.co.uk/careers/account-executive",
+      citations: [],
+    });
+    expect(result!.providers_configured).toEqual(["monid"]);
+    expect(result!.providers_used).toEqual(["monid"]);
+    expect(result!.contacts).toHaveLength(1);
+    expect(result!.contacts[0]).toMatchObject({
+      name: "Sarah Blacklock",
+      role: "Talent Lead",
+      company: "BrightSmile Software",
+      email: "sarah@brightsmile.co.uk",
+      email_status: "verified",
+      email_confidence: 88,
+      linkedin_url: "https://www.linkedin.com/in/sarah-blacklock",
+      source: "monid",
+    });
+    expect(runs.map((run) => run.endpoint)).toEqual(["/free/people/search-by-description", "/free/people/enrich"]);
+    expect(runs.every((run) => run.provider === "sft")).toBe(true);
+    expect(runs[1].input.body).toEqual({ firstName: "Sarah", lastName: "Blacklock", companyDomain: "brightsmile.co.uk" });
+  });
+
+  it("caps suggested contacts at XEERA_ENRICHMENT_MAX_CONTACTS", async () => {
+    const origin = await listen((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/v2/domain-search") {
+        json(res, 200, {
+          data: {
+            organization: { name: "BrightSmile Software", domain: "brightsmile.co.uk" },
+            emails: Array.from({ length: 8 }, (_, index) => ({
+              value: `person${index}@brightsmile.co.uk`,
+              first_name: "Person",
+              last_name: String(index),
+              position: index === 5 ? "Talent Partner" : "Engineer",
+              confidence: 50 + index,
+            })),
+          },
+        });
+        return;
+      }
+      json(res, 404, {});
+    });
+    const result = await enrichCompanyResearch({
+      config: baseEnrichment({ maxContacts: 3, hunter: { apiKey: "hunter-key", baseUrl: `${origin}/v2` } }),
+      company: "BrightSmile Software",
+      jobUrl: "https://brightsmile.co.uk/careers/1",
+      citations: [],
+    });
+    expect(result!.contacts).toHaveLength(3);
+    expect(result!.contacts[0].role).toBe("Talent Partner");
+  });
+});
+
+describe("company research integration", () => {
+  it("attaches enrichment to the report while keeping company claims citation-only", async () => {
+    const origin = await listen((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/v1/entities/companies") {
+        json(res, 200, {
+          results: [{ id: "brightsmile.co.uk", found: true, matches: [{ account_name: "BrightSmile Software", domain: "brightsmile.co.uk", employee_count: 40 }] }],
+        });
+        return;
+      }
+      json(res, 404, {});
+    });
+
+    const citation: Citation = {
+      id: "c1",
+      url: "https://brightsmile.co.uk/about",
+      title: "About BrightSmile",
+      quote: "BrightSmile Software builds practice-management tools for dental clinics across the United Kingdom.",
+      fetched_at: "2026-12-17T00:00:00.000Z",
+      source_kind: "web_page",
+    };
+    const provider: SearchProvider = {
+      name: "fake_search",
+      async search(): Promise<SearchResult[]> {
+        return [{ title: "About BrightSmile", url: "https://brightsmile.co.uk/about", snippet: "Dental practice software.", score: 0.9, published_at: null }];
+      },
+    };
+    const fakeFetch = (async () => new Response(
+      `<html><head><title>About BrightSmile</title></head><body><main><p>BrightSmile Software builds practice-management tools for dental clinics across the United Kingdom.</p></main></body></html>`,
+      { status: 200, headers: { "content-type": "text/html; charset=utf-8" } },
+    )) as typeof fetch;
+
+    const report = await buildCompanyResearch({
+      organizationId: "org-1",
+      job: makeJob(),
+      talentReport: null,
+      provider,
+      search: { provider: "fake", apiKey: "k", baseUrl: null, timeoutMs: 1000, maxResults: 3, allowPrivateHosts: false, maxPageChars: 5000 },
+      fetchImpl: fakeFetch,
+      enrichment: baseEnrichment({ sprouts: { apiKey: "sprout-key", baseUrl: origin } }),
+    });
+
+    expect(report.web_research_status).toBe("completed");
+    expect(report.citations).toEqual(expect.arrayContaining([
+      expect.objectContaining({ ...citation, id: expect.any(String), fetched_at: expect.any(String) }),
+    ]));
+    expect(report.enrichment).not.toBeNull();
+    expect(report.enrichment!.company).toMatchObject({ name: "BrightSmile Software", domain: "brightsmile.co.uk", employee_count: "40" });
+    expect(report.enrichment!.providers_used).toEqual(["sprouts"]);
+    expect(report.notices.join(" ")).not.toMatch(/Sprout Data enrichment failed/i);
+
+    const withoutEnrichment = await buildCompanyResearch({
+      organizationId: "org-1",
+      job: makeJob(),
+      talentReport: null,
+      provider,
+      search: { provider: "fake", apiKey: "k", baseUrl: null, timeoutMs: 1000, maxResults: 3, allowPrivateHosts: false, maxPageChars: 5000 },
+      fetchImpl: fakeFetch,
+    });
+    expect(withoutEnrichment.enrichment ?? null).toBeNull();
+  });
+});

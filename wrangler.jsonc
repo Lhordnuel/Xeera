@@ -4,8 +4,11 @@
   // Secrets (set with `wrangler secret put` or the dashboard):
   //   DATABASE_URL      Supabase Postgres connection string (session pooler, sslmode=require)
   //   XEERA_MASTER_KEY  32-byte key (64 hex or base64) encrypting stored Vaultio keys
-  // Optional vars: XEERA_SEARCH_PROVIDER + TAVILY_API_KEY/BRAVE_API_KEY/SERPER_API_KEY,
-  //                MODEL_PROVIDER + MODEL_API_KEY/MODEL_BASE_URL/MODEL_NAME.
+  // Optional vars: XEERA_SEARCH_PROVIDER + TAVILY_API_KEY/BRAVE_API_KEY/SERPER_API_KEY/
+  //                FIRECRAWL_API_KEY/MONID_API_KEY, MODEL_PROVIDER + MODEL_API_KEY/
+  //                MODEL_BASE_URL/MODEL_NAME.
+  // Optional enrichment secrets: FIRECRAWL_API_KEY, HUNTER_API_KEY, MONID_API_KEY,
+  //                SPROUTS_API_KEY (each is optional and fails soft).
   "name": "xeera",
   "main": "src/server/cloudflare.ts",
   "compatibility_date": "2025-09-01",

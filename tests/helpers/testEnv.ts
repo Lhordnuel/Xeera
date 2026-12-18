@@ -50,13 +50,14 @@ export interface TestEnv {
   cleanup(): Promise<void>;
 }
 
-export type TestConfigOverrides = Partial<Omit<XeeraConfig, "model" | "screening" | "worker" | "search" | "discovery" | "invitations">> & {
+export type TestConfigOverrides = Partial<Omit<XeeraConfig, "model" | "screening" | "worker" | "search" | "discovery" | "invitations" | "enrichment">> & {
   model?: Partial<XeeraConfig["model"]>;
   screening?: Partial<XeeraConfig["screening"]>;
   worker?: Partial<XeeraConfig["worker"]>;
   search?: Partial<XeeraConfig["search"]>;
   discovery?: Partial<XeeraConfig["discovery"]>;
   invitations?: Partial<XeeraConfig["invitations"]>;
+  enrichment?: Partial<XeeraConfig["enrichment"]>;
 };
 
 export async function createTestEnv(options: {
@@ -98,6 +99,14 @@ export async function createTestEnv(options: {
     screening: { maxApplicants: 100, batchSize: 8, maxPages: 40 },
     discovery: { messageLimit: 25, windowHours: 24, maxMessageChars: 2000 },
     invitations: { followUpMaxPerCandidate: 2, followUpCooldownHours: 20 },
+    enrichment: {
+      timeoutMs: 3000,
+      maxContacts: 5,
+      firecrawl: { apiKey: null, baseUrl: "https://api.firecrawl.dev" },
+      hunter: { apiKey: null, baseUrl: "https://api.hunter.io/v2" },
+      monid: { apiKey: null, baseUrl: "https://api.monid.ai" },
+      sprouts: { apiKey: null, baseUrl: "https://api.sproutsdata.ai" },
+    },
     worker: { enabled: false, pollMs: 25, maxAttempts: 5, baseBackoffMs: 10 },
     sessionTtlDays: 7,
   };
@@ -109,6 +118,7 @@ export async function createTestEnv(options: {
     screening: { ...defaults.screening, ...(overrides.screening ?? {}) },
     discovery: { ...defaults.discovery, ...(overrides.discovery ?? {}) },
     invitations: { ...defaults.invitations, ...(overrides.invitations ?? {}) },
+    enrichment: { ...defaults.enrichment, ...(overrides.enrichment ?? {}) },
     worker: { ...defaults.worker, ...(overrides.worker ?? {}) },
     search: { ...defaults.search, ...(overrides.search ?? {}) },
   };

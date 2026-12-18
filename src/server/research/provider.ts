@@ -162,6 +162,81 @@ export function createSearchProvider(search: SearchConfig, fetchImpl: typeof fet
     };
   }
 
+  if (provider === "firecrawl") {
+    const base = (search.baseUrl ?? "https://api.firecrawl.dev").replace(/\/+$/, "");
+    return {
+      name: "firecrawl",
+      async search(query, options) {
+        const data = await request(`${base}/v2/search`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+          body: JSON.stringify({
+            query,
+            limit: Math.min(10, Math.max(1, options?.maxResults ?? defaultMax)),
+            sources: ["web"],
+          }),
+        });
+        const payload = data?.data ?? data;
+        const rows = Array.isArray(payload?.web)
+          ? payload.web
+          : Array.isArray(payload)
+            ? payload
+            : Array.isArray(data?.results)
+              ? data.results
+              : [];
+        return dedupeResults(rows.slice(0, 10).map((row: any) => ({
+          title: textOf(row?.title, 300) || "Untitled result",
+          url: String(row?.url ?? ""),
+          snippet: textOf(row?.description ?? row?.snippet ?? row?.markdown, 800),
+          score: typeof row?.score === "number" ? row.score : null,
+          published_at: typeof row?.publishedDate === "string" ? row.publishedDate : typeof row?.published_date === "string" ? row.published_date : null,
+        })));
+      },
+    };
+  }
+
+  if (provider === "monid") {
+    // Monid.ai free-tier web search (tinyfish /free/search): $0/call, no balance spent.
+    const base = (search.baseUrl ?? "https://api.monid.ai").replace(/\/+$/, "");
+    const headers = { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}`, "X-Monid-Client": "xeera-research" };
+    return {
+      name: "monid",
+      async search(query, options) {
+        const run = await request(`${base}/v1/run`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ provider: "tinyfish", endpoint: "/free/search", input: { queryParams: { query } } }),
+        });
+        let output = run?.output;
+        if (!output && run?.runId) {
+          for (let attempt = 0; attempt < 12; attempt++) {
+            await new Promise((resolve) => setTimeout(resolve, 600));
+            const detail = await request(`${base}/v1/runs/${encodeURIComponent(run.runId)}`, {
+              method: "GET",
+              headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json", "X-Monid-Client": "xeera-research" },
+            });
+            if (detail?.status === "COMPLETED") {
+              output = detail.output;
+              break;
+            }
+            if (["FAILED", "BLOCKED", "STOPPED", "TIMED_OUT"].includes(detail?.status)) {
+              throw new SearchProviderError("search_failed", `Monid run ${detail.status}`);
+            }
+          }
+        }
+        if (!output) throw new SearchProviderError("search_failed", "Monid search did not finish in time");
+        const rows = Array.isArray(output?.results) ? output.results : [];
+        return dedupeResults(rows.slice(0, Math.max(1, Math.min(10, options?.maxResults ?? defaultMax))).map((row: any) => ({
+          title: textOf(row?.title, 300) || "Untitled result",
+          url: String(row?.url ?? ""),
+          snippet: textOf(row?.snippet ?? row?.description, 800),
+          score: typeof row?.position === "number" ? -row.position : null,
+          published_at: null,
+        })));
+      },
+    };
+  }
+
   // Unknown provider names fail closed (no search) rather than silently using
   // a different service than the operator configured.
   return null;
@@ -227,21 +302,24 @@ export function extractReadableText(raw: string, contentType = "text/html"): { t
   return { title, text };
 }
 
+export interface PageFetchFallback {
+  apiKey: string;
+  baseUrl: string;
+  timeoutMs: number;
+}
+
 export interface FetchPageOptions {
   allowPrivateHosts: boolean;
   timeoutMs: number;
   maxChars: number;
   fetchImpl?: typeof fetch;
+  /** Optional Firecrawl scrape fallback when the direct fetch fails or returns too little text. */
+  firecrawl?: PageFetchFallback | null;
+  /** Optional Monid.ai free-tier fetch fallback (tinyfish /free/fetch). */
+  monid?: PageFetchFallback | null;
 }
 
-export async function fetchPage(rawUrl: string, options: FetchPageOptions): Promise<FetchedPage> {
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const initial = cleanHttpUrl(rawUrl);
-  if (!initial) throw new SearchProviderError("invalid_url", "Only http(s) URLs can be fetched.");
-  const parsed = new URL(initial);
-  if (!options.allowPrivateHosts && isPrivateHost(parsed.hostname)) {
-    throw new SearchProviderError("blocked_host", "Refusing to fetch a private or local network address.");
-  }
+async function directFetchPage(initial: string, options: FetchPageOptions, fetchImpl: typeof fetch): Promise<FetchedPage> {
   let response: Response;
   try {
     response = await fetchImpl(initial, {
@@ -286,4 +364,133 @@ export async function fetchPage(rawUrl: string, options: FetchPageOptions): Prom
     http_status: response.status,
     provider: "xeera_fetch",
   };
+}
+
+async function firecrawlScrapePage(url: string, fallback: PageFetchFallback, maxChars: number, fetchImpl: typeof fetch): Promise<FetchedPage> {
+  let response: Response;
+  try {
+    response = await fetchImpl(`${fallback.baseUrl.replace(/\/+$/, "")}/v2/scrape`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${fallback.apiKey}` },
+      body: JSON.stringify({ url, formats: ["markdown"], onlyMainContent: true }),
+      signal: AbortSignal.timeout(fallback.timeoutMs),
+    });
+  } catch (error) {
+    throw new SearchProviderError("firecrawl_unreachable", error instanceof Error ? `Firecrawl request failed: ${error.message}` : "Firecrawl request failed");
+  }
+  const text = await response.text();
+  let parsed: any = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    parsed = null;
+  }
+  if (!response.ok || parsed?.success === false) {
+    throw new SearchProviderError(`firecrawl_http_${response.status}`, `Firecrawl returned HTTP ${response.status}`, response.status);
+  }
+  const data = parsed?.data ?? parsed;
+  const markdown = typeof data?.markdown === "string" ? data.markdown : typeof data?.content === "string" ? data.content : "";
+  const cleaned = markdown.replace(/\r\n?/g, "\n").trim();
+  if (cleaned.length < 40) throw new SearchProviderError("firecrawl_empty", "Firecrawl returned no usable page text");
+  const meta = data?.metadata ?? {};
+  const finalUrl = cleanHttpUrl(meta?.sourceURL ?? meta?.url ?? data?.url) ?? url;
+  const title = typeof meta?.title === "string" && meta.title.trim() ? meta.title.trim().slice(0, 300) : null;
+  return {
+    url,
+    final_url: finalUrl,
+    title,
+    text: cleaned.slice(0, maxChars),
+    fetched_at: new Date().toISOString(),
+    http_status: typeof meta?.statusCode === "number" ? meta.statusCode : 200,
+    provider: "firecrawl",
+  };
+}
+
+async function monidFetchPage(url: string, fallback: PageFetchFallback, maxChars: number, fetchImpl: typeof fetch): Promise<FetchedPage> {
+  const base = fallback.baseUrl.replace(/\/+$/, "");
+  const headers = { "Content-Type": "application/json", Authorization: `Bearer ${fallback.apiKey}`, "X-Monid-Client": "xeera-research" };
+  let run: any;
+  try {
+    const response = await fetchImpl(`${base}/v1/run`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ provider: "tinyfish", endpoint: "/free/fetch", input: { body: { urls: [url], format: "markdown" } } }),
+      signal: AbortSignal.timeout(fallback.timeoutMs),
+    });
+    if (!response.ok) throw new SearchProviderError(`monid_http_${response.status}`, `Monid returned HTTP ${response.status}`, response.status);
+    run = await response.json().catch(() => null);
+  } catch (error) {
+    if (error instanceof SearchProviderError) throw error;
+    throw new SearchProviderError("monid_unreachable", error instanceof Error ? `Monid request failed: ${error.message}` : "Monid request failed");
+  }
+  let output = run?.output;
+  if (!output && run?.runId) {
+    for (let attempt = 0; attempt < 12 && !output; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      try {
+        const detailResponse = await fetchImpl(`${base}/v1/runs/${encodeURIComponent(run.runId)}`, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${fallback.apiKey}`, Accept: "application/json", "X-Monid-Client": "xeera-research" },
+          signal: AbortSignal.timeout(fallback.timeoutMs),
+        });
+        const detail = await detailResponse.json().catch(() => null);
+        if (detail?.status === "COMPLETED") output = detail.output;
+        else if (["FAILED", "BLOCKED", "STOPPED", "TIMED_OUT"].includes(detail?.status)) break;
+      } catch {
+        // keep polling briefly
+      }
+    }
+  }
+  const result = Array.isArray(output?.results) ? output.results[0] : null;
+  const text = typeof result?.text === "string" ? result.text.trim() : "";
+  if (!text) throw new SearchProviderError("monid_empty", "Monid returned no usable page text");
+  const finalUrl = cleanHttpUrl(result?.final_url ?? result?.url) ?? url;
+  const title = typeof result?.title === "string" && result.title.trim() ? result.title.trim().slice(0, 300) : null;
+  return {
+    url,
+    final_url: finalUrl,
+    title,
+    text: text.slice(0, maxChars),
+    fetched_at: new Date().toISOString(),
+    http_status: 200,
+    provider: "monid",
+  };
+}
+
+export async function fetchPage(rawUrl: string, options: FetchPageOptions): Promise<FetchedPage> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const initial = cleanHttpUrl(rawUrl);
+  if (!initial) throw new SearchProviderError("invalid_url", "Only http(s) URLs can be fetched.");
+  const parsed = new URL(initial);
+  if (!options.allowPrivateHosts && isPrivateHost(parsed.hostname)) {
+    throw new SearchProviderError("blocked_host", "Refusing to fetch a private or local network address.");
+  }
+  let direct: FetchedPage | null = null;
+  let directError: unknown = null;
+  try {
+    direct = await directFetchPage(initial, options, fetchImpl);
+  } catch (error) {
+    directError = error;
+  }
+  if (direct && direct.text.replace(/\s+/g, " ").trim().length >= 160) return direct;
+  const fallbackErrors: string[] = [];
+  if (options.firecrawl?.apiKey) {
+    try {
+      return await firecrawlScrapePage(initial, options.firecrawl, options.maxChars, fetchImpl);
+    } catch (error) {
+      fallbackErrors.push(`firecrawl: ${error instanceof Error ? error.message : "failed"}`);
+    }
+  }
+  if (options.monid?.apiKey) {
+    try {
+      return await monidFetchPage(initial, options.monid, options.maxChars, fetchImpl);
+    } catch (error) {
+      fallbackErrors.push(`monid: ${error instanceof Error ? error.message : "failed"}`);
+    }
+  }
+  if (direct) return direct;
+  if (directError instanceof SearchProviderError && fallbackErrors.length) {
+    throw new SearchProviderError(directError.code, `${directError.message} (fallbacks failed: ${fallbackErrors.join("; ")})`, directError.status);
+  }
+  throw directError instanceof Error ? directError : new SearchProviderError("fetch_failed", "Page could not be fetched.");
 }

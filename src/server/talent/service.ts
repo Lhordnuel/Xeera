@@ -24,6 +24,7 @@ import { newId, nowIso } from "../crypto";
 import type { XeeraDb } from "../db";
 import { parseJson } from "../db";
 import { IntegrationError, IntegrationStore } from "../integrations/store";
+import { pageFetchFallbacks } from "../research/enrichment";
 import { createSearchProvider, type SearchProvider } from "../research/provider";
 import { fetchPage, SearchProviderError } from "../research/provider";
 import { VaultioApiError } from "../vaultio/client";
@@ -601,6 +602,7 @@ export class TalentService {
           allowPrivateHosts: this.config.search.allowPrivateHosts,
           timeoutMs: this.config.search.timeoutMs,
           maxChars: this.config.search.maxPageChars,
+          ...pageFetchFallbacks(this.config.enrichment),
         });
         const text = page.text.replace(/\s+/g, " ").trim();
         if (text.length >= 80) {
@@ -635,6 +637,7 @@ export class TalentService {
       search: this.config.search,
       model: { provider: this.config.model.provider, model: this.config.model.name ?? "deterministic" },
       extraNotices,
+      enrichment: this.config.enrichment,
     });
     await this.db.run(
       `INSERT INTO research_reports (id, organization_id, user_id, sourced_job_id, company, role_title, report, created_at)

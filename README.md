@@ -66,8 +66,14 @@ snapshots, its own workflow state, approvals and audit trail locally (SQLite).
    again. Workspaces are `company` or `talent`, and keys must match the workspace.
 3. **Talent flow** — intake → connect → verified report → job sourcing →
    company research → pitch draft → human approval → export. Web research uses a
-   pluggable provider (Tavily / Brave / Serper); with none configured, research
-   says so and stays limited to the job listing.
+   pluggable provider (Tavily / Brave / Serper / Firecrawl / Monid.ai); with
+   none configured, research says so and stays limited to the job listing.
+   Optional enrichment providers (Sprout Data firmographics, Hunter and
+   Monid.ai suggested public contacts, Firecrawl/Monid page-fetch fallbacks)
+   attach a company profile + suggested outreach contacts to the report. Every
+   key is optional and fails soft; suggested contacts are public professional
+   data or provider suggestions, never consent, and nothing is sent
+   automatically.
 4. **Recruiter flow** — “Screen the Appointment Sitter applicants.” Xeera matches
    the role, offers choices when ambiguous, or accepts a role chip; a durable
    mission pages through applicants, reads profiles and evidence, labels every
@@ -155,7 +161,9 @@ from the Worker's static assets (`dist/`), and Supabase Postgres as the database
   dashboard): `XEERA_MASTER_KEY` (64 hex / base64 32-byte key), `FIREWORKS_API_KEY`
   (optional LLM gateway — see below) and optionally `DATABASE_URL` (fallback if
   not using Hyperdrive), search-provider keys (`TAVILY_API_KEY` /
-  `BRAVE_API_KEY` / `SERPER_API_KEY`).
+  `BRAVE_API_KEY` / `SERPER_API_KEY` / `FIRECRAWL_API_KEY` / `MONID_API_KEY`)
+  and optional enrichment keys (`FIRECRAWL_API_KEY`, `HUNTER_API_KEY`,
+  `MONID_API_KEY`, `SPROUTS_API_KEY`).
 - **LLM (Fireworks AI)**: the optional narrative gateway uses Fireworks'
   OpenAI-compatible API (`MODEL_PROVIDER=fireworks`,
   `MODEL_BASE_URL=https://api.fireworks.ai/inference/v1`, `MODEL_NAME=nexus` —
@@ -219,7 +227,9 @@ src/
     missions/        durable screening orchestration + report builder
     approvals/       consent-gated approvals and verified invitation execution
     talent/          intake, verification report, job sourcing, cited research, pitch drafts
-    research/        pluggable search provider (Tavily/Brave/Serper) + safe page fetch
+    research/        pluggable search provider (Tavily/Brave/Serper/Firecrawl/Monid), safe page
+                 fetch with Firecrawl/Monid fallbacks, enrichment adapters (Sprout Data,
+                 Hunter, Monid.ai)
     schedules/       recurring prompts + next-run computation
     chat/            conversational orchestration for recruiter + talent flows
     worker/          outbox primitives + worker loop (also ticks schedules)

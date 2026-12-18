@@ -2489,30 +2489,49 @@ textarea.input { resize: vertical; min-height: 44px; }
   white-space: nowrap;
 }
 
-/* Hourglass — sand slowly slips from the top bulb to the bottom */
-.lp-hourglass { display: block; width: 96px; height: 96px; flex-shrink: 0; }
-.lp-hg-sand-top { animation: lp-hg-top 10s cubic-bezier(0.45, 0, 0.55, 1) infinite; }
-@keyframes lp-hg-top {
-  0% { transform: translateY(0); opacity: 1; }
-  86% { transform: translateY(40px); opacity: 1; }
-  100% { transform: translateY(40px); opacity: 0; }
+/* Hourglass — interactive canvas hourglass: click, drag sideways or press Enter to flip */
+.lp-hourglass {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 16px;
+  background: none;
+  color: var(--lp-ink-soft);
+  cursor: pointer;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
 }
-.lp-hg-sand-bottom { animation: lp-hg-bottom 10s cubic-bezier(0.45, 0, 0.55, 1) infinite; }
-@keyframes lp-hg-bottom {
-  0% { transform: translateY(38px); opacity: 0.9; }
-  86% { transform: translateY(0); opacity: 1; }
-  100% { transform: translateY(0); opacity: 0; }
+.lp-hourglass-canvas {
+  display: block;
+  width: 96px;
+  height: 96px;
+  transition: transform 0.25s cubic-bezier(0.22, 1, 0.36, 1);
 }
-.lp-hg-stream line { animation: lp-hg-stream 10s linear infinite; }
-@keyframes lp-hg-stream {
-  0% { opacity: 0; stroke-dashoffset: 0; }
-  6% { opacity: 1; }
-  82% { opacity: 1; stroke-dashoffset: -40; }
-  88%, 100% { opacity: 0; stroke-dashoffset: -44; }
+.lp-hourglass:hover .lp-hourglass-canvas { transform: scale(1.05); }
+.lp-hourglass:active .lp-hourglass-canvas { transform: scale(0.97); }
+.lp-hourglass:focus-visible { outline: 2px solid var(--lp-accent); outline-offset: 4px; }
+.lp-hourglass-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  line-height: 1;
+  color: var(--lp-ink-soft);
+  transition: color 0.2s ease;
 }
+.lp-hourglass:hover .lp-hourglass-hint,
+.lp-hourglass:focus-visible .lp-hourglass-hint { color: var(--lp-accent-ink); }
 
 @media (min-width: 430px) {
-  .lp-hourglass { width: 112px; height: 112px; }
+  .lp-hourglass-canvas { width: 112px; height: 112px; }
   .lp-calc-out { flex-direction: row; align-items: center; gap: 28px; }
 }
 @media (min-width: 640px) {
@@ -2522,7 +2541,7 @@ textarea.input { resize: vertical; min-height: 44px; }
   .lp-calc-out { border-top: 0; border-left: 1px solid var(--lp-line); padding-top: 0; padding-left: 40px; gap: 28px; }
   .lp-calc-foot { flex-direction: row; align-items: center; justify-content: space-between; }
   .lp-calc-chip { align-self: center; }
-  .lp-hourglass { width: 128px; height: 128px; }
+  .lp-hourglass-canvas { width: 128px; height: 128px; }
 }
 
 @media (max-width: 720px) {
@@ -2533,8 +2552,8 @@ textarea.input { resize: vertical; min-height: 44px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .lp-live-pill i, .lp-globe-hint svg, .lp-hg-sand-top, .lp-hg-sand-bottom, .lp-hg-stream line { animation: none !important; }
-  .lp-hg-sand-top { transform: translateY(22px); }
-  .lp-hg-sand-bottom { transform: translateY(18px); }
-  .lp-hg-stream line { opacity: 0.8; }
+  .lp-live-pill i, .lp-globe-hint svg { animation: none !important; }
+  .lp-hourglass-canvas { transition: none; }
+  .lp-hourglass:hover .lp-hourglass-canvas,
+  .lp-hourglass:active .lp-hourglass-canvas { transform: none; }
 }

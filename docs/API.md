@@ -173,7 +173,7 @@ Chat behaviour (talent, `talent` workspaces) — `mission` is always `null`:
 | `POST /api/talent/jobs/source` | Sources jobs: Vaultio recommendations → Vaultio cached external listings → optional web-search leads (`web_result_unverified`). 201. |
 | `GET /api/talent/jobs/:id` | One sourced job (refreshed with fetched listing text after research). |
 | `GET /api/talent/research` / `GET /api/talent/research/:id` | Stored company research reports. |
-| `POST /api/talent/research` | Body `{ sourced_job_id }` (or `job_id`). Fetches the listing page for web leads, runs the configured search provider, fetches up to four pages and builds a cited report + solution angle. 201. |
+| `POST /api/talent/research` | Body `{ sourced_job_id }` (or `job_id`). Fetches the listing page for web leads, runs the configured search provider, fetches up to four pages (direct fetch, then optional Firecrawl/Monid fallbacks) and builds a cited report + solution angle. When enrichment providers are configured (Sprout Data, Hunter, Monid.ai), the report also carries `enrichment`: `{ company (firmographics + sources), contacts[] (suggested public contacts with email status/confidence + caveat), providers_configured, providers_used, notices, disclosure }`. Suggested contacts are never consent and are never contacted automatically. 201. |
 | `GET /api/talent/pitches` / `GET /api/talent/pitches/:id` | Pitch drafts. |
 | `POST /api/talent/pitches` | Body `{ research_report_id?, sourced_job_id? }`; drafts a pitch from Vaultio-labelled evidence + cited research. 201. |
 | `PATCH /api/talent/pitches/:id` | Body `{ subject?, body? }`; the talent edits their draft (draft / changes_requested only; approved drafts are locked with `409 pitch_already_approved`). |

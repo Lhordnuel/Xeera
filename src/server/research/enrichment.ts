@@ -1,0 +1,496 @@
+import type {
+  Citation,
+  CompanyFirmographics,
+  OutreachContact,
+  OutreachEnrichment,
+} from "../../shared/domain";
+import type { XeeraConfig } from "../config";
+import { nowIso } from "../crypto";
+import type { PageFetchFallback } from "./provider";
+
+/**
+ * Optional enrichment providers used for company research + outreach drafting:
+ *
+ * - Sprout Data (SPROUTS_API_KEY) — company records / firmographics.
+ * - Hunter      (HUNTER_API_KEY)  — domain search for public professional contacts.
+ * - Monid.ai    (MONID_API_KEY)   — free-tier people search + LinkedIn/email enrichment.
+ * - Firecrawl   (FIRECRAWL_API_KEY) — search + scrape fallback (see provider.ts).
+ *
+ * Every adapter is optional and fails soft: a provider error becomes a notice,
+ * never a fabricated claim. Suggested contacts are public professional data,
+ * never consent, and Xeera never contacts anyone automatically.
+ */
+
+type FetchLike = typeof fetch;
+type EnrichmentConfig = XeeraConfig["enrichment"];
+
+const THIRD_PARTY_HOSTS = [
+  "linkedin.com", "indeed.com", "glassdoor.com", "greenhouse.io", "lever.co", "workable.com", "ashbyhq.com",
+  "wellfound.com", "remoteok.com", "weworkremotely.com", "ycombinator.com", "dice.com", "ziprecruiter.com",
+  "monster.com", "smartrecruiters.com", "workday.com", "myworkdayjobs.com", "recruiterbox.com", "bamboohr.com",
+  "teamtailor.com", "personio.com", "jobvite.com", "icims.com", "breezy.hr", "jobscore.com",
+  "twitter.com", "x.com", "facebook.com", "instagram.com", "youtube.com", "crunchbase.com", "wikipedia.org",
+  "github.com", "medium.com", "reddit.com",
+];
+
+function hostOf(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return null;
+  }
+}
+
+function isThirdPartyHost(host: string): boolean {
+  return THIRD_PARTY_HOSTS.some((domain) => host === domain || host.endsWith(`.${domain}`));
+}
+
+function normalizeName(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function slugOf(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function firstString(...values: unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  }
+  return null;
+}
+
+function compactRecord(value: unknown): Record<string, any> {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, any>) : {};
+}
+
+/** Best-effort company domain from the job URL or cited research pages. */
+export function deriveCompanyDomain(input: { company: string | null; jobUrl: string | null; citations: Citation[] }): string | null {
+  const hosts: string[] = [];
+  const push = (url: string | null | undefined) => {
+    const host = hostOf(url);
+    if (host && !isThirdPartyHost(host) && !hosts.includes(host)) hosts.push(host);
+  };
+  push(input.jobUrl);
+  for (const citation of input.citations) push(citation.url);
+  if (!hosts.length) return null;
+  const companySlug = input.company ? slugOf(input.company) : "";
+  if (companySlug.length >= 3) {
+    const prefix = companySlug.slice(0, Math.min(6, companySlug.length));
+    const match = hosts.find((host) => {
+      const label = slugOf(host.split(".")[0]);
+      return label.length >= 3 && (label.includes(prefix) || companySlug.includes(label.slice(0, Math.min(6, label.length))));
+    });
+    if (match) return match;
+  }
+  return hosts[0];
+}
+
+export function configuredEnrichmentProviders(config: EnrichmentConfig): string[] {
+  const providers: string[] = [];
+  if (config.sprouts.apiKey) providers.push("sprouts");
+  if (config.hunter.apiKey) providers.push("hunter");
+  if (config.monid.apiKey) providers.push("monid");
+  return providers;
+}
+
+export function pageFetchFallbacks(config: EnrichmentConfig): { firecrawl: PageFetchFallback | null; monid: PageFetchFallback | null } {
+  return {
+    firecrawl: config.firecrawl.apiKey
+      ? { apiKey: config.firecrawl.apiKey, baseUrl: config.firecrawl.baseUrl, timeoutMs: config.timeoutMs }
+      : null,
+    monid: config.monid.apiKey
+      ? { apiKey: config.monid.apiKey, baseUrl: config.monid.baseUrl, timeoutMs: config.timeoutMs }
+      : null,
+  };
+}
+
+function mapFirmographics(record: Record<string, any>, fallback: { name: string | null; domain: string | null }): CompanyFirmographics {
+  const r = compactRecord(record);
+  const city = firstString(r.city, r.locality);
+  const region = firstString(r.state, r.region);
+  const country = firstString(r.country);
+  const joinedHq = [city, region, country].filter(Boolean).join(", ");
+  const domain = firstString(r.domain, r.primary_domain, r.website_domain, fallback.domain);
+  return {
+    name: firstString(r.account_name, r.name, r.company_name, r.organization_name, r.legal_name, fallback.name),
+    domain,
+    industry: firstString(r.industry, Array.isArray(r.industries) ? r.industries[0] : null, r.sector, r.primary_industry),
+    employee_count: firstString(r.employee_count, r.employees, r.num_employees, r.headcount, r.employee_range, r.size, r.staff_count),
+    founded_year: firstString(r.founded_year, r.year_founded, r.founded, r.founding_year),
+    headquarters: firstString(r.headquarters, r.hq, r.location, joinedHq || null),
+    description: firstString(r.short_description, r.description, r.tagline, r.about, r.summary, r.overview),
+    linkedin_url: firstString(r.linkedin_url, r.li_url, r.linkedin, r.company_linkedin_url),
+    website: firstString(r.website, r.url, r.homepage, domain ? `https://${domain}` : null),
+    sources: [],
+  };
+}
+
+function mergeMissing(target: CompanyFirmographics, patch: Partial<CompanyFirmographics>): void {
+  const keys: Array<keyof CompanyFirmographics> = [
+    "name", "domain", "industry", "employee_count", "founded_year", "headquarters", "description", "linkedin_url", "website",
+  ];
+  for (const key of keys) {
+    const existing = target[key];
+    const incoming = patch[key];
+    if ((existing === null || existing === "") && typeof incoming === "string" && incoming.trim()) {
+      (target as any)[key] = incoming.trim();
+    }
+  }
+}
+
+function roleRelevance(role: string | null): number {
+  if (!role) return 0;
+  const lower = role.toLowerCase();
+  let score = 0;
+  for (const keyword of ["talent", "recruit", "hiring", "people", "human resources", "founder", "co-founder", "ceo", "chief", "head", "director", "manager", "vp", "vice president"]) {
+    if (lower.includes(keyword)) score += 2;
+  }
+  return score;
+}
+
+// ---------------------------------------------------------------------------
+// Sprout Data — company records / firmographics
+// ---------------------------------------------------------------------------
+
+async function sproutCompanyEnrichment(
+  config: EnrichmentConfig,
+  input: { company: string | null; domain: string | null },
+  fetchImpl: FetchLike,
+  notices: string[],
+  used: Set<string>,
+): Promise<CompanyFirmographics | null> {
+  const cfg = config.sprouts;
+  if (!cfg.apiKey) return null;
+  const base = cfg.baseUrl.replace(/\/+$/, "");
+  const headers = { "Content-Type": "application/json", "X-API-Key": cfg.apiKey };
+  const post = async (path: string, body: unknown): Promise<any> => {
+    const response = await fetchImpl(`${base}${path}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(config.timeoutMs),
+    });
+    if (!response.ok) throw new Error(`Sprout Data HTTP ${response.status}`);
+    return response.json();
+  };
+  try {
+    let record: Record<string, any> | null = null;
+    const lookupValue = input.domain ?? input.company;
+    if (lookupValue) {
+      const lookup = await post("/v1/entities/companies", { by: input.domain ? "domain" : "name", ids: [lookupValue] });
+      const results = Array.isArray(lookup?.results) ? lookup.results : [];
+      const matches = results.flatMap((entry: any) => (Array.isArray(entry?.matches) ? entry.matches : []));
+      const match = matches.find((item: any) => item && typeof item === "object");
+      if (match) record = compactRecord(match);
+    }
+    if (!record && input.company) {
+      const search = await post("/v1/search", { category: "company", query: input.company, limit: 3, mode: "fast" });
+      const rows = Array.isArray(search?.results) ? search.results : [];
+      const row = rows.find((item: any) => item && typeof item === "object");
+      if (row) record = compactRecord(row);
+    }
+    if (!record || Object.keys(record).length === 0) {
+      notices.push(`Sprout Data had no company record for ${input.company ?? input.domain ?? "this company"}.`);
+      return null;
+    }
+    used.add("sprouts");
+    const firmographics = mapFirmographics(record, { name: input.company, domain: input.domain });
+    firmographics.sources.push({
+      provider: "sprouts",
+      url: firmographics.website ?? (firmographics.domain ? `https://${firmographics.domain}` : "https://api.sproutsdata.ai"),
+      fetched_at: nowIso(),
+    });
+    return firmographics;
+  } catch (error) {
+    notices.push(`Sprout Data enrichment failed: ${error instanceof Error ? error.message : "request failed"}.`);
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Hunter — domain search for public professional contacts
+// ---------------------------------------------------------------------------
+
+async function hunterEnrichment(
+  config: EnrichmentConfig,
+  input: { company: string | null; domain: string | null },
+  fetchImpl: FetchLike,
+  notices: string[],
+  used: Set<string>,
+): Promise<{ firmographics: CompanyFirmographics | null; contacts: OutreachContact[] }> {
+  const cfg = config.hunter;
+  if (!cfg.apiKey) return { firmographics: null, contacts: [] };
+  if (!input.domain) {
+    notices.push("Hunter email search skipped: no company domain could be determined from the job or research pages.");
+    return { firmographics: null, contacts: [] };
+  }
+  const base = cfg.baseUrl.replace(/\/+$/, "");
+  try {
+    const url = new URL(`${base}/domain-search`);
+    url.searchParams.set("domain", input.domain);
+    url.searchParams.set("api_key", cfg.apiKey);
+    url.searchParams.set("limit", String(Math.min(100, Math.max(10, config.maxContacts * 4))));
+    const response = await fetchImpl(url.toString(), {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(config.timeoutMs),
+    });
+    if (!response.ok) throw new Error(`Hunter HTTP ${response.status}`);
+    const body = await response.json();
+    const data = compactRecord(body?.data);
+    used.add("hunter");
+
+    let firmographics: CompanyFirmographics | null = null;
+    const organization = compactRecord(data.organization);
+    if (Object.keys(organization).length) {
+      firmographics = mapFirmographics(
+        { ...organization, domain: organization.domain ?? input.domain, website: organization.website ?? `https://${input.domain}` },
+        { name: input.company, domain: input.domain },
+      );
+      firmographics.sources.push({ provider: "hunter", url: `https://hunter.io/search/${input.domain}`, fetched_at: nowIso() });
+    }
+
+    const rows = Array.isArray(data.emails) ? data.emails : [];
+    const contacts: OutreachContact[] = [];
+    for (const row of rows.slice(0, 100)) {
+      const email = firstString(row?.value);
+      if (!email || !/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(email)) continue;
+      const name = [firstString(row?.first_name), firstString(row?.last_name)].filter(Boolean).join(" ").trim() || null;
+      const rawConfidence = row?.confidence;
+      const confidence = typeof rawConfidence === "number"
+        ? rawConfidence
+        : typeof rawConfidence === "string" && Number.isFinite(Number(rawConfidence))
+          ? Number(rawConfidence)
+          : null;
+      const sources = Array.isArray(row?.sources) ? row.sources : [];
+      const sourceUrl = firstString(sources[0]?.uri, sources[0]?.url);
+      contacts.push({
+        name,
+        role: firstString(row?.position, row?.title),
+        company: firmographics?.name ?? input.company,
+        email,
+        email_status: "found",
+        email_confidence: confidence,
+        linkedin_url: firstString(row?.linkedin, row?.linkedin_url),
+        phone: firstString(row?.phone_number, row?.phone),
+        source: "hunter",
+        source_url: sourceUrl && /^https?:\/\//i.test(sourceUrl) ? sourceUrl : `https://hunter.io/search/${input.domain}`,
+        caveat: `Suggested public professional contact from Hunter${confidence !== null ? ` (${confidence}% confidence)` : ""}. Verify before sending — Xeera never contacts anyone automatically.`,
+      });
+    }
+    contacts.sort((a, b) => roleRelevance(b.role) - roleRelevance(a.role) || (b.email_confidence ?? 0) - (a.email_confidence ?? 0));
+    return { firmographics, contacts };
+  } catch (error) {
+    notices.push(`Hunter enrichment failed: ${error instanceof Error ? error.message : "request failed"}.`);
+    return { firmographics: null, contacts: [] };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Monid.ai — free-tier people search + LinkedIn/email enrichment
+// ---------------------------------------------------------------------------
+
+async function monidRun(
+  config: EnrichmentConfig,
+  provider: string,
+  endpoint: string,
+  input: Record<string, unknown>,
+  fetchImpl: FetchLike,
+): Promise<any> {
+  const cfg = config.monid;
+  if (!cfg.apiKey) throw new Error("Monid is not configured");
+  const base = cfg.baseUrl.replace(/\/+$/, "");
+  const headers = { "Content-Type": "application/json", Authorization: `Bearer ${cfg.apiKey}`, "X-Monid-Client": "xeera-research" };
+  const response = await fetchImpl(`${base}/v1/run`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ provider, endpoint, input }),
+    signal: AbortSignal.timeout(config.timeoutMs),
+  });
+  if (!response.ok) throw new Error(`Monid HTTP ${response.status}`);
+  const run = await response.json().catch(() => null);
+  let output = run?.output;
+  if (!output && run?.runId) {
+    for (let attempt = 0; attempt < 10 && !output; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const detailResponse = await fetchImpl(`${base}/v1/runs/${encodeURIComponent(run.runId)}`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${cfg.apiKey}`, Accept: "application/json", "X-Monid-Client": "xeera-research" },
+        signal: AbortSignal.timeout(config.timeoutMs),
+      });
+      const detail = await detailResponse.json().catch(() => null);
+      if (detail?.status === "COMPLETED") output = detail.output;
+      else if (["FAILED", "BLOCKED", "STOPPED", "TIMED_OUT"].includes(detail?.status)) throw new Error(`Monid run ${detail.status}`);
+    }
+  }
+  if (!output) throw new Error("Monid run did not finish");
+  return output;
+}
+
+async function monidEnrichment(
+  config: EnrichmentConfig,
+  input: { company: string | null; domain: string | null },
+  existing: OutreachContact[],
+  fetchImpl: FetchLike,
+  notices: string[],
+  used: Set<string>,
+): Promise<OutreachContact[]> {
+  const cfg = config.monid;
+  if (!cfg.apiKey) return existing;
+  const contacts = existing.map((contact) => ({ ...contact }));
+  const limit = config.maxContacts;
+
+  // 1) No contacts yet? Use Monid's free people search by description.
+  if (contacts.length === 0 && input.company) {
+    try {
+      const output = await monidRun(
+        config,
+        "sft",
+        "/free/people/search-by-description",
+        { body: { description: `talent acquisition, recruiting or hiring contacts at ${input.company}`, limit } },
+        fetchImpl,
+      );
+      const people = Array.isArray(output?.people) ? output.people : [];
+      const companyTokens = normalizeName(input.company).split(" ").filter((token) => token.length >= 3);
+      for (const person of people) {
+        const personCompany = firstString(person?.company);
+        if (personCompany && companyTokens.length && !companyTokens.some((token) => normalizeName(personCompany).includes(token))) continue;
+        const linkedin = firstString(person?.linkedinUrl, person?.linkedin_url);
+        contacts.push({
+          name: firstString(person?.name),
+          role: firstString(person?.title, person?.headline),
+          company: personCompany ?? input.company,
+          email: null,
+          email_status: "not_found",
+          email_confidence: null,
+          linkedin_url: linkedin,
+          phone: null,
+          source: "monid",
+          source_url: linkedin,
+          caveat: "Public professional profile suggested by Monid's free people search. No email found yet — verify before sending. Xeera never contacts anyone automatically.",
+        });
+        if (contacts.length >= limit) break;
+      }
+      if (contacts.length) used.add("monid");
+    } catch (error) {
+      notices.push(`Monid people search failed: ${error instanceof Error ? error.message : "request failed"}.`);
+    }
+  }
+
+  // 2) Fill missing work emails for named contacts (free people enrich).
+  let emailLookups = 0;
+  for (const contact of contacts) {
+    if (emailLookups >= 2) break;
+    if (contact.email || !contact.name || !input.domain) continue;
+    const parts = contact.name.split(/\s+/).filter(Boolean);
+    if (parts.length < 2) continue;
+    try {
+      const output = await monidRun(
+        config,
+        "sft",
+        "/free/people/enrich",
+        { body: { firstName: parts[0], lastName: parts.slice(1).join(" "), companyDomain: input.domain } },
+        fetchImpl,
+      );
+      const person = compactRecord(output?.person ?? output);
+      const email = firstString(output?.email, output?.workEmail, output?.work_email, person.email, person.work_email);
+      if (email && /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(email)) {
+        contact.email = email;
+        const verified = output?.verified === true || person.verified === true || output?.email_status === "verified";
+        contact.email_status = verified ? "verified" : "found";
+        const confidence = output?.confidence ?? person.confidence;
+        contact.email_confidence = typeof confidence === "number" ? confidence : null;
+        contact.caveat = `${contact.caveat} Work email suggested via Monid's free people enrichment — verify before sending.`;
+        used.add("monid");
+      }
+      emailLookups += 1;
+    } catch (error) {
+      notices.push(`Monid email enrichment skipped for ${contact.name}: ${error instanceof Error ? error.message : "request failed"}.`);
+      emailLookups += 1;
+    }
+  }
+
+  // 3) Fill missing profile details from a public LinkedIn URL (free LinkedIn enrich).
+  let profileLookups = 0;
+  for (const contact of contacts) {
+    if (profileLookups >= 2) break;
+    if (!contact.linkedin_url || !/linkedin\.com\//i.test(contact.linkedin_url)) continue;
+    if (contact.name && contact.role) continue;
+    try {
+      const output = await monidRun(config, "sft", "/free/linkedin/enrich", { body: { url: contact.linkedin_url } }, fetchImpl);
+      const profile = compactRecord(output?.profile ?? output);
+      const name = firstString(profile.name);
+      const role = firstString(profile.title, profile.headline);
+      if (name && !contact.name) contact.name = name;
+      if (role && !contact.role) contact.role = role;
+      contact.caveat = `${contact.caveat} Profile details enriched via Monid (free LinkedIn profile lookup).`;
+      used.add("monid");
+      profileLookups += 1;
+    } catch (error) {
+      notices.push(`Monid LinkedIn enrichment skipped for ${contact.name ?? "a contact"}: ${error instanceof Error ? error.message : "request failed"}.`);
+      profileLookups += 1;
+    }
+  }
+
+  return contacts.slice(0, limit);
+}
+
+/**
+ * Enrich company research with firmographics and suggested outreach contacts.
+ * Returns null when no enrichment provider is configured.
+ */
+export async function enrichCompanyResearch(input: {
+  config: EnrichmentConfig;
+  company: string | null;
+  jobUrl: string | null;
+  citations: Citation[];
+  fetchImpl?: FetchLike;
+}): Promise<OutreachEnrichment | null> {
+  const configured = configuredEnrichmentProviders(input.config);
+  if (!configured.length) return null;
+  const fetchImpl = input.fetchImpl ?? fetch;
+  const notices: string[] = [];
+  const used = new Set<string>();
+  const domain = deriveCompanyDomain({ company: input.company, jobUrl: input.jobUrl, citations: input.citations });
+
+  let firmographics = await sproutCompanyEnrichment(input.config, { company: input.company, domain }, fetchImpl, notices, used);
+  const hunter = await hunterEnrichment(input.config, { company: input.company, domain: firmographics?.domain ?? domain }, fetchImpl, notices, used);
+  if (hunter.firmographics) {
+    if (!firmographics) {
+      firmographics = hunter.firmographics;
+    } else {
+      mergeMissing(firmographics, hunter.firmographics);
+      firmographics.sources.push(...hunter.firmographics.sources);
+    }
+  }
+
+  let contacts = hunter.contacts.slice(0, input.config.maxContacts);
+  contacts = await monidEnrichment(
+    input.config,
+    { company: input.company, domain: firmographics?.domain ?? domain },
+    contacts,
+    fetchImpl,
+    notices,
+    used,
+  );
+
+  if (!firmographics && contacts.length === 0 && notices.length === 0) {
+    notices.push("Enrichment providers were configured but returned no company profile or contacts.");
+  }
+
+  return {
+    generated_at: nowIso(),
+    company: firmographics,
+    contacts: contacts.slice(0, input.config.maxContacts),
+    providers_configured: configured,
+    providers_used: [...used],
+    notices,
+    disclosure:
+      "Outreach enrichment is compiled from the configured providers listed here. Suggested contacts are public professional profiles or email-provider suggestions, not verified consent — confirm before contacting anyone. Xeera never contacts anyone automatically.",
+  };
+}

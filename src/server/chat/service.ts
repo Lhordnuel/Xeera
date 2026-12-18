@@ -1165,6 +1165,11 @@ export class ChatService {
       `Company research is ready for **${research.job.title}**${research.job.company ? ` at ${research.job.company}` : ""}.`,
       webLine,
       `${research.citations.length} citation(s) across ${research.sections.length} section(s). Every company claim is a verbatim quote with URL and fetch time; unknowns are listed honestly.`,
+      ...(research.enrichment
+        ? [research.enrichment.providers_used.length || research.enrichment.contacts.length
+            ? `Outreach enrichment via ${research.enrichment.providers_used.join(", ") || "configured providers"}: ${research.enrichment.contacts.length} suggested contact(s) and ${research.enrichment.company ? "a company profile" : "no company profile"}. Suggested contacts are public professional data, not consent — nothing is sent automatically.`
+            : "Enrichment providers were configured but returned no company profile or contacts."]
+        : []),
       `**Solution angle:** ${research.solution_angle.summary}`,
       "Next: I can draft your pitch using only your Vaultio-labelled evidence and these citations.",
     ].join("\n\n");
