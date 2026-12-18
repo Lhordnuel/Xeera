@@ -245,12 +245,16 @@ Findings are ordered by `review_priority DESC, candidate_name ASC`.
 Labels, rationale, ranking and next steps are always deterministic. If
 `MODEL_PROVIDER` is not `deterministic`, `src/server/model/narrative.ts` sends
 only aggregate counts, role title and required skills (never candidate text) to
-an OpenAI-compatible endpoint with a timeout. The reply must be JSON matching
-`{ narrative: string ≤ 1200 chars }`; it is checked against a decision-language
-guard that rejects recommendations, imperatives such as "shortlist" or
-"reject", and similar wording. Any error, schema failure or forbidden wording
-silently falls back to the deterministic narrative, and the report records
-which path was used.
+an OpenAI-compatible endpoint with a timeout, trying the configured primary
+(Fireworks/Nexus) first and the optional DeepSeek fallback second. The reply
+must be JSON matching `{ narrative: string ≤ 1200 chars }`; it is checked
+against a decision-language guard that rejects recommendations, imperatives
+such as "shortlist" or "reject", and similar wording. If every configured
+endpoint fails, errors, times out or returns rejected output, Xeera raises a
+`ModelUnavailableError` (HTTP 503 `model_unavailable`) and the mission retries
+— it never substitutes a scripted narrative. The report records which model
+path was used. `MODEL_PROVIDER=deterministic` is an explicit offline/test mode
+only.
 
 ## Approval and invitation flow
 

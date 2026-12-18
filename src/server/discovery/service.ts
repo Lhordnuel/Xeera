@@ -12,8 +12,10 @@ import {
   detectRole,
   generateDiscoveryReply,
   type DiscoveryIntent,
+  type DiscoveryReplyResult,
   type DiscoveryTurn,
 } from "../model/discovery";
+import { ModelUnavailableError } from "../model/endpoints";
 import { exchangeOAuthCode, VaultioApiError, VaultioSchemaError } from "../vaultio/client";
 
 export const DISCOVERY_COOKIE = "xeera_discovery";
@@ -312,6 +314,34 @@ export class DiscoveryService {
     if (role) intent.role = role;
     intent.updated_at = timestamp;
 
+    // Generate the reply before persisting the turn: if the model is
+    // unavailable nothing is stored, the allowance is not consumed, and the
+    // visitor can simply send the same message again.
+    const historyRows = await this.messagesFor(session.id);
+    const history: DiscoveryTurn[] = [
+      ...historyRows.map((row) => ({ role: row.role, content: row.content })),
+      { role: "user" as const, content },
+    ];
+    const userMessageCount = historyRows.filter((row) => row.role === "user").length + 1;
+    const remainingAfter = Math.max(0, before.remaining - 1);
+
+    let reply: DiscoveryReplyResult;
+    try {
+      reply = await generateDiscoveryReply({
+        config: this.config,
+        history,
+        intent,
+        userMessageCount,
+        remaining: remainingAfter,
+        limit: this.limit,
+      });
+    } catch (error) {
+      if (error instanceof ModelUnavailableError) {
+        throw new DiscoveryError("model_unavailable", error.message, 503);
+      }
+      throw error;
+    }
+
     await this.db.transaction(async () => {
       await this.db.run(
         `INSERT INTO discovery_messages (id, session_id, role, content, metadata, ip_hash, created_at) VALUES (?, ?, 'user', ?, ?, ?, ?)`,
@@ -323,6 +353,14 @@ export class DiscoveryService {
         timestamp,
       );
       await this.db.run(
+        `INSERT INTO discovery_messages (id, session_id, role, content, metadata, ip_hash, created_at) VALUES (?, ?, 'assistant', ?, ?, '', ?)`,
+        newId(),
+        session.id,
+        reply.text,
+        JSON.stringify({ source: reply.source }),
+        nowIso(),
+      );
+      await this.db.run(
         `UPDATE discovery_sessions SET intent = ?, ip_hash = ?, updated_at = ? WHERE id = ?`,
         JSON.stringify(intent),
         ipHash,
@@ -330,29 +368,6 @@ export class DiscoveryService {
         session.id,
       );
     });
-
-    const historyRows = await this.messagesFor(session.id);
-    const history: DiscoveryTurn[] = historyRows.map((row) => ({ role: row.role, content: row.content }));
-    const userMessageCount = historyRows.filter((row) => row.role === "user").length;
-    const afterInsert = await this.usage(session.device_hash, ipHash);
-
-    const reply = await generateDiscoveryReply({
-      config: this.config,
-      history,
-      intent,
-      userMessageCount,
-      remaining: afterInsert.remaining,
-      limit: this.limit,
-    });
-
-    await this.db.run(
-      `INSERT INTO discovery_messages (id, session_id, role, content, metadata, ip_hash, created_at) VALUES (?, ?, 'assistant', ?, ?, '', ?)`,
-      newId(),
-      session.id,
-      reply.text,
-      JSON.stringify({ source: reply.source }),
-      nowIso(),
-    );
 
     const updatedSession: DiscoverySessionRow = { ...session, intent: JSON.stringify(intent), ip_hash: ipHash, updated_at: timestamp };
     const finalUsage = await this.usage(session.device_hash, ipHash);

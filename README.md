@@ -33,7 +33,7 @@ snapshots, its own workflow state, approvals and audit trail locally (SQLite).
    visitors meet Xeera on a Vaultio-branded landing page starring her animated
    face (blinking, glancing, mood states) and a live "Message Xeera…" prompt;
    any prompt or CTA opens the discovery chat with Xeera (Fireworks-powered
-   conversation with a deterministic fallback; no Vaultio data, tools or side
+   conversation, with DeepSeek as a fallback; no Vaultio data, tools or side
    effects). Xeera's face is the avatar across the landing, discovery chat and
    workspace chat. The chat
    is limited to a rolling allowance (default 25 user messages per 24h, counted
@@ -168,21 +168,22 @@ from the Worker's static assets (`dist/`), and Supabase Postgres as the database
   `BRAVE_API_KEY` / `SERPER_API_KEY` / `FIRECRAWL_API_KEY` / `MONID_API_KEY`)
   and optional enrichment keys (`FIRECRAWL_API_KEY`, `HUNTER_API_KEY`,
   `MONID_API_KEY`, `SPROUTS_API_KEY`).
-- **LLM (Fireworks AI + DeepSeek fallback)**: the optional model gateway
-  (report narrative and discovery chat replies) uses Fireworks' OpenAI-compatible
-  API (`MODEL_PROVIDER=fireworks`,
+- **LLM (Fireworks AI + DeepSeek fallback)**: the model gateway
+  (report narrative, discovery chat and workspace chat replies) uses Fireworks'
+  OpenAI-compatible API (`MODEL_PROVIDER=fireworks`,
   `MODEL_BASE_URL=https://api.fireworks.ai/inference/v1`, `MODEL_NAME=nexus` —
   the Nexus router, which Fireworks' Nexus plan grants by default; pin a
   specific `accounts/fireworks/models/...` ID if your plan allows it). It
-  activates when `FIREWORKS_API_KEY` is set; without it (or on any
-  provider/schema/guard failure) the report narrative stays deterministic.
-  When `DEEPSEEK_API_KEY` is also set, DeepSeek's OpenAI-compatible API
-  (`https://api.deepseek.com`, `deepseek-flash` by default; override with
-  `DEEPSEEK_MODEL` / `DEEPSEEK_BASE_URL`) is tried as a fallback whenever Nexus
-  fails, errors, times out or returns output rejected by the guardrails. If
-  both fail, the deterministic narrative/reply is used. Models only write the
-  short aggregate-count narrative and discovery chat text — labels, ranking,
-  research claims and pitch content remain deterministic and evidence-checked.
+  activates when `FIREWORKS_API_KEY` is set. When `DEEPSEEK_API_KEY` is also
+  set, DeepSeek's OpenAI-compatible API (`https://api.deepseek.com`,
+  `deepseek-flash` by default; override with `DEEPSEEK_MODEL` /
+  `DEEPSEEK_BASE_URL`) is tried as a fallback whenever Nexus fails, errors,
+  times out or returns output rejected by the guardrails. If every configured
+  model fails, Xeera returns an honest, retryable `503 model_unavailable` —
+  it never substitutes a canned answer. `MODEL_PROVIDER=deterministic` is an
+  explicit offline/test mode only. Models only write chat text and the short
+  aggregate-count narrative — labels, ranking, research claims and pitch
+  content remain deterministic and evidence-checked.
 - **Migrations**: apply `migrations/0001_xeera_schema.sql` through
   `0007_xeera_signin_oauth.sql` to the Supabase database (e.g.
   `supabase db query --linked --file migrations/0001_xeera_schema.sql`).

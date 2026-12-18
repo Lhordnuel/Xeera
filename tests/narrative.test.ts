@@ -2,6 +2,17 @@ import { describe, expect, it, vi } from "vitest";
 import type { ReportSummary } from "../src/shared/domain";
 import { DEEPSEEK_BASE_URL, DEEPSEEK_DEFAULT_MODEL, detectModelFallback, detectModelProvider, FIREWORKS_BASE_URL, FIREWORKS_DEFAULT_MODEL, type XeeraConfig } from "../src/server/config";
 import { generateNarrative } from "../src/server/model/narrative";
+import { ModelUnavailableError } from "../src/server/model/endpoints";
+
+async function expectModelUnavailable(promise: Promise<unknown>): Promise<ModelUnavailableError> {
+  try {
+    await promise;
+  } catch (error) {
+    expect(error).toBeInstanceOf(ModelUnavailableError);
+    return error as ModelUnavailableError;
+  }
+  throw new Error("Expected ModelUnavailableError");
+}
 
 function buildSummary(): ReportSummary {
   return {
@@ -73,13 +84,16 @@ describe("optional narrative model gateway", () => {
     expect(result.fallback_reason).toBeNull();
     expect(fetchImpl).not.toHaveBeenCalled();
 
-    const missingKey = await generateNarrative({
-      summary: buildSummary(),
-      config: configFor({ apiKey: null }),
-      fallbackNarrative: "FALLBACK NARRATIVE",
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-    });
-    expect(missingKey.narrative).toBe("FALLBACK NARRATIVE");
+    // A configured provider with a missing key is an error, not a scripted narrative.
+    const missingKey = await expectModelUnavailable(
+      generateNarrative({
+        summary: buildSummary(),
+        config: configFor({ apiKey: null }),
+        fallbackNarrative: "FALLBACK NARRATIVE",
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+      }),
+    );
+    expect(missingKey.attempts).toEqual([]);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
@@ -127,47 +141,50 @@ describe("optional narrative model gateway", () => {
     expect((capturedInit?.headers as Record<string, string>).Authorization).toBe("Bearer test-model-key");
   });
 
-  it("falls back deterministically when the model returns extra fields or invalid JSON", async () => {
-    const extraField = await generateNarrative({
-      summary: buildSummary(),
-      config: configFor(),
-      fallbackNarrative: "FALLBACK NARRATIVE",
-      fetchImpl: (async () => modelResponse({
-        narrative: "A fine summary.",
-        labels: { proven: 99 },
-        ranking: ["candidate-1"],
-      })) as unknown as typeof fetch,
-    });
-    expect(extraField.narrative).toBe("FALLBACK NARRATIVE");
-    expect(extraField.fallback_reason).toBe("schema_rejected");
-    expect(extraField.model.used_for).toContain("fallback: schema rejected");
+  it("throws instead of returning a scripted narrative when the model returns extra fields or invalid JSON", async () => {
+    const extraField = await expectModelUnavailable(
+      generateNarrative({
+        summary: buildSummary(),
+        config: configFor(),
+        fallbackNarrative: "FALLBACK NARRATIVE",
+        fetchImpl: (async () => modelResponse({
+          narrative: "A fine summary.",
+          labels: { proven: 99 },
+          ranking: ["candidate-1"],
+        })) as unknown as typeof fetch,
+      }),
+    );
+    expect(extraField.attempts[0].reason).toBe("schema_rejected");
 
-    const nonJson = await generateNarrative({
-      summary: buildSummary(),
-      config: configFor(),
-      fallbackNarrative: "FALLBACK NARRATIVE",
-      fetchImpl: (async () => modelResponse("not-json-at-all")) as unknown as typeof fetch,
-    });
-    expect(nonJson.narrative).toBe("FALLBACK NARRATIVE");
-    expect(nonJson.fallback_reason).toBe("non_json_response");
+    const nonJson = await expectModelUnavailable(
+      generateNarrative({
+        summary: buildSummary(),
+        config: configFor(),
+        fallbackNarrative: "FALLBACK NARRATIVE",
+        fetchImpl: (async () => modelResponse("not-json-at-all")) as unknown as typeof fetch,
+      }),
+    );
+    expect(nonJson.attempts[0].reason).toBe("non_json_response");
 
-    const empty = await generateNarrative({
-      summary: buildSummary(),
-      config: configFor(),
-      fallbackNarrative: "FALLBACK NARRATIVE",
-      fetchImpl: (async () => modelResponse({ narrative: "   " })) as unknown as typeof fetch,
-    });
-    expect(empty.narrative).toBe("FALLBACK NARRATIVE");
-    expect(empty.fallback_reason).toBe("schema_rejected");
+    const empty = await expectModelUnavailable(
+      generateNarrative({
+        summary: buildSummary(),
+        config: configFor(),
+        fallbackNarrative: "FALLBACK NARRATIVE",
+        fetchImpl: (async () => modelResponse({ narrative: "   " })) as unknown as typeof fetch,
+      }),
+    );
+    expect(empty.attempts[0].reason).toBe("schema_rejected");
 
-    const tooLong = await generateNarrative({
-      summary: buildSummary(),
-      config: configFor(),
-      fallbackNarrative: "FALLBACK NARRATIVE",
-      fetchImpl: (async () => modelResponse({ narrative: "x".repeat(1201) })) as unknown as typeof fetch,
-    });
-    expect(tooLong.narrative).toBe("FALLBACK NARRATIVE");
-    expect(tooLong.fallback_reason).toBe("schema_rejected");
+    const tooLong = await expectModelUnavailable(
+      generateNarrative({
+        summary: buildSummary(),
+        config: configFor(),
+        fallbackNarrative: "FALLBACK NARRATIVE",
+        fetchImpl: (async () => modelResponse({ narrative: "x".repeat(1201) })) as unknown as typeof fetch,
+      }),
+    );
+    expect(tooLong.attempts[0].reason).toBe("schema_rejected");
   });
 
   it("rejects model narrative that recommends hiring/rejecting decisions or ranking people", async () => {
@@ -176,46 +193,48 @@ describe("optional narrative model gateway", () => {
       "I recommend you hire candidate A and decline the rest.",
       "Please shortlist the top ranked profiles.",
     ]) {
-      const result = await generateNarrative({
-        summary: buildSummary(),
-        config: configFor(),
-        fallbackNarrative: "FALLBACK NARRATIVE",
-        fetchImpl: (async () => modelResponse({ narrative: text })) as unknown as typeof fetch,
-      });
-      expect(result.narrative).toBe("FALLBACK NARRATIVE");
-      expect(result.fallback_reason).toBe("decision_language");
+      const error = await expectModelUnavailable(
+        generateNarrative({
+          summary: buildSummary(),
+          config: configFor(),
+          fallbackNarrative: "FALLBACK NARRATIVE",
+          fetchImpl: (async () => modelResponse({ narrative: text })) as unknown as typeof fetch,
+        }),
+      );
+      expect(error.attempts[0].reason).toBe("decision_language");
     }
   });
 
-  it("falls back on provider errors, empty responses and network failures", async () => {
-    const providerError = await generateNarrative({
-      summary: buildSummary(),
-      config: configFor(),
-      fallbackNarrative: "FALLBACK NARRATIVE",
-      fetchImpl: (async () => modelResponse({}, false, 503)) as unknown as typeof fetch,
-    });
-    expect(providerError.narrative).toBe("FALLBACK NARRATIVE");
-    expect(providerError.fallback_reason).toBe("provider_http_503");
+  it("throws on provider errors, empty responses and network failures (no deterministic narrative)", async () => {
+    const providerError = await expectModelUnavailable(
+      generateNarrative({
+        summary: buildSummary(),
+        config: configFor(),
+        fallbackNarrative: "FALLBACK NARRATIVE",
+        fetchImpl: (async () => modelResponse({}, false, 503)) as unknown as typeof fetch,
+      }),
+    );
+    expect(providerError.attempts[0].reason).toBe("provider_http_503");
 
-    const emptyResponse = await generateNarrative({
-      summary: buildSummary(),
-      config: configFor(),
-      fallbackNarrative: "FALLBACK NARRATIVE",
-      fetchImpl: (async () => ({ ok: true, status: 200, json: async () => ({}) } as unknown as Response)) as unknown as typeof fetch,
-    });
-    expect(emptyResponse.narrative).toBe("FALLBACK NARRATIVE");
-    expect(emptyResponse.fallback_reason).toBe("empty_response");
+    const emptyResponse = await expectModelUnavailable(
+      generateNarrative({
+        summary: buildSummary(),
+        config: configFor(),
+        fallbackNarrative: "FALLBACK NARRATIVE",
+        fetchImpl: (async () => ({ ok: true, status: 200, json: async () => ({}) } as unknown as Response)) as unknown as typeof fetch,
+      }),
+    );
+    expect(emptyResponse.attempts[0].reason).toBe("empty_response");
 
-    const network = await generateNarrative({
-      summary: buildSummary(),
-      config: configFor(),
-      fallbackNarrative: "FALLBACK NARRATIVE",
-      fetchImpl: (async () => { throw new TypeError("fetch failed"); }) as unknown as typeof fetch,
-    });
-    expect(network.narrative).toBe("FALLBACK NARRATIVE");
-    expect(network.fallback_reason).toBe("TypeError");
-    expect(network.model.provider).toBe("openai-compatible");
-    expect(network.model.used_for).toContain("fallback: request failed");
+    const network = await expectModelUnavailable(
+      generateNarrative({
+        summary: buildSummary(),
+        config: configFor(),
+        fallbackNarrative: "FALLBACK NARRATIVE",
+        fetchImpl: (async () => { throw new TypeError("fetch failed"); }) as unknown as typeof fetch,
+      }),
+    );
+    expect(network.attempts[0].reason).toBe("TypeError");
   });
 });
 
@@ -357,39 +376,45 @@ describe("DeepSeek fallback when Nexus fails", () => {
       if (String(url).startsWith(FIREWORKS_BASE_URL)) return modelResponse({}, false, 500);
       return modelResponse({ narrative: "I recommend you hire candidate A and decline the rest." });
     }) as unknown as typeof fetch;
-    const rejected = await generateNarrative({
-      summary: buildSummary(),
-      config: nexusConfig(),
-      fallbackNarrative: "FALLBACK NARRATIVE",
-      fetchImpl: badFallback,
-    });
-    expect(rejected.narrative).toBe("FALLBACK NARRATIVE");
-    expect(rejected.fallback_reason).toBe("decision_language");
-    expect(rejected.model.provider).toBe("deepseek");
-    expect(rejected.model.used_for).toContain("fallback: decision language");
+    const rejected = await expectModelUnavailable(
+      generateNarrative({
+        summary: buildSummary(),
+        config: nexusConfig(),
+        fallbackNarrative: "FALLBACK NARRATIVE",
+        fetchImpl: badFallback,
+      }),
+    );
+    expect(rejected.attempts).toEqual([
+      { provider: "fireworks", model: FIREWORKS_DEFAULT_MODEL, reason: "provider_http_500" },
+      { provider: "deepseek", model: DEEPSEEK_DEFAULT_MODEL, reason: "decision_language" },
+    ]);
   });
 
-  it("uses the deterministic narrative when both Nexus and DeepSeek fail", async () => {
+  it("throws ModelUnavailableError (never a scripted narrative) when both Nexus and DeepSeek fail", async () => {
     const calls: string[] = [];
     const fetchImpl = (async (url: any) => {
       calls.push(String(url));
       if (String(url).startsWith(FIREWORKS_BASE_URL)) throw new TypeError("fetch failed");
       return modelResponse({}, false, 503);
     }) as unknown as typeof fetch;
-    const result = await generateNarrative({
-      summary: buildSummary(),
-      config: nexusConfig(),
-      fallbackNarrative: "FALLBACK NARRATIVE",
-      fetchImpl,
-    });
+    const error = await expectModelUnavailable(
+      generateNarrative({
+        summary: buildSummary(),
+        config: nexusConfig(),
+        fallbackNarrative: "FALLBACK NARRATIVE",
+        fetchImpl,
+      }),
+    );
     expect(calls).toEqual([
       "https://api.fireworks.ai/inference/v1/chat/completions",
       "https://api.deepseek.com/chat/completions",
     ]);
-    expect(result.narrative).toBe("FALLBACK NARRATIVE");
-    expect(result.fallback_reason).toBe("provider_http_503");
-    expect(result.model).toMatchObject({ provider: "deepseek", model: "deepseek-flash" });
-    expect(result.model.used_for).toContain("fallback: provider error");
+    expect(error.code).toBe("model_unavailable");
+    expect(error.status).toBe(503);
+    expect(error.attempts).toEqual([
+      { provider: "fireworks", model: FIREWORKS_DEFAULT_MODEL, reason: "TypeError" },
+      { provider: "deepseek", model: DEEPSEEK_DEFAULT_MODEL, reason: "provider_http_503" },
+    ]);
   });
 
   it("does not call DeepSeek when Nexus succeeds", async () => {

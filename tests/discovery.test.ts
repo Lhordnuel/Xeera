@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { generateDiscoveryReply } from "../src/server/model/discovery";
+import { ModelUnavailableError } from "../src/server/model/endpoints";
 import { loadConfig } from "../src/server/config";
 import { createTestEnv, TEST_PASSWORD, type TestEnv } from "./helpers/testEnv";
 
@@ -473,38 +474,48 @@ describe("discovery model gateway", () => {
     ]);
   });
 
-  it("rejects replies that claim Vaultio access or actions, and falls back on errors", async () => {
+  it("rejects replies that claim Vaultio access or actions, and throws instead of a scripted reply on model failure", async () => {
     const claim = (async () =>
       new Response(JSON.stringify({ choices: [{ message: { content: "I've connected your Vaultio account and pulled your verified evidence." } }] }), {
         status: 200,
         headers: { "content-type": "application/json" },
       })) as typeof fetch;
-    const rejected = await generateDiscoveryReply({
-      config,
-      history: [{ role: "user", content: "Find me a job" }],
-      intent: { audience: "talent" },
-      userMessageCount: 2,
-      remaining: 23,
-      limit: 25,
-      fetchImpl: claim,
-    });
-    expect(rejected.source).toBe("fallback");
-    expect(rejected.text).not.toMatch(/connected your Vaultio/i);
-    expect(rejected.text).toMatch(/connect/i);
+    let rejected: ModelUnavailableError | null = null;
+    try {
+      await generateDiscoveryReply({
+        config,
+        history: [{ role: "user", content: "Find me a job" }],
+        intent: { audience: "talent" },
+        userMessageCount: 2,
+        remaining: 23,
+        limit: 25,
+        fetchImpl: claim,
+      });
+    } catch (error) {
+      rejected = error as ModelUnavailableError;
+    }
+    expect(rejected).toBeInstanceOf(ModelUnavailableError);
+    expect(rejected!.attempts[0].reason).toBe("guardrail_rejected");
 
     const broken = (async () => { throw new Error("network down"); }) as typeof fetch;
-    const failed = await generateDiscoveryReply({
-      config,
-      history: [{ role: "user", content: "I'm hiring for a designer" }],
-      intent: { audience: "hiring" },
-      userMessageCount: 1,
-      remaining: 24,
-      limit: 25,
-      fetchImpl: broken,
-    });
-    expect(failed.source).toBe("fallback");
-    expect(failed.text).toMatch(/Vaultio/i);
+    let failed: ModelUnavailableError | null = null;
+    try {
+      await generateDiscoveryReply({
+        config,
+        history: [{ role: "user", content: "I'm hiring for a designer" }],
+        intent: { audience: "hiring" },
+        userMessageCount: 1,
+        remaining: 24,
+        limit: 25,
+        fetchImpl: broken,
+      });
+    } catch (error) {
+      failed = error as ModelUnavailableError;
+    }
+    expect(failed).toBeInstanceOf(ModelUnavailableError);
+    expect(failed!.attempts[0].reason).toBe("Error");
 
+    // Explicit offline/test mode (no model configured at all) keeps the scripted reply.
     const deterministic = await generateDiscoveryReply({
       config: { ...config, model: { provider: "deterministic", apiKey: null, baseUrl: null, name: null, timeoutMs: 1000 } },
       history: [{ role: "user", content: "What can you do?" }],
@@ -579,18 +590,23 @@ describe("discovery model gateway", () => {
     expect(guardedCalls).toHaveLength(2);
     expect(rescued).toEqual({ text: "Happy to help — are you looking for your next role or hiring?", source: "model" });
 
-    // When both models fail, the deterministic reply is used.
+    // When both models fail, an honest ModelUnavailableError is thrown — never a scripted reply.
     const allBroken = (async () => { throw new Error("network down"); }) as typeof fetch;
-    const failed = await generateDiscoveryReply({
-      config: fallbackConfig,
-      history: [{ role: "user", content: "I'm hiring for a designer" }],
-      intent: { audience: "hiring" },
-      userMessageCount: 1,
-      remaining: 24,
-      limit: 25,
-      fetchImpl: allBroken,
-    });
-    expect(failed.source).toBe("fallback");
-    expect(failed.text).toMatch(/Vaultio/i);
+    let failed: ModelUnavailableError | null = null;
+    try {
+      await generateDiscoveryReply({
+        config: fallbackConfig,
+        history: [{ role: "user", content: "I'm hiring for a designer" }],
+        intent: { audience: "hiring" },
+        userMessageCount: 1,
+        remaining: 24,
+        limit: 25,
+        fetchImpl: allBroken,
+      });
+    } catch (error) {
+      failed = error as ModelUnavailableError;
+    }
+    expect(failed).toBeInstanceOf(ModelUnavailableError);
+    expect(failed!.attempts.map((attempt) => attempt.provider)).toEqual(["fireworks", "deepseek"]);
   });
 });

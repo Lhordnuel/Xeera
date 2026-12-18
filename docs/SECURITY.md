@@ -198,7 +198,9 @@ summaries) is treated as untrusted data.
   required skills only — never candidate text. Its output is schema-validated
   (≤1200 chars) and must pass a decision-language guard rejecting
   recommendations/imperatives ("shortlist", "reject", "hire", "please …", etc.).
-  Any violation falls back to the deterministic narrative.
+  If every configured model fails, errors or violates the guard, the request
+  fails with a retryable 503 (`model_unavailable`) — no scripted narrative is
+  substituted.
 - Report and chat text repeatedly state that Xeera does not make hiring
   decisions, does not reject candidates and that missing evidence is not proof
   of inability.

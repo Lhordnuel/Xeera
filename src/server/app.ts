@@ -27,6 +27,7 @@ import { parseJson } from "./db";
 import { DISCOVERY_COOKIE_MAX_AGE_SECONDS, DISCOVERY_COOKIE, DiscoveryError } from "./discovery/service";
 import { IntegrationError } from "./integrations/store";
 import { MissionError } from "./missions/service";
+import { ModelUnavailableError } from "./model/endpoints";
 import { AUTH_RATE_LIMIT, CHAT_RATE_LIMIT, DISCOVERY_BURST_RATE_LIMIT, MemoryRateLimiter, OAUTH_RATE_LIMIT } from "./rateLimit";
 import { ScheduleError } from "./schedules/service";
 import { TalentError } from "./talent/service";
@@ -69,6 +70,11 @@ function errorPayload(error: unknown): { status: number; body: { error: { code: 
     return { status: error.status, body: { error: { code: error.code, message: error.message, ...(error.details !== undefined ? { details: error.details } : {}) } } };
   }
   if (error instanceof ChatError) return { status: error.status, body: { error: { code: error.code, message: error.message } } };
+  if (error instanceof ModelUnavailableError) {
+    // Safety net: a route that let the model error escape still gets an honest,
+    // retryable 503 instead of a generic failure or a scripted reply.
+    return { status: error.status, body: { error: { code: error.code, message: error.message } } };
+  }
   if (error instanceof DiscoveryError) {
     return {
       status: error.status,

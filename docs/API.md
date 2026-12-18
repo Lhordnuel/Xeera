@@ -46,7 +46,7 @@ effects.
 | Method & path | Purpose |
 | --- | --- |
 | `GET /api/discovery/session` | Get or create the device's discovery session; returns `{ messages, remaining, limit, window_hours, limit_reached, resets_at, connect: { show, reason } }` |
-| `POST /api/discovery/messages` | Body `{ content, client_message_id? }`; stores the message, replies via Fireworks (deterministic fallback + claim guard), returns the updated session view |
+| `POST /api/discovery/messages` | Body `{ content, client_message_id? }`; replies via Fireworks (DeepSeek fallback + claim guard) before storing the turn, returns the updated session view |
 | `POST /api/discovery/oauth/start` | Creates a one-time discovery OAuth state; returns `{ authorize_url, signup_url, signin_url, expires_at }`. `signup_url` opens Vaultio signup with the consent URL as `redirect` |
 
 The OAuth callback recognises discovery states: it exchanges the code, reads
@@ -354,6 +354,7 @@ integration`), `actor_id`, `actor_name`, `action`, `target_type`, `target_id`,
 `research_required` / `job_required` / `integration_*` / `missing_scope` /
 `account_type_mismatch` / `report_not_ready` / `invalid_credentials` (409),
 `consent_required` (422), `insufficient_scopes` (422), `internal_error` (500),
+`model_unavailable` (503 — every configured model failed; retry),
 `provider_schema` (502), `vaultio_<code>` (502/503 — upstream failures, with
 `details.provider_status` and `details.provider_request_id`).
 

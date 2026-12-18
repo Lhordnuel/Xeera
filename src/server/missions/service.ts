@@ -17,6 +17,7 @@ import { IntegrationError, IntegrationStore } from "../integrations/store";
 import { PolicyError } from "../agent/policy";
 import { ToolExecutor } from "../agent/executor";
 import { buildNarrative, evaluateScreening, type EvaluatorOutput } from "../screening/evaluator";
+import { ModelUnavailableError } from "../model/endpoints";
 import { generateNarrative } from "../model/narrative";
 import { VaultioApiError, VaultioSchemaError } from "../vaultio/client";
 import { enqueueEvent } from "../worker/outbox";
@@ -738,6 +739,13 @@ export class MissionService {
   }
 
   private classify(error: unknown): FailureClassification {
+    if (error instanceof ModelUnavailableError) {
+      return {
+        kind: "retry",
+        code: "model_unavailable",
+        message: "Xeera's AI was temporarily unavailable while writing the report summary. The mission will retry automatically.",
+      };
+    }
     if (error instanceof IntegrationError) {
       return {
         kind: "blocked",
