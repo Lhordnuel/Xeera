@@ -141,8 +141,8 @@ export function ConnectCardView({ card, actions }: { card: ConnectVaultioCard; a
           <p className="connect-title">{card.connected ? "Vaultio is connected" : needsReconnect ? "Reconnect your Vaultio account" : `Connect your Vaultio ${card.account_type === "talent" ? "talent account" : "organisation"}`}</p>
           <p className="muted small">
             {card.account_type === "talent"
-              ? "Read-only access to your own profile, verified evidence and job matches. You approve it in Vaultio."
-              : "Read access to roles, applicants, candidate profiles and verified evidence. You approve it in Vaultio."}
+              ? "Read-only access to your own profile, verified evidence and job matches. You approve it in Vaultio and come straight back here."
+              : "Read access to roles, applicants, candidate profiles and verified evidence. You approve it in Vaultio and come straight back here."}
           </p>
         </div>
         <div className="connect-actions">

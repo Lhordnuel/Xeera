@@ -112,6 +112,7 @@ export function ChatView({
   const [error, setError] = useState<string | null>(null);
   const [listening, setListening] = useState(false);
   const [voiceHint, setVoiceHint] = useState(false);
+  const [connecting, setConnecting] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -269,9 +270,12 @@ export function ChatView({
   }, [conversationId, sending, refreshTalent]);
 
   async function handleConnect() {
+    if (connecting) return;
+    setConnecting(true);
     try {
-      await startVaultioOAuth();
+      await startVaultioOAuth("chat");
     } catch (err) {
+      setConnecting(false);
       onToast("bad", errorMessage(err));
       onOpenSettings();
     }
@@ -478,7 +482,7 @@ export function ChatView({
                   <div className="welcome-chips">
                     {session.account_type === "talent" ? (
                       <>
-                        {talentView?.step === "connect" ? <button type="button" className="chip" onClick={() => void handleConnect()}>Connect Vaultio</button> : null}
+                        {talentView?.step === "connect" ? <button type="button" className="chip" disabled={connecting} onClick={() => void handleConnect()}>{connecting ? "Opening Vaultio…" : "Connect Vaultio"}</button> : null}
                         {talentView?.step === "jobs" ? <button type="button" className="chip" onClick={() => void send({ content: "Find jobs", action: "source_jobs" })}>Find jobs</button> : null}
                         {talentView?.step === "research" ? <button type="button" className="chip" onClick={() => void send({ content: "Find jobs", action: "source_jobs" })}>Find jobs</button> : null}
                         {talentView?.step === "pitch" ? <button type="button" className="chip" onClick={() => void send({ content: "Draft my pitch", action: "draft_pitch" })}>Draft my pitch</button> : null}
@@ -569,9 +573,15 @@ export function ChatView({
         <div className="composer-inner">
           {!connected ? (
             <div className="connect-banner">
-              <span>{needsReconnect ? "Your Vaultio connection needs attention." : "Vaultio isn't connected yet."}</span>
+              <span>
+                {needsReconnect
+                  ? "Your Vaultio connection needs attention — reconnect to keep going."
+                  : "Connect Vaultio so Xeera can read your verified data. You approve read-only access in Vaultio and come right back."}
+              </span>
               <div className="connect-banner-actions">
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => void handleConnect()}>{needsReconnect ? "Reconnect" : "Connect Vaultio"}</button>
+                <button type="button" className="btn btn-primary btn-sm" disabled={connecting} onClick={() => void handleConnect()}>
+                  {connecting ? "Opening Vaultio…" : needsReconnect ? "Reconnect Vaultio" : "Connect Vaultio"}
+                </button>
                 <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenSettings}>Use a key</button>
               </div>
             </div>

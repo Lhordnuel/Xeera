@@ -26,9 +26,9 @@ cleared. Workspaces have an `account_type` of `company` or `talent`.
 
 Public endpoints (no session): `GET /api/health`, `POST /api/auth/login`,
 `POST /api/auth/register`, `POST /api/auth/forgot-password`,
-`POST /api/auth/reset-password`, the anonymous discovery endpoints
-(`GET /api/discovery/session`, `POST /api/discovery/messages`,
-`POST /api/discovery/oauth/start`) and
+`POST /api/auth/reset-password`, `POST /api/auth/vaultio/start`, the anonymous
+discovery endpoints (`GET /api/discovery/session`,
+`POST /api/discovery/messages`, `POST /api/discovery/oauth/start`) and
 `GET /api/integrations/vaultio/oauth/callback` (protected by one-time
 server-side OAuth state + PKCE, not a cookie).
 
@@ -55,7 +55,20 @@ Xeera user + workspace, links Vaultio, imports the discovery messages as the
 first conversation (followed by a handoff message), revokes the discovery
 state and signs the user in by setting `xeera_session`, redirecting to
 `/?vaultio=connected&onboarding=1`. Errors redirect to `/?vaultio=error&reason=...`
-without creating an account.
+without creating an account, and the discovery cookie + conversation are kept
+so the visitor can retry without losing their chat.
+
+### Sign in with Vaultio
+
+The sign-in screen's primary action is **Continue with Vaultio**:
+`POST /api/auth/vaultio/start` (public) creates a one-time state in
+`signin_oauth_states` and returns `{ authorize_url, signup_url, signin_url,
+expires_at }`. The shared OAuth callback recognises sign-in states, exchanges
+the code, provisions or matches the Xeera user + workspace by Vaultio account
+or email, connects Vaultio, sets `xeera_session` and redirects to
+`/?vaultio=connected&signin=1`. Unlike discovery onboarding, no discovery
+session is created and no conversation is imported. Errors redirect to
+`/?vaultio=error&reason=...&flow=signin` without creating a session.
 
 Every response carries `X-Content-Type-Options`, `Referrer-Policy`,
 `X-Frame-Options` and a strict `Content-Security-Policy`. Auth endpoints are
@@ -68,6 +81,8 @@ returns `429 rate_limited` with `Retry-After`.
 | `GET /api/health` | `{ ok: true, service: "xeera", version }` |
 | `POST /api/auth/login` | Body `{ email, password, organization_id? }`; sets cookie; returns session payload |
 | `POST /api/auth/register` | Body `{ email, password, display_name, account_type: "company" \| "talent", company_name? (required for company) }`; creates the user + personal workspace; 201 with session payload |
+| `POST /api/auth/vaultio/start` | Public. Starts "Continue with Vaultio" sign-in; returns `{ authorize_url, signup_url, signin_url, expires_at }`. |
+| `POST /api/auth/forgot-password` | Body `{ email }`. Always returns the generic message plus `email_configured` (whether Resend is configured); in dev/`XEERA_EXPOSE_RESET_LINK` also returns `reset_url`. |
 | `POST /api/auth/logout` | Deletes session row and cookie; `{ ok: true }` |
 | `GET /api/session` | `{ user, organization, account_type, memberships[] }` |
 | `POST /api/session/organization` | Body `{ organization_id }`; verifies live membership; returns updated session payload |
@@ -89,7 +104,7 @@ the requested workspace), `403 no_organization`, `409 email_taken`.
 | `GET /api/integrations/vaultio` | Connection view or `null`: provider, `account_type` (`company \| talent`), status, external account, base URL, scopes, key fingerprint, last verified/error. Never returns the key. |
 | `POST /api/integrations/vaultio/connect` | Body `{ api_key, base_url? }`. Validates format/URL, calls `/me` live, checks the key's account type matches the workspace and that all required scopes are granted, encrypts and stores. Returns the view. |
 | `POST /api/integrations/vaultio/oauth/start` | Begins Connect Vaultio. Creates a one-time state row (hashed state + encrypted PKCE verifier) and returns `{ authorize_url, state, expires_at, redirect_uri, account_type, scopes }`. |
-| `GET /api/integrations/vaultio/oauth/callback` | Public. Validates one-time state, exchanges `code` at Vaultio `/oauth/token` with the PKCE verifier, verifies the issued key via `/me`, stores it, then `302` redirects to `<XEERA_PUBLIC_URL>/?vaultio=connected&account_type=…` or `/?vaultio=error&reason=<code>`. |
+| `GET /api/integrations/vaultio/oauth/callback` | Public. Handles discovery onboarding states, sign-in states, then signed-in integration states (in that order). Validates the one-time state, exchanges `code` at Vaultio `/oauth/token` with the PKCE verifier, verifies the issued key via `/me`, stores it, then `302` redirects to `<XEERA_PUBLIC_URL>/?vaultio=connected…` (or `signin=1` / `onboarding=1`) or `/?vaultio=error&reason=<code>`. |
 | `POST /api/integrations/vaultio/verify` | Re-checks `/me`. 200 active, or `409 invalid_credentials` and marks `reauthorization_required`. |
 | `DELETE /api/integrations/vaultio` | Revokes: deletes the encrypted secret, sets status `revoked`. |
 | `GET /api/integrations/vaultio/roles` | Company workspaces only. Lists Vaultio roles through the typed registry (audited). |

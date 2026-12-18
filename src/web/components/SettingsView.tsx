@@ -36,6 +36,7 @@ export function SettingsView({
   const [keyInput, setKeyInput] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [connectionBusy, setConnectionBusy] = useState(false);
+  const [oauthBusy, setOauthBusy] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
 
   const [schedules, setSchedules] = useState<ScheduleView[]>([]);
@@ -132,12 +133,13 @@ export function SettingsView({
   const isTalent = session.account_type === "talent";
 
   async function connectOAuth() {
+    if (oauthBusy) return;
     setConnectionError(null);
-    setConnectionBusy(true);
+    setOauthBusy(true);
     try {
-      await startVaultioOAuth();
+      await startVaultioOAuth("settings");
     } catch (error) {
-      setConnectionBusy(false);
+      setOauthBusy(false);
       setConnectionError(errorMessage(error));
     }
   }
@@ -302,16 +304,23 @@ export function SettingsView({
             <p className="muted small">{integration?.status === "revoked" ? "Vaultio was disconnected. Connect again to continue." : "No Vaultio account is connected yet."}</p>
           )}
 
-          <div className="panel-actions">
-            <button type="button" className="btn btn-primary" disabled={connectionBusy} onClick={() => void connectOAuth()}>
-              {connected ? "Reconnect with Vaultio" : "Connect Vaultio"}
+          <div className="connect-oauth">
+            <button type="button" className="btn btn-primary" disabled={oauthBusy || connectionBusy} onClick={() => void connectOAuth()}>
+              {oauthBusy ? "Opening Vaultio…" : connected ? "Reconnect Vaultio" : "Connect Vaultio"}
             </button>
-            <a className="btn btn-ghost" href="https://vaultio.tech/settings" target="_blank" rel="noreferrer">Open Vaultio API settings ↗</a>
+            <p className="muted small connect-oauth-hint">
+              You'll go to Vaultio to sign in (if you aren't already) and approve read-only access. Vaultio then brings you straight back here.
+            </p>
           </div>
 
           <details className="key-form-wrap">
-            <summary className="muted small">Or paste an API key instead</summary>
+            <summary className="muted small">Or connect with a Vaultio API key instead</summary>
             <form className="key-form" onSubmit={(event) => void connectKey(event)}>
+              <p className="muted small">
+                Create a key in{" "}
+                <a className="auth-text-link" href="https://vaultio.tech/settings" target="_blank" rel="noreferrer">Vaultio → Settings → API access ↗</a>{" "}
+                and paste it here.
+              </p>
               <label className="field">
                 <span>Vaultio API key</span>
                 <input

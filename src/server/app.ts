@@ -247,6 +247,7 @@ export function createApp(services: AppServices): Hono<AppEnv> {
       data: {
         ok: true,
         message: "If an account exists for that email, a reset link is on its way. The link expires in 30 minutes.",
+        email_configured: Boolean(config.email.resendApiKey),
         ...(reset && resetUrl && config.email.exposeResetLink ? { reset_url: resetUrl } : {}),
       },
     });
@@ -289,6 +290,15 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     return c.json({ data: result });
   });
 
+  // "Continue with Vaultio" from the sign-in screen. Public: the visitor has no
+  // Xeera session yet. The callback provisions/links the account and signs in.
+  app.post("/api/auth/vaultio/start", async (c) => {
+    const limited = enforceRateLimit(c, `signin-oauth:${discoveryIp(c)}`, OAUTH_RATE_LIMIT);
+    if (limited) return limited;
+    const result = await services.discovery.startSignInOAuth();
+    return c.json({ data: result });
+  });
+
   // Vaultio redirects the browser here after OAuth consent. The request has no
   // Xeera session cookie; safety comes from the one-time server-side state row
   // (hashed state + encrypted PKCE verifier) created when the signed-in user
@@ -303,9 +313,16 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     };
     const discovery = await services.discovery.completeOAuth(input);
     if (discovery.handled) {
-      clearDiscoveryCookie(c);
+      // Keep the anonymous conversation when onboarding fails (denied consent,
+      // expired state, provider error) so the visitor does not lose their chat.
+      if (discovery.ok) clearDiscoveryCookie(c);
       if (discovery.session_token) setSessionCookie(c, discovery.session_token, config);
       return c.redirect(discovery.redirect_url, 302);
+    }
+    const signin = await services.discovery.completeSignInOAuth(input);
+    if (signin.handled) {
+      if (signin.session_token) setSessionCookie(c, signin.session_token, config);
+      return c.redirect(signin.redirect_url, 302);
     }
     const result = await services.integrations.completeOAuth(input);
     return c.redirect(result.redirect_url, 302);
@@ -324,6 +341,7 @@ export function createApp(services: AppServices): Hono<AppEnv> {
       c.req.path === "/api/discovery/session" ||
       c.req.path === "/api/discovery/messages" ||
       c.req.path === "/api/discovery/oauth/start" ||
+      c.req.path === "/api/auth/vaultio/start" ||
       c.req.path === "/api/integrations/vaultio/oauth/callback"
     ) {
       return next();

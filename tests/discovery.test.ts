@@ -315,19 +315,122 @@ describe("discovery chat (pre-account onboarding)", () => {
     expect(session.body.data.user.display_name).toBe(env.fake.state.talentProfile.full_name);
   });
 
-  it("redirects OAuth errors back to the chat without creating an account", async () => {
+  it("redirects OAuth errors back to the chat without creating an account and keeps the conversation", async () => {
     env = await createTestEnv();
     const start = await env.json("/api/discovery/session", { headers: { "x-forwarded-for": IP_A } });
     const discoveryCookie = cookieFrom(start.response, "xeera_discovery");
+    const sent = await env.json("/api/discovery/messages", {
+      method: "POST",
+      cookie: discoveryCookie,
+      headers: { "x-forwarded-for": IP_A },
+      body: { content: "I'm hiring for a team" },
+    });
+    expect(sent.status).toBe(200);
     const oauthStart = await env.json("/api/discovery/oauth/start", { method: "POST", cookie: discoveryCookie, headers: { "x-forwarded-for": IP_A }, body: {} });
     const state = new URL(oauthStart.body.data.authorize_url).searchParams.get("state")!;
     const denied = await env.request(`/api/integrations/vaultio/oauth/callback?error=access_denied&state=${encodeURIComponent(state)}`);
     expect(denied.status).toBe(302);
     expect(denied.headers.get("location")).toBe("http://localhost:8787/?vaultio=error&reason=access_denied");
     expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM users WHERE auth_subject LIKE 'vaultio:%'`))!.count).toBe(0);
+    // The anonymous conversation survives a denied or failed connection attempt.
+    expect(hasCookieCleared(denied, "xeera_discovery")).toBe(false);
+    const after = await env.json("/api/discovery/session", { cookie: discoveryCookie, headers: { "x-forwarded-for": IP_A } });
+    expect(after.body.data.messages.some((message: any) => message.content === "I'm hiring for a team")).toBe(true);
     // The state was consumed.
     const reused = await env.request(`/api/integrations/vaultio/oauth/callback?error=access_denied&state=${encodeURIComponent(state)}`);
     expect(reused.headers.get("location")).toContain("vaultio=error");
+  });
+
+  it("signs in with Vaultio from the sign-in screen without importing a discovery conversation", async () => {
+    env = await createTestEnv();
+    const started = await env.json("/api/auth/vaultio/start", {
+      method: "POST",
+      headers: { "x-forwarded-for": IP_A },
+      body: {},
+    });
+    expect(started.status).toBe(200);
+    const authorize = new URL(started.body.data.authorize_url);
+    expect(authorize.searchParams.get("client_id")).toBe("xeera");
+    expect(authorize.searchParams.get("redirect_uri")).toBe("http://localhost:8787/api/integrations/vaultio/oauth/callback");
+    expect(authorize.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(started.body.data.signup_url).toContain("mode=signup");
+    const state = authorize.searchParams.get("state")!;
+
+    // Sign-in states live in their own table, not the discovery onboarding table.
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM discovery_oauth_states`))!.count).toBe(0);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM signin_oauth_states`))!.count).toBe(1);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM discovery_sessions`))!.count).toBe(0);
+
+    const issued = env.fake.issueOAuthCode({
+      codeChallenge: authorize.searchParams.get("code_challenge")!,
+      redirectUri: "http://localhost:8787/api/integrations/vaultio/oauth/callback",
+      accountType: "talent",
+      email: "sam@example.com",
+      name: "Sam Rivera",
+    });
+    const callback = await env.request(`/api/integrations/vaultio/oauth/callback?code=${issued.code}&state=${encodeURIComponent(state)}`);
+    expect(callback.status).toBe(302);
+    expect(callback.headers.get("location")).toBe("http://localhost:8787/?vaultio=connected&signin=1");
+    const sessionCookie = cookieFrom(callback, "xeera_session");
+    expect(sessionCookie).toBeTruthy();
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM signin_oauth_states`))!.count).toBe(0);
+
+    const session = await env.json("/api/session", { cookie: sessionCookie });
+    expect(session.status).toBe(200);
+    expect(session.body.data.user.email).toBe("sam@example.com");
+    expect(session.body.data.account_type).toBe("talent");
+    const integration = await env.json("/api/integrations/vaultio", { cookie: sessionCookie });
+    expect(integration.body.data).toMatchObject({ account_type: "talent", status: "active" });
+    // No empty "Getting started" conversation is created by a plain sign-in.
+    const conversations = await env.json("/api/conversations", { cookie: sessionCookie });
+    expect(conversations.body.data).toHaveLength(0);
+
+    // The one-time state cannot be replayed.
+    const replay = await env.request(`/api/integrations/vaultio/oauth/callback?code=${issued.code}&state=${encodeURIComponent(state)}`);
+    expect(replay.status).toBe(302);
+    expect(replay.headers.get("location")).toContain("vaultio=error");
+  });
+
+  it("signs an existing Xeera account back in with Vaultio and reuses its workspace", async () => {
+    env = await createTestEnv();
+    const registered = await env.json("/api/auth/register", {
+      method: "POST",
+      body: { email: "returning@acme.xeera.dev", password: TEST_PASSWORD, display_name: "Returning Owner", account_type: "company", company_name: "Returning Labs" },
+    });
+    expect(registered.status).toBe(201);
+    const existingOrgId = registered.body.data.organization.id;
+
+    const started = await env.json("/api/auth/vaultio/start", { method: "POST", headers: { "x-forwarded-for": IP_A }, body: {} });
+    const authorize = new URL(started.body.data.authorize_url);
+    const issued = env.fake.issueOAuthCode({
+      codeChallenge: authorize.searchParams.get("code_challenge")!,
+      redirectUri: "http://localhost:8787/api/integrations/vaultio/oauth/callback",
+      accountType: "organization",
+      email: "returning@acme.xeera.dev",
+      name: "Returning Owner",
+    });
+    const callback = await env.request(`/api/integrations/vaultio/oauth/callback?code=${issued.code}&state=${encodeURIComponent(authorize.searchParams.get("state")!)}`);
+    expect(callback.status).toBe(302);
+    const sessionCookie = cookieFrom(callback, "xeera_session");
+    const session = await env.json("/api/session", { cookie: sessionCookie });
+    expect(session.status).toBe(200);
+    expect(session.body.data.organization.id).toBe(existingOrgId);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM users WHERE email = ?`, "returning@acme.xeera.dev"))!.count).toBe(1);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM organizations WHERE name = ?`, "Returning Labs"))!.count).toBe(1);
+    expect((await env.json("/api/conversations", { cookie: sessionCookie })).body.data).toHaveLength(0);
+    const activity = await env.services.db.all<any>(`SELECT kind FROM activity_events`);
+    expect(activity.map((row) => row.kind)).toContain("account.linked_from_vaultio");
+  });
+
+  it("redirects a denied sign-in with Vaultio back to the sign-in screen without a session", async () => {
+    env = await createTestEnv();
+    const started = await env.json("/api/auth/vaultio/start", { method: "POST", headers: { "x-forwarded-for": IP_A }, body: {} });
+    const state = new URL(started.body.data.authorize_url).searchParams.get("state")!;
+    const denied = await env.request(`/api/integrations/vaultio/oauth/callback?error=access_denied&state=${encodeURIComponent(state)}`);
+    expect(denied.status).toBe(302);
+    expect(denied.headers.get("location")).toBe("http://localhost:8787/?vaultio=error&reason=access_denied&flow=signin");
+    expect(hasCookieCleared(denied, "xeera_session")).toBe(false);
+    expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM users WHERE auth_subject LIKE 'vaultio:%'`))!.count).toBe(0);
   });
 });
 

@@ -103,7 +103,7 @@ export interface DiscoveryOAuthStartResult {
 
 export type DiscoveryOAuthCallbackResult =
   | { handled: false }
-  | { handled: true; redirect_url: string; session_token?: string };
+  | { handled: true; ok: boolean; redirect_url: string; session_token?: string };
 
 interface UsageSnapshot {
   deviceCount: number;
@@ -359,15 +359,16 @@ export class DiscoveryService {
     return { view: await this.buildView(updatedSession, finalUsage), newDeviceToken };
   }
 
-  async startOAuth(input: { deviceToken: string | null; ip: string }): Promise<DiscoveryOAuthStartResult> {
-    const { session } = await this.resolveSession({ deviceToken: input.deviceToken, ip: input.ip });
+  private oauthScopes(): string[] {
+    // Request every scope the client supports; Vaultio filters to the scopes
+    // that apply to whichever account (company or talent) the user approves.
+    return [...new Set<string>([...ALL_SCOPES, ...TALENT_SCOPES])];
+  }
+
+  private buildAuthorizeRequest(): { authorizeUrl: URL; state: string; verifier: string; challenge: string; expiresAt: string; createdAt: string } {
     const state = randomToken(32);
     const verifier = randomToken(48);
     const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
-    const redirectUri = this.config.oauthRedirectUri;
-    // Request every scope the client supports; Vaultio filters to the scopes
-    // that apply to whichever account (company or talent) the user approves.
-    const scopes = [...new Set<string>([...ALL_SCOPES, ...TALENT_SCOPES])];
     const createdAt = nowIso();
     const expiresAt = new Date(Date.now() + OAUTH_STATE_TTL_MS).toISOString();
 
@@ -378,43 +379,167 @@ export class DiscoveryService {
       throw new DiscoveryError("oauth_misconfigured", "The Vaultio OAuth authorize URL is not valid.", 500);
     }
     authorizeUrl.searchParams.set("client_id", OAUTH_CLIENT_ID);
-    authorizeUrl.searchParams.set("redirect_uri", redirectUri);
+    authorizeUrl.searchParams.set("redirect_uri", this.config.oauthRedirectUri);
     authorizeUrl.searchParams.set("response_type", "code");
     authorizeUrl.searchParams.set("code_challenge", challenge);
     authorizeUrl.searchParams.set("code_challenge_method", "S256");
     authorizeUrl.searchParams.set("state", state);
-    authorizeUrl.searchParams.set("scope", scopes.join(" "));
+    authorizeUrl.searchParams.set("scope", this.oauthScopes().join(" "));
+    return { authorizeUrl, state, verifier, challenge, expiresAt, createdAt };
+  }
+
+  private oauthStartResult(request: ReturnType<DiscoveryService["buildAuthorizeRequest"]>): DiscoveryOAuthStartResult {
+    const connectTarget = `${request.authorizeUrl.pathname}${request.authorizeUrl.search}`;
+    const base = this.config.vaultioAppBaseUrl.replace(/\/+$/, "");
+    return {
+      authorize_url: request.authorizeUrl.toString(),
+      signup_url: `${base}/auth?mode=signup&redirect=${encodeURIComponent(connectTarget)}`,
+      signin_url: `${base}/auth?redirect=${encodeURIComponent(connectTarget)}`,
+      expires_at: request.expiresAt,
+    };
+  }
+
+  async startOAuth(input: { deviceToken: string | null; ip: string }): Promise<DiscoveryOAuthStartResult> {
+    const { session } = await this.resolveSession({ deviceToken: input.deviceToken, ip: input.ip });
+    const request = this.buildAuthorizeRequest();
+    const redirectUri = this.config.oauthRedirectUri;
+    const scopes = this.oauthScopes();
 
     await this.db.transaction(async () => {
-      await this.db.run(`DELETE FROM discovery_oauth_states WHERE expires_at <= ?`, createdAt);
+      await this.db.run(`DELETE FROM discovery_oauth_states WHERE expires_at <= ?`, request.createdAt);
       await this.db.run(
         `INSERT INTO discovery_oauth_states (state_hash, discovery_session_id, verifier_ciphertext, redirect_uri, scopes, expires_at, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        sha256Hex(state),
+        sha256Hex(request.state),
         session.id,
-        encryptSecret(verifier, this.masterKey),
+        encryptSecret(request.verifier, this.masterKey),
         redirectUri,
         JSON.stringify(scopes),
-        expiresAt,
-        createdAt,
+        request.expiresAt,
+        request.createdAt,
       );
     });
 
-    const authorize = authorizeUrl.toString();
-    const connectTarget = `${authorizeUrl.pathname}${authorizeUrl.search}`;
-    const base = this.config.vaultioAppBaseUrl.replace(/\/+$/, "");
-    return {
-      authorize_url: authorize,
-      signup_url: `${base}/auth?mode=signup&redirect=${encodeURIComponent(connectTarget)}`,
-      signin_url: `${base}/auth?redirect=${encodeURIComponent(connectTarget)}`,
-      expires_at: expiresAt,
-    };
+    return this.oauthStartResult(request);
+  }
+
+  /**
+   * Start "Continue with Vaultio" from the sign-in screen. No discovery
+   * session is created: the callback provisions or links the Xeera account,
+   * connects Vaultio and signs the user in without importing a conversation.
+   */
+  async startSignInOAuth(): Promise<DiscoveryOAuthStartResult> {
+    const request = this.buildAuthorizeRequest();
+    const redirectUri = this.config.oauthRedirectUri;
+    const scopes = this.oauthScopes();
+    await this.db.transaction(async () => {
+      await this.db.run(`DELETE FROM signin_oauth_states WHERE expires_at <= ?`, request.createdAt);
+      await this.db.run(
+        `INSERT INTO signin_oauth_states (state_hash, verifier_ciphertext, redirect_uri, scopes, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        sha256Hex(request.state),
+        encryptSecret(request.verifier, this.masterKey),
+        redirectUri,
+        JSON.stringify(scopes),
+        request.expiresAt,
+        request.createdAt,
+      );
+    });
+    return this.oauthStartResult(request);
+  }
+
+  private oauthFailureReason(error: unknown): string {
+    const integrationCode = error instanceof IntegrationError ? error.code : null;
+    return error instanceof VaultioApiError
+      ? error.code === "invalid_grant"
+        ? "token_rejected"
+        : error.isTransient
+          ? "provider_unavailable"
+          : "provider_error"
+      : error instanceof VaultioSchemaError
+        ? "provider_schema"
+        : integrationCode
+          ? `integration_${integrationCode}`
+          : "connect_failed";
+  }
+
+  /**
+   * Exchange the authorization code, provision/link the Xeera workspace from
+   * the Vaultio grant, store the connection, optionally import a discovery
+   * conversation and start a Xeera session.
+   */
+  private async completeGrant(input: {
+    code: string;
+    verifier: string;
+    redirectUri: string;
+    discoverySessionId: string | null;
+    detail: string;
+  }): Promise<{ sessionToken: string; accountType: AccountType }> {
+    const token = await exchangeOAuthCode({
+      tokenUrl: `${this.config.vaultioApiBaseUrl.replace(/\/+$/, "")}/oauth/token`,
+      code: input.code,
+      codeVerifier: input.verifier,
+      redirectUri: input.redirectUri,
+      clientId: OAUTH_CLIENT_ID,
+    });
+    const account = token.account;
+    const accountType: AccountType = account.type === "talent" ? "talent" : "company";
+    const externalAccountId = accountType === "talent" ? account.talent?.id ?? null : account.organization?.id ?? null;
+    if (!externalAccountId) throw new DiscoveryError("invalid_account", "Vaultio did not return an account for this grant.");
+
+    const rawEmail = typeof account.email === "string" ? account.email.trim().toLowerCase() : "";
+    const emailIsReal = EMAIL_RE.test(rawEmail) && rawEmail.length <= 254;
+    const safeExternal = externalAccountId.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const email = emailIsReal ? rawEmail : `${accountType}-${safeExternal}@oauth.xeera.dev`;
+    const accountName = accountType === "talent" ? account.talent?.full_name ?? null : account.organization?.name ?? null;
+    const displayName = (account.name && account.name.trim()) || accountName || (emailIsReal ? email.split("@")[0] : "Xeera user");
+    const orgName = accountType === "talent" ? `${displayName} - Talent` : account.organization?.name?.trim() || "My company";
+
+    const { user, organizationId, created } = await this.provisionWorkspace({
+      accountType,
+      externalAccountId,
+      email,
+      displayName,
+      orgName,
+    });
+
+    await this.integrations.connect(organizationId, user.id, {
+      api_key: token.access_token,
+      base_url: this.config.vaultioApiBaseUrl,
+    });
+
+    if (input.discoverySessionId) {
+      await this.importConversation(input.discoverySessionId, organizationId, user.id);
+    }
+
+    await this.activity.record({
+      organizationId,
+      userId: user.id,
+      kind: created ? "account.created_from_vaultio" : "account.linked_from_vaultio",
+      title: created ? "Account created from Vaultio" : "Vaultio linked to your Xeera account",
+      detail: input.detail,
+      status: "ok",
+      refs: { account_type: accountType, external_account_id: externalAccountId },
+    });
+
+    const session = await startSessionForUser(this.db, {
+      userId: user.id,
+      organizationId,
+      ttlDays: this.config.sessionTtlDays,
+    });
+    return { sessionToken: session.token, accountType };
+  }
+
+  private appUrl(params: Record<string, string>): string {
+    const url = new URL(`${this.config.publicUrl.replace(/\/+$/, "")}/`);
+    for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+    return url.toString();
   }
 
   /**
    * Complete a Vaultio OAuth callback that belongs to a discovery session.
    * Returns { handled: false } when the state is not a discovery state so the
-   * signed-in integration flow can handle it instead.
+   * sign-in or signed-in integration flow can handle it instead.
    */
   async completeOAuth(input: {
     code?: string | null;
@@ -422,21 +547,16 @@ export class DiscoveryService {
     error?: string | null;
     error_description?: string | null;
   }): Promise<DiscoveryOAuthCallbackResult> {
-    const appUrl = (params: Record<string, string>) => {
-      const url = new URL(`${this.config.publicUrl.replace(/\/+$/, "")}/`);
-      for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
-      return url.toString();
-    };
+    const fail = (reason: string): DiscoveryOAuthCallbackResult => ({
+      handled: true,
+      ok: false,
+      redirect_url: this.appUrl({ vaultio: "error", reason }),
+    });
     const state = typeof input.state === "string" ? input.state.trim() : "";
     if (!state || state.length > 500) return { handled: false };
     const stateHash = sha256Hex(state);
     const row = await this.db.get<DiscoveryOAuthStateRow>(`SELECT * FROM discovery_oauth_states WHERE state_hash = ?`, stateHash);
     if (!row) return { handled: false };
-
-    const fail = (reason: string): DiscoveryOAuthCallbackResult => ({
-      handled: true,
-      redirect_url: appUrl({ vaultio: "error", reason }),
-    });
 
     // One-time state: consume before exchanging anything.
     await this.db.run(`DELETE FROM discovery_oauth_states WHERE state_hash = ?`, stateHash);
@@ -453,77 +573,86 @@ export class DiscoveryService {
     }
 
     try {
-      const token = await exchangeOAuthCode({
-        tokenUrl: `${this.config.vaultioApiBaseUrl.replace(/\/+$/, "")}/oauth/token`,
+      const grant = await this.completeGrant({
         code,
-        codeVerifier: verifier,
+        verifier,
         redirectUri: row.redirect_uri,
-        clientId: OAUTH_CLIENT_ID,
-      });
-      const account = token.account;
-      const accountType: AccountType = account.type === "talent" ? "talent" : "company";
-      const externalAccountId = accountType === "talent" ? account.talent?.id ?? null : account.organization?.id ?? null;
-      if (!externalAccountId) return fail("invalid_account");
-
-      const rawEmail = typeof account.email === "string" ? account.email.trim().toLowerCase() : "";
-      const emailIsReal = EMAIL_RE.test(rawEmail) && rawEmail.length <= 254;
-      const safeExternal = externalAccountId.toLowerCase().replace(/[^a-z0-9]/g, "");
-      const email = emailIsReal ? rawEmail : `${accountType}-${safeExternal}@oauth.xeera.dev`;
-      const accountName = accountType === "talent" ? account.talent?.full_name ?? null : account.organization?.name ?? null;
-      const displayName = (account.name && account.name.trim()) || accountName || (emailIsReal ? email.split("@")[0] : "Xeera user");
-      const orgName = accountType === "talent" ? `${displayName} - Talent` : account.organization?.name?.trim() || "My company";
-
-      const { user, organizationId, created } = await this.provisionWorkspace({
-        accountType,
-        externalAccountId,
-        email,
-        displayName,
-        orgName,
-      });
-
-      await this.integrations.connect(organizationId, user.id, {
-        api_key: token.access_token,
-        base_url: this.config.vaultioApiBaseUrl,
-      });
-
-      await this.importConversation(row.discovery_session_id, organizationId, user.id);
-
-      await this.activity.record({
-        organizationId,
-        userId: user.id,
-        kind: created ? "account.created_from_vaultio" : "account.linked_from_vaultio",
-        title: created ? "Account created from Vaultio" : "Vaultio linked to your Xeera account",
+        discoverySessionId: row.discovery_session_id,
         detail: "Vaultio approved the connection during Xeera onboarding.",
-        status: "ok",
-        refs: { account_type: accountType, external_account_id: externalAccountId },
-      });
-
-      const session = await startSessionForUser(this.db, {
-        userId: user.id,
-        organizationId,
-        ttlDays: this.config.sessionTtlDays,
       });
       return {
         handled: true,
-        redirect_url: appUrl({ vaultio: "connected", onboarding: "1" }),
-        session_token: session.token,
+        ok: true,
+        redirect_url: this.appUrl({ vaultio: "connected", onboarding: "1" }),
+        session_token: grant.sessionToken,
       };
     } catch (error) {
-      const integrationCode = error instanceof IntegrationError ? error.code : null;
-      const reason =
-        error instanceof VaultioApiError
-          ? error.code === "invalid_grant"
-            ? "token_rejected"
-            : error.isTransient
-              ? "provider_unavailable"
-              : "provider_error"
-          : error instanceof VaultioSchemaError
-            ? "provider_schema"
-            : integrationCode
-              ? `integration_${integrationCode}`
-              : "connect_failed";
+      if (error instanceof DiscoveryError && error.code === "invalid_account") return fail("invalid_account");
+      const reason = this.oauthFailureReason(error);
       console.warn(
         "[xeera] discovery oauth failed:",
+        reason,
+        error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        error instanceof Error ? error.stack?.split("\n").slice(0, 4).join(" | ") : "",
+      );
+      return fail(reason);
+    }
+  }
+
+  /**
+   * Complete a "Continue with Vaultio" sign-in callback. Returns { handled: false }
+   * when the state does not belong to a sign-in request.
+   */
+  async completeSignInOAuth(input: {
+    code?: string | null;
+    state?: string | null;
+    error?: string | null;
+    error_description?: string | null;
+  }): Promise<DiscoveryOAuthCallbackResult> {
+    const fail = (reason: string): DiscoveryOAuthCallbackResult => ({
+      handled: true,
+      ok: false,
+      redirect_url: this.appUrl({ vaultio: "error", reason, flow: "signin" }),
+    });
+    const state = typeof input.state === "string" ? input.state.trim() : "";
+    if (!state || state.length > 500) return { handled: false };
+    const stateHash = sha256Hex(state);
+    const row = await this.db.get<DiscoveryOAuthStateRow>(`SELECT * FROM signin_oauth_states WHERE state_hash = ?`, stateHash);
+    if (!row) return { handled: false };
+
+    // One-time state: consume before exchanging anything.
+    await this.db.run(`DELETE FROM signin_oauth_states WHERE state_hash = ?`, stateHash);
+    if (Date.parse(row.expires_at) <= Date.now()) return fail("state_expired");
+    if (input.error) return fail(String(input.error) === "access_denied" ? "access_denied" : "provider_error");
+    const code = typeof input.code === "string" ? input.code.trim() : "";
+    if (!code || code.length > 500) return fail("missing_code");
+
+    let verifier: string;
+    try {
+      verifier = decryptSecret(row.verifier_ciphertext, this.masterKey);
+    } catch {
+      return fail("state_unreadable");
+    }
+
+    try {
+      const grant = await this.completeGrant({
+        code,
+        verifier,
+        redirectUri: row.redirect_uri,
+        discoverySessionId: null,
+        detail: "Vaultio approved the connection from the Xeera sign-in screen.",
+      });
+      return {
+        handled: true,
+        ok: true,
+        redirect_url: this.appUrl({ vaultio: "connected", signin: "1" }),
+        session_token: grant.sessionToken,
+      };
+    } catch (error) {
+      if (error instanceof DiscoveryError && error.code === "invalid_account") return fail("invalid_account");
+      const reason = this.oauthFailureReason(error);
+      console.warn(
+        "[xeera] sign-in oauth failed:",
         reason,
         error instanceof Error ? `${error.name}: ${error.message}` : String(error),
         error instanceof Error ? error.stack?.split("\n").slice(0, 4).join(" | ") : "",

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { api, ApiError, errorMessage } from "../api";
+import { friendlyOAuthError } from "../oauth";
 import type { DiscoveryOAuthStart, DiscoveryView } from "../types";
 import vaultioLogo from "../assets/vaultio-logo.webp";
 import { XeeraFace } from "./XeeraFace";
@@ -9,20 +10,6 @@ const SUGGESTIONS = [
   "I'm hiring for a team",
   "How does Xeera work?",
 ];
-
-function friendlyOAuthError(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const reason = raw.replace(/^vaultio connection failed:\s*/i, "").trim().toLowerCase();
-  if (reason === "access_denied") return "Vaultio access wasn't approved, so nothing was connected. You can try again whenever you're ready.";
-  if (reason === "state_expired" || reason === "invalid_state") return "That connection link expired. Start the connection again below.";
-  if (reason === "token_rejected" || reason === "provider_error" || reason === "provider_unavailable" || reason === "connect_failed") {
-    return "Vaultio couldn't complete the connection just now. Nothing was changed — try again below.";
-  }
-  if (reason.startsWith("integration_")) {
-    return "Vaultio approved the connection, but I couldn't finish linking it. Nothing was lost — try again below.";
-  }
-  return "The Vaultio connection didn't complete. You can try again below.";
-}
 
 function formatReset(iso: string | null): string | null {
   if (!iso) return null;
@@ -304,10 +291,15 @@ export function DiscoveryChat({
                           ? `Connect Vaultio or create an account to keep going — our conversation carries over.${
                               formatReset(view.resets_at) ? ` Your allowance resets ${formatReset(view.resets_at)}.` : ""
                             }`
-                          : "Connect your Vaultio account so I can read your verified evidence, or create one in a minute. I only read what you approve, and nothing is ever sent without you."}
+                          : "Keep going in your own workspace — connect your Vaultio account, or create one free. This conversation comes with you, and I only read what you approve."}
                       </p>
                     </div>
                   </div>
+                  <ol className="dc-steps" aria-label="What happens when you continue with Vaultio">
+                    <li><b>Sign in to Vaultio</b> (or create an account) in the next tab.</li>
+                    <li><b>Approve read-only access</b> for Xeera on the Vaultio screen.</li>
+                    <li><b>Come straight back</b> signed in, with this chat waiting for you.</li>
+                  </ol>
                   <div className="dc-connect-actions">
                     <button
                       type="button"
@@ -315,7 +307,7 @@ export function DiscoveryChat({
                       disabled={oauthBusy !== null}
                       onClick={() => void beginOAuth("connect")}
                     >
-                      {oauthBusy === "connect" ? "Opening Vaultio…" : "Connect Vaultio account"}
+                      {oauthBusy === "connect" ? "Opening Vaultio…" : "Continue with Vaultio"}
                     </button>
                     <button
                       type="button"
@@ -323,7 +315,7 @@ export function DiscoveryChat({
                       disabled={oauthBusy !== null}
                       onClick={() => void beginOAuth("create")}
                     >
-                      {oauthBusy === "create" ? "Opening Vaultio…" : "Create Vaultio account"}
+                      {oauthBusy === "create" ? "Opening Vaultio…" : "New to Vaultio? Create an account"}
                     </button>
                   </div>
                   <div className="dc-connect-foot">

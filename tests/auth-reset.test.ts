@@ -22,6 +22,7 @@ describe("password reset", () => {
 
     const forgot = await env.json("/api/auth/forgot-password", { method: "POST", body: { email: "maya@talent.xeera.dev" } });
     expect(forgot.status).toBe(200);
+    expect(forgot.body.data.email_configured).toBe(false);
     const resetUrl: string = forgot.body.data.reset_url;
     expect(resetUrl).toMatch(/^http:\/\/localhost:8787\/\?reset_token=/);
     const token = new URL(resetUrl).searchParams.get("reset_token")!;
@@ -67,6 +68,7 @@ describe("password reset", () => {
       const forgot = await env.json("/api/auth/forgot-password", { method: "POST", body: { email: "maya@talent.xeera.dev" } });
       expect(forgot.status).toBe(200);
       expect(forgot.body.data.reset_url).toBeUndefined();
+      expect(forgot.body.data.email_configured).toBe(true);
     } finally {
       globalThis.fetch = originalFetch;
     }

@@ -6,6 +6,7 @@ import { ChatView } from "./components/ChatView";
 import { DiscoveryChat } from "./components/DiscoveryChat";
 import { LandingPage } from "./components/LandingPage";
 import { SettingsView } from "./components/SettingsView";
+import { consumePostOAuthView, friendlyOAuthError } from "./oauth";
 import type { SessionInfo } from "./types";
 
 type View = "chat" | "settings";
@@ -17,11 +18,20 @@ interface Toast {
   message: string;
 }
 
+interface OAuthNotice {
+  tone: "good" | "bad";
+  message: string;
+}
+
 function initialLoggedOutView(): LoggedOutView {
   try {
     const params = new URLSearchParams(window.location.search);
-    // Returning from a Vaultio OAuth error goes straight back into the chat.
-    if (params.get("vaultio") && params.get("vaultio") !== "connected") return "discovery";
+    const vaultio = params.get("vaultio");
+    // A failed "Continue with Vaultio" sign-in returns to the sign-in screen;
+    // a failed discovery onboarding attempt returns to the chat.
+    if (vaultio && vaultio !== "connected") return params.get("flow") === "signin" ? "auth" : "discovery";
+    // Returning from Vaultio without a session lands on sign-in with an explanation.
+    if (vaultio === "connected") return "auth";
     if (params.get("reset_token")) return "auth";
   } catch { /* ignore */ }
   return "landing";
@@ -31,7 +41,8 @@ export default function App() {
   const [session, setSession] = useState<SessionInfo | null | undefined>(undefined);
   const [view, setView] = useState<View>("chat");
   const [toast, setToast] = useState<Toast | null>(null);
-  const [oauthNotice, setOauthNotice] = useState<string | null>(null);
+  const [oauthNotice, setOauthNotice] = useState<OAuthNotice | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [oauthErrorReason, setOauthErrorReason] = useState<string | null>(null);
   const [loggedOutView, setLoggedOutView] = useState<LoggedOutView>(initialLoggedOutView);
   const [authReturn, setAuthReturn] = useState<"landing" | "discovery">("landing");
@@ -48,6 +59,21 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
+  // Any API call that comes back 401 outside the public auth endpoints means
+  // the session expired or was revoked. Send the user to sign-in with context
+  // instead of leaving them on a screen full of "Sign in to continue." errors.
+  useEffect(() => {
+    const onUnauthorized = () => {
+      setAuthNotice("Your session ended. Sign in again to pick up where you left off.");
+      setLoggedOutView("auth");
+      setView("chat");
+      setOauthNotice(null);
+      setSession(null);
+    };
+    window.addEventListener("xeera:unauthorized", onUnauthorized);
+    return () => window.removeEventListener("xeera:unauthorized", onUnauthorized);
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     const params = new URLSearchParams(window.location.search);
@@ -57,19 +83,26 @@ export default function App() {
       params.delete("reset_token");
     }
     const vaultio = params.get("vaultio");
+    const onboarding = params.get("onboarding");
+    const signin = params.get("signin");
     if (vaultio) {
       const reason = params.get("reason");
-      const onboarding = params.get("onboarding");
       if (vaultio === "connected") {
-        setOauthNotice(onboarding ? "Vaultio connected — welcome to Xeera." : "Vaultio connected.");
+        const message = onboarding ? "Vaultio connected — welcome to Xeera." : signin ? "Signed in with Vaultio." : "Vaultio connected.";
+        setOauthNotice({ tone: "good", message });
+        setAuthNotice(message);
       } else {
+        const friendly = friendlyOAuthError(reason ?? "unknown") ?? "The Vaultio connection didn't complete.";
         setOauthErrorReason(reason ?? "unknown");
-        setOauthNotice(`Vaultio connection failed: ${(reason ?? "unknown error").replace(/_/g, " ")}.`);
+        setOauthNotice({ tone: "bad", message: friendly });
+        setAuthNotice(friendly);
       }
       params.delete("vaultio");
       params.delete("reason");
       params.delete("account_type");
       params.delete("onboarding");
+      params.delete("signin");
+      params.delete("flow");
     }
     if (incomingResetToken || vaultio) {
       const query = params.toString();
@@ -78,9 +111,18 @@ export default function App() {
     (async () => {
       try {
         const current = await api.get<SessionInfo>("/api/session");
-        if (!cancelled) setSession(current);
+        if (cancelled) return;
+        setSession(current);
+        if (vaultio) {
+          const returnView = consumePostOAuthView();
+          if (returnView === "settings") setView("settings");
+        }
       } catch {
-        if (!cancelled) setSession(null);
+        if (cancelled) return;
+        setSession(null);
+        if (vaultio === "connected") {
+          setAuthNotice("Vaultio is connected. Continue with Vaultio to sign in and continue.");
+        }
       }
     })();
     return () => { cancelled = true; };
@@ -92,6 +134,7 @@ export default function App() {
     setView("chat");
     setOauthNotice(null);
     setOauthErrorReason(null);
+    setAuthNotice(null);
     setLoggedOutView("landing");
     setPendingPrompt(null);
     setResetToken(null);
@@ -104,10 +147,12 @@ export default function App() {
     setPendingPrompt(null);
     setResetToken(null);
     setOauthErrorReason(null);
+    setAuthNotice(null);
   }
 
   function openAuth(returnTo: "landing" | "discovery") {
     setAuthReturn(returnTo);
+    setAuthNotice(null);
     setLoggedOutView("auth");
   }
 
@@ -155,6 +200,7 @@ export default function App() {
       <AuthScreen
         onSession={signedIn}
         onBack={() => setLoggedOutView(authReturn)}
+        notice={authNotice}
       />
     );
   }
@@ -175,15 +221,15 @@ export default function App() {
       </header>
 
       {oauthNotice ? (
-        <div className={`global-notice ${oauthNotice.startsWith("Vaultio connected") ? "global-notice-good" : "global-notice-bad"}`} role="status">
-          <span>{oauthNotice}</span>
+        <div className={`global-notice ${oauthNotice.tone === "good" ? "global-notice-good" : "global-notice-bad"}`} role="status">
+          <span>{oauthNotice.message}</span>
           <button type="button" aria-label="Dismiss" onClick={() => setOauthNotice(null)}>×</button>
         </div>
       ) : null}
 
       <main className="main">
         {view === "chat" ? (
-          <ChatView key={session.organization.id} session={session} onOpenSettings={() => setView("settings")} onToast={showToast} oauthNotice={oauthNotice} />
+          <ChatView key={session.organization.id} session={session} onOpenSettings={() => setView("settings")} onToast={showToast} oauthNotice={oauthNotice?.message ?? null} />
         ) : (
           <SettingsView key={session.organization.id} session={session} onLogout={() => void logout()} onToast={showToast} onSessionUpdated={setSession} />
         )}

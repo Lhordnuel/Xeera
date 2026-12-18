@@ -43,10 +43,16 @@ snapshots, its own workflow state, approvals and audit trail locally (SQLite).
    OAuth callback auto-provisions the Xeera user + talent/company workspace from
    the Vaultio grant (real email from Vaultio, or a placeholder if absent),
    links Vaultio, imports the discovery conversation and signs the user in.
-   Existing email/password accounts keep a simple **Sign in** screen; password
-   reset uses one-time hashed links (30-minute expiry): emailed via Resend when
-   `RESEND_API_KEY` is configured, or returned directly outside production for
-   local testing. Resetting a password revokes every existing session.
+   **Sign in** is Vaultio-first: **Continue with Vaultio** sends the visitor
+   through Vaultio sign-in (or sign-up) and consent, then provisions or links
+   the Xeera workspace and signs them in — no separate Xeera password needed.
+   Existing email/password accounts can still use the secondary email form.
+   Password reset uses one-time hashed links (30-minute expiry): emailed via
+   Resend when `RESEND_API_KEY` is configured, or returned directly outside
+   production for local testing; if email delivery isn't configured the screen
+   says so and points back to Vaultio sign-in. Resetting a password revokes
+   every existing session. Expired or revoked sessions anywhere in the app
+   return to sign-in with a clear notice.
 2. **Chat + Settings only** — a Vaultio-branded, mobile-first chat assistant with
    inline cards for everything (intake, connect, verified report, jobs, company
    research, pitch drafts, schedules, mission status, screening reports and
@@ -159,9 +165,10 @@ from the Worker's static assets (`dist/`), and Supabase Postgres as the database
   provider/schema/guard failure) the report narrative stays deterministic. The
   model only writes the short aggregate-count narrative — labels, ranking,
   research claims and pitch content remain deterministic and evidence-checked.
-- **Migrations**: apply `migrations/0001_xeera_schema.sql`,
-  `0002_xeera_talent.sql`, `0003_xeera_postgres_runtime.sql` to the Supabase
-  database (e.g. `supabase db query --linked --file migrations/0001_xeera_schema.sql`).
+- **Migrations**: apply `migrations/0001_xeera_schema.sql` through
+  `0007_xeera_signin_oauth.sql` to the Supabase database (e.g.
+  `supabase db query --linked --file migrations/0001_xeera_schema.sql`).
+  `0007` adds `signin_oauth_states` for **Continue with Vaultio** sign-in.
 - **Worker runtime notes**: services and a single `pg` client are created per
   request and disposed via `ctx.waitUntil` (Workers sockets cannot cross request
   boundaries). A cron trigger (`* * * * *`) runs `scheduled()` which drains the
@@ -175,7 +182,7 @@ from the Worker's static assets (`dist/`), and Supabase Postgres as the database
 
 ```powershell
 npm run typecheck
-npm test                       # 84 tests across 9 files
+npm test                       # 105 tests across 13 files (Postgres integration tests skip without a database)
 npm run build
 ```
 

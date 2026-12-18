@@ -11,6 +11,16 @@ export class ApiError extends Error {
   }
 }
 
+// Endpoints that return 401 for bad credentials or a missing session by design.
+// Any other 401 means the signed-in session expired or was revoked.
+const SESSIONLESS_PATHS = new Set([
+  "/api/session",
+  "/api/auth/login",
+  "/api/auth/register",
+  "/api/auth/forgot-password",
+  "/api/auth/reset-password",
+]);
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json", ...(init.headers as Record<string, string> | undefined) };
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
@@ -27,6 +37,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     json = null;
   }
   if (!response.ok) {
+    if (response.status === 401 && !SESSIONLESS_PATHS.has(path) && typeof window !== "undefined") {
+      window.dispatchEvent(new Event("xeera:unauthorized"));
+    }
     const error = json?.error ?? {};
     throw new ApiError(
       response.status,

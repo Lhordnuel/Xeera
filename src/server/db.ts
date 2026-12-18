@@ -429,6 +429,17 @@ CREATE TABLE IF NOT EXISTS discovery_oauth_states (
   created_at TEXT NOT NULL
 );
 
+-- "Continue with Vaultio" from the sign-in screen: provisions/links the account
+-- and starts a session without creating or importing a discovery conversation.
+CREATE TABLE IF NOT EXISTS signin_oauth_states (
+  state_hash TEXT PRIMARY KEY,
+  verifier_ciphertext TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  scopes TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS invitation_deliveries (
   id TEXT PRIMARY KEY,
   organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
