@@ -2218,6 +2218,93 @@ textarea.input { resize: vertical; min-height: 44px; }
 
 
 /* --------------------------------------------------------------------------
+   Landing page — sections 3–7 (no tool to learn, hiring teams, talent,
+   guardrails)
+   -------------------------------------------------------------------------- */
+.lp-hero-lead-wide { max-width: 640px; }
+.lp-split-lead-next { margin-top: 14px; }
+
+.lp-engine-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 16px;
+  border: 1px solid #dbe7fb;
+  background: linear-gradient(180deg, #f6f9ff, #edf3fe);
+}
+.lp-engine-head { display: flex; align-items: center; gap: 10px; }
+.lp-engine-head img { width: 26px; height: 26px; flex: none; object-fit: contain; }
+.lp-engine-head b { display: block; font-size: 13px; font-weight: 600; color: var(--lp-ink); }
+.lp-engine-head span { display: block; margin-top: 1px; font-size: 11.5px; color: var(--lp-ink-soft); }
+.lp-engine-steps { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.lp-engine-steps li { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--lp-ink); }
+.lp-engine-dot {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--lp-accent);
+  color: #ffffff;
+}
+
+.lp-skill-rows { display: flex; flex-direction: column; gap: 8px; }
+.lp-skill-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--lp-paper);
+  border: 1px solid var(--lp-line-soft);
+}
+.lp-skill-row .lp-pill { flex: none; margin-top: 1px; }
+.lp-skill-row b { display: block; font-size: 13px; font-weight: 600; color: var(--lp-ink); }
+.lp-skill-row .lp-skill-note { display: block; margin-top: 2px; font-size: 11.5px; line-height: 1.45; color: var(--lp-ink-soft); }
+
+.lp-next-action {
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid #cfe0fb;
+  background: #f2f7ff;
+}
+.lp-next-action-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--lp-accent-ink);
+}
+.lp-next-action p { margin: 6px 0 0; font-size: 13px; line-height: 1.5; color: var(--lp-ink); }
+.lp-next-action .lp-probe {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed #c5d8f7;
+  font-size: 12px;
+  color: var(--lp-ink-soft);
+}
+.lp-next-action .lp-probe b { font-weight: 600; color: var(--lp-ink); }
+
+.lp-draft-card {
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px dashed var(--lp-line-strong);
+  background: var(--lp-paper);
+}
+.lp-draft-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.lp-draft-head b { font-size: 10.5px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--lp-ink-soft); }
+.lp-draft-card p { margin: 0; font-size: 13px; line-height: 1.55; color: var(--lp-ink); }
+.lp-draft-card .lp-draft-foot { margin-top: 10px; font-size: 11.5px; color: var(--lp-ink-soft); }
+.lp-panel-note { margin: 2px 0 0; font-size: 12px; line-height: 1.5; color: var(--lp-ink-soft); }
+
+.lp-signal h3.lp-signal-line { margin-top: 14px; font-size: 13.5px; line-height: 1.5; letter-spacing: -0.005em; }
+
+/* --------------------------------------------------------------------------
    Hero scenes — interactive globe with real geography (talent) and
    Vaultio's ScreeningCalculator layout with an hourglass (hiring).
    -------------------------------------------------------------------------- */
