@@ -395,6 +395,13 @@ export function ResearchCardView({ card, actions }: { card: { type: "company_res
               {report.enrichment.company.founded_year ? <li>Founded: {report.enrichment.company.founded_year}</li> : null}
               {report.enrichment.company.headquarters ? <li>Headquarters: {report.enrichment.company.headquarters}</li> : null}
               {report.enrichment.company.description ? <li>{report.enrichment.company.description}</li> : null}
+              {report.enrichment.company.website || report.enrichment.company.linkedin_url ? (
+                <li>
+                  {report.enrichment.company.website ? <a href={report.enrichment.company.website} target="_blank" rel="noreferrer">Website</a> : null}
+                  {report.enrichment.company.website && report.enrichment.company.linkedin_url ? " · " : ""}
+                  {report.enrichment.company.linkedin_url ? <a href={report.enrichment.company.linkedin_url} target="_blank" rel="noreferrer">LinkedIn</a> : null}
+                </li>
+              ) : null}
               {report.enrichment.company.sources.map((source, index) => (
                 <li key={index} className="muted small">
                   Source: {source.provider}

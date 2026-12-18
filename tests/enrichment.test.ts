@@ -408,6 +408,76 @@ describe("company + outreach enrichment", () => {
     expect(runs[1].input.body).toEqual({ firstName: "Sarah", lastName: "Blacklock", companyDomain: "brightsmile.co.uk" });
   });
 
+  it("normalises Sprout Data firmographics and ignores unrelated search hits", async () => {
+    const calls: Array<{ path: string; body: any }> = [];
+    let searchRows: any[] = [];
+    const origin = await listen((req, res, body) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      calls.push({ path: url.pathname, body });
+      if (url.pathname === "/v1/entities/companies") {
+        json(res, 200, { results: [{ id: "brightsmile.co.uk", found: false, matches: [] }] });
+        return;
+      }
+      if (url.pathname === "/v1/search") {
+        json(res, 200, { results: searchRows });
+        return;
+      }
+      json(res, 404, {});
+    });
+    const config = baseEnrichment({ sprouts: { apiKey: "sprout-key", baseUrl: origin } });
+
+    searchRows = [
+      { account_name: "Unrelated Corp", domain: "unrelated.example", employee_count: 5000 },
+      {
+        account_name: "BrightSmile Software",
+        domain: "brightsmile.co.uk",
+        industry: "Software & Technology",
+        sub_industry: "Dental Practice Software",
+        employee_count: 40,
+        employee_range: { min: 11, max: 50 },
+        founded_year: 2018,
+        city: "London",
+        state: "England",
+        country: "United Kingdom",
+        linkedin_url: "linkedin.com/company/brightsmile",
+        website: "brightsmile.co.uk",
+        short_description: "Dental practice software.",
+      },
+    ];
+    const result = await enrichCompanyResearch({
+      config,
+      company: "BrightSmile Software",
+      jobUrl: "https://brightsmile.co.uk/careers/1",
+      citations: [],
+    });
+    expect(calls.map((call) => call.path)).toEqual(["/v1/entities/companies", "/v1/search"]);
+    expect(calls[0].body).toEqual({ by: "domain", ids: ["brightsmile.co.uk"] });
+    expect(calls[1].body).toMatchObject({ category: "company", query: "BrightSmile Software", mode: "fast" });
+    expect(result!.company).toMatchObject({
+      name: "BrightSmile Software",
+      domain: "brightsmile.co.uk",
+      industry: "Software & Technology · Dental Practice Software",
+      employee_count: "40 (11–50)",
+      founded_year: "2018",
+      headquarters: "London, England, United Kingdom",
+      website: "https://brightsmile.co.uk",
+      linkedin_url: "https://linkedin.com/company/brightsmile",
+      description: "Dental practice software.",
+    });
+
+    // Only unrelated hits → no company is attached.
+    searchRows = [{ account_name: "Unrelated Corp", domain: "unrelated.example", employee_count: 5000 }];
+    const none = await enrichCompanyResearch({
+      config,
+      company: "BrightSmile Software",
+      jobUrl: "https://brightsmile.co.uk/careers/1",
+      citations: [],
+    });
+    expect(none!.company).toBeNull();
+    expect(none!.providers_used).toEqual([]);
+    expect(none!.notices.join(" ")).toMatch(/Sprout Data had no company record/i);
+  });
+
   it("caps suggested contacts at XEERA_ENRICHMENT_MAX_CONTACTS", async () => {
     const origin = await listen((req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");

@@ -109,6 +109,29 @@ export function pageFetchFallbacks(config: EnrichmentConfig): { firecrawl: PageF
   };
 }
 
+/** Some providers return bare hostnames or paths ("stripe.com", "linkedin.com/company/x"). */
+function normalizeProfileUrl(value: string | null): string | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?$/i.test(trimmed)) return `https://${trimmed}`;
+  return trimmed;
+}
+
+/** True when a search-result company name credibly matches the company we asked about. */
+function companyNamesMatch(candidate: string | null, query: string | null): boolean {
+  if (!query) return true;
+  const queryTokens = normalizeName(query).split(" ").filter((token) => token.length >= 3);
+  if (!queryTokens.length) return true;
+  if (!candidate) return false;
+  const normalized = normalizeName(candidate);
+  const candidateTokens = normalized.split(" ").filter((token) => token.length >= 3);
+  if (queryTokens.every((token) => normalized.includes(token))) return true;
+  const shared = candidateTokens.filter((token) => queryTokens.includes(token));
+  return shared.length > 0 && shared.length >= Math.ceil(queryTokens.length / 2);
+}
+
 function mapFirmographics(record: Record<string, any>, fallback: { name: string | null; domain: string | null }): CompanyFirmographics {
   const r = compactRecord(record);
   const city = firstString(r.city, r.locality);
@@ -116,16 +139,35 @@ function mapFirmographics(record: Record<string, any>, fallback: { name: string 
   const country = firstString(r.country);
   const joinedHq = [city, region, country].filter(Boolean).join(", ");
   const domain = firstString(r.domain, r.primary_domain, r.website_domain, fallback.domain);
+  const industry = firstString(r.industry, Array.isArray(r.industries) ? r.industries[0] : null, r.sector, r.primary_industry);
+  const subIndustry = firstString(r.sub_industry, r.subIndustry);
+  const industryLabel = industry && subIndustry && !industry.toLowerCase().includes(subIndustry.toLowerCase())
+    ? `${industry} · ${subIndustry}`
+    : industry ?? subIndustry;
+  const employeeRange = compactRecord(r.employee_range);
+  const employeeCount = firstString(r.employee_count, r.employees, r.num_employees, r.headcount, r.size, r.staff_count);
+  const formatCount = (value: number) => value.toLocaleString("en-US");
+  const rangeText = typeof employeeRange.min === "number" && typeof employeeRange.max === "number"
+    ? `${formatCount(employeeRange.min)}–${formatCount(employeeRange.max)}`
+    : typeof employeeRange.min === "number"
+      ? `${formatCount(employeeRange.min)}+`
+      : typeof employeeRange.max === "number"
+        ? `up to ${formatCount(employeeRange.max)}`
+        : null;
+  const formattedCount = employeeCount && /^\d+$/.test(employeeCount) ? formatCount(Number(employeeCount)) : employeeCount;
+  const employeeLabel = formattedCount && rangeText
+    ? `${formattedCount} (${rangeText})`
+    : formattedCount ?? firstString(r.employee_range);
   return {
     name: firstString(r.account_name, r.name, r.company_name, r.organization_name, r.legal_name, fallback.name),
     domain,
-    industry: firstString(r.industry, Array.isArray(r.industries) ? r.industries[0] : null, r.sector, r.primary_industry),
-    employee_count: firstString(r.employee_count, r.employees, r.num_employees, r.headcount, r.employee_range, r.size, r.staff_count),
+    industry: industryLabel,
+    employee_count: employeeLabel,
     founded_year: firstString(r.founded_year, r.year_founded, r.founded, r.founding_year),
     headquarters: firstString(r.headquarters, r.hq, r.location, joinedHq || null),
     description: firstString(r.short_description, r.description, r.tagline, r.about, r.summary, r.overview),
-    linkedin_url: firstString(r.linkedin_url, r.li_url, r.linkedin, r.company_linkedin_url),
-    website: firstString(r.website, r.url, r.homepage, domain ? `https://${domain}` : null),
+    linkedin_url: normalizeProfileUrl(firstString(r.linkedin_url, r.li_url, r.linkedin, r.company_linkedin_url)),
+    website: normalizeProfileUrl(firstString(r.website, r.url, r.homepage, domain ? `https://${domain}` : null)),
     sources: [],
   };
 }
@@ -189,9 +231,14 @@ async function sproutCompanyEnrichment(
       if (match) record = compactRecord(match);
     }
     if (!record && input.company) {
+      // Search fallback only: keep the best row whose name credibly matches the
+      // company we asked about, so an unrelated top hit is never attached.
       const search = await post("/v1/search", { category: "company", query: input.company, limit: 3, mode: "fast" });
       const rows = Array.isArray(search?.results) ? search.results : [];
-      const row = rows.find((item: any) => item && typeof item === "object");
+      const row = rows.find((item: any) =>
+        item && typeof item === "object"
+        && companyNamesMatch(firstString(item.account_name, item.name, item.legal_name), input.company),
+      );
       if (row) record = compactRecord(row);
     }
     if (!record || Object.keys(record).length === 0) {
