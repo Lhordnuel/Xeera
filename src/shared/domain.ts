@@ -203,6 +203,29 @@ export interface VaultioInvitation {
   consent_recorded?: { confirmed: boolean; basis: string; recorded_by_principal: string; recorded_at: string };
 }
 
+export interface VaultioInvitationEmailResult {
+  sent: boolean;
+  delivery: "email_sent";
+  invitation_id: string;
+  candidate_id: string;
+  role_id: string;
+  recipient_masked: string;
+  message_id: string | null;
+  sent_at: string;
+}
+
+export interface VaultioFollowUpEmailResult {
+  sent: boolean;
+  follow_up: true;
+  delivery: "follow_up_email_sent";
+  invitation_id: string;
+  candidate_id: string;
+  role_id: string;
+  recipient_masked: string;
+  message_id: string | null;
+  sent_at: string;
+}
+
 export interface Pagination {
   next_cursor: string | null;
   has_more: boolean;
@@ -266,7 +289,9 @@ export type MessageActionKind =
   | "open_pitch"
   | "open_schedules"
   | "open_computer"
-  | "open_profile";
+  | "open_profile"
+  | "follow_up_pending"
+  | "follow_up_status";
 
 export interface MessageAction {
   label: string;
@@ -394,6 +419,18 @@ export interface ReportView {
   findings: FindingView[];
 }
 
+export interface ApprovalFollowUpCandidate {
+  candidate_id: string;
+  candidate_name: string;
+  delivery_id?: string;
+}
+
+export interface ApprovalFollowUpOutcome {
+  sent: Array<{ candidate_id: string; candidate_name: string; recipient_masked: string; sent_at: string; message_id?: string | null }>;
+  skipped: Array<{ candidate_id: string; candidate_name: string; reason: string }>;
+  failed: Array<{ candidate_id: string; candidate_name: string; reason: string }>;
+}
+
 export interface ApprovalView {
   id: string;
   mission_id: string;
@@ -402,13 +439,18 @@ export interface ApprovalView {
   action_payload: {
     role_id: string;
     role_title: string;
-    candidate_id: string;
-    candidate_name: string;
-    custom_message: string | null;
-    consent_required: boolean;
-    consent_text: string;
-    invite_url_preview: string;
-    delivery_note: string;
+    candidate_id?: string;
+    candidate_name?: string;
+    custom_message?: string | null;
+    deadline_at?: string | null;
+    consent_required?: boolean;
+    consent_text?: string;
+    invite_url_preview?: string;
+    delivery_note?: string;
+    /** Present on assessment_follow_up approvals. */
+    kind?: string;
+    candidates?: ApprovalFollowUpCandidate[];
+    consent_note?: string;
   };
   status: "pending" | "approved" | "rejected" | "expired" | "executed";
   execution_status: "not_started" | "queued" | "started" | "retrying" | "succeeded" | "failed" | "blocked";
@@ -426,11 +468,21 @@ export interface ApprovalView {
     invite_url?: string;
     role_id?: string;
     role_title?: string;
-    created?: boolean;
+    created?: boolean | null;
     verified?: boolean;
     verified_at?: string;
     delivery?: string;
     delivery_note?: string;
+    email_sent?: boolean;
+    email_sent_at?: string;
+    recipient_masked?: string;
+    email_message_id?: string | null;
+    email_error?: string | null;
+    sent_count?: number;
+    skipped_count?: number;
+    failed_count?: number;
+    follow_ups?: ApprovalFollowUpOutcome;
+    completed_at?: string;
   } | null;
   last_error: { code?: string; message?: string; recovery?: string } | null;
 }

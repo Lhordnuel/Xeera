@@ -115,8 +115,9 @@ describe("preparing an assessment invitation", () => {
       consent_required: true,
       consent_text: CONSENT_TEXT,
     });
-    expect(approval.action_payload.delivery_note).toMatch(/does not send email/i);
+    expect(approval.action_payload.delivery_note).toMatch(/emails it to the candidate/i);
     expect(approval.action_payload.consent_text).toMatch(/candidate has been informed/i);
+    expect(approval.action_payload.consent_text).toMatch(/by email/i);
 
     const row = await env.services.db.get<any>(`SELECT * FROM approvals WHERE id = ?`, approval.id);
     expect(row.idempotency_key).toBe(`xeera-approval-${approval.id}`);
@@ -145,7 +146,7 @@ describe("preparing an assessment invitation", () => {
       (message: any) => message.role === "assistant" && /prepared an assessment invitation for \*\*Avery Stone\*\*/i.test(message.content),
     );
     expect(announcement).toBeTruthy();
-    expect(announcement.content).toMatch(/only be created after you approve it and confirm the candidate has consented/i);
+    expect(announcement.content).toMatch(/Once you approve it and confirm the candidate has consented, Vaultio will create the invitation link and email it/i);
     expect(announcement.metadata.mission_id).toBe(missionId);
     expect(announcement.metadata.actions).toEqual([expect.objectContaining({ kind: "open_approvals" })]);
 
@@ -271,12 +272,29 @@ describe("human approval and candidate consent gate", () => {
     await drainWorker(env);
 
     const executionRequests = env.fake.requests.filter(
-      (request) => request.route === "POST /assessment-invitations" || request.route === "GET /assessment-invitations/:id",
+      (request) =>
+        request.route === "POST /assessment-invitations" ||
+        request.route === "GET /assessment-invitations/:id" ||
+        request.route === "POST /assessment-invitations/:id/send",
     );
     expect(executionRequests.map((request) => request.route)).toEqual([
       "POST /assessment-invitations",
       "GET /assessment-invitations/:id",
+      "POST /assessment-invitations/:id/send",
     ]);
+    const send = executionRequests[2];
+    expect(send.path).toBe(`/assessment-invitations/${env.fake.state.invitationsById.values().next().value!.id}/send`);
+    expect(send.headers["idempotency-key"]).toBe(`xeera-approval-${approval.id}:email:${AVERY}`);
+    expect(send.body).toEqual({
+      candidate_id: AVERY,
+      consent: { confirmed: true, basis: "Candidate confirmed by phone on 16 Dec; note saved." },
+      custom_message: "Please complete the assessment.",
+    });
+    expect(env.fake.state.sentInvitationEmails).toHaveLength(1);
+    expect(env.fake.state.sentInvitationEmails[0]).toMatchObject({
+      invitationId: env.fake.state.invitationsById.values().next().value!.id,
+      candidateId: AVERY,
+    });
     const post = executionRequests[0];
     expect(post.headers["idempotency-key"]).toBe(`xeera-approval-${approval.id}`);
     expect(post.headers.authorization).toBe(`Bearer ${TEST_API_KEY}`);
@@ -306,10 +324,25 @@ describe("human approval and candidate consent gate", () => {
       role_id: APPOINTMENT_ROLE_ID,
       role_title: "Appointment Sitter",
       verified: true,
-      delivery: "link_only_not_sent",
-      delivery_note: recorded.delivery_note,
+      delivery: "email_sent",
+      email_sent: true,
+      recipient_masked: expect.stringMatching(/^1\*+@example\.xeera\.dev$/),
     });
     expect(executed.result.verified_at).toBeTruthy();
+    expect(executed.result.email_sent_at).toBeTruthy();
+    expect(executed.result.delivery_note).toMatch(/emailed the invitation/i);
+
+    const deliveryRow = await env.services.db.get<any>(`SELECT * FROM invitation_deliveries WHERE approval_id = ?`, approval.id);
+    expect(deliveryRow).toMatchObject({
+      organization_id: ORG_ID,
+      mission_id: missionId,
+      role_id: APPOINTMENT_ROLE_ID,
+      candidate_id: AVERY,
+      invitation_id: recorded.id,
+      delivery_status: "sent",
+      follow_up_count: 0,
+    });
+    expect(deliveryRow.recipient_masked).toBe(executed.result.recipient_masked);
 
     const onlyApproval = await env.json("/api/missions/" + missionId, { cookie });
     expect(onlyApproval.body.data.approvals[0]).toMatchObject({ id: approval.id, status: "executed", execution_status: "succeeded" });
@@ -318,10 +351,13 @@ describe("human approval and candidate consent gate", () => {
     const completion = conversation.body.data.messages.find((message: any) => message.metadata.approval_id === approval.id && message.role === "assistant");
     expect(completion).toBeTruthy();
     expect(completion.content).toContain(recorded.invite_url);
-    expect(completion.content).toMatch(/Vaultio created the link and I verified it is active/i);
-    expect(completion.content).toMatch(/Vaultio has not sent or confirmed delivery/i);
-    expect(completion.content).toMatch(/share it with the candidate yourself/i);
-    expect(completion.metadata.actions).toEqual([expect.objectContaining({ kind: "open_approvals" })]);
+    expect(completion.content).toMatch(/Invitation sent - Vaultio emailed \*\*Avery Stone\*\*/i);
+    expect(completion.content).toMatch(/verified the link is active/i);
+    expect(completion.content).toMatch(/follow up with pending candidates/i);
+    expect(completion.metadata.actions).toEqual([
+      expect.objectContaining({ kind: "open_approvals" }),
+      expect.objectContaining({ kind: "follow_up_pending" }),
+    ]);
 
     // Ledger ties approval, tool calls and the verified invitation together.
     const ledger = await env.json(`/api/ledger?mission_id=${missionId}`, { cookie });
@@ -333,6 +369,7 @@ describe("human approval and candidate consent gate", () => {
         "tool_call",
         "tool_result",
         "invitation.created_and_verified",
+        "invitation.email_sent",
       ]),
     );
     const verifiedEntry = ledger.body.data.find((entry: any) => entry.action === "invitation.created_and_verified");
@@ -342,7 +379,10 @@ describe("human approval and candidate consent gate", () => {
       target_id: recorded.id,
       status: "succeeded",
     });
-    expect(verifiedEntry.evidence).toMatchObject({ approval_id: approval.id, verified: true, delivery: "link_only_not_sent" });
+    expect(verifiedEntry.evidence).toMatchObject({ approval_id: approval.id, verified: true, delivery: "email_sent" });
+    const emailEntry = ledger.body.data.find((entry: any) => entry.action === "invitation.email_sent");
+    expect(emailEntry).toMatchObject({ target_type: "invitation", target_id: recorded.id, status: "succeeded" });
+    expect(emailEntry.evidence).toMatchObject({ approval_id: approval.id, candidate_id: AVERY });
     const approvedEntry = ledger.body.data.find((entry: any) => entry.action === "approval.approved");
     expect(approvedEntry.actor_id).toBe(ACME_OWNER_ID);
     expect(approvedEntry.evidence).toMatchObject({ consent_confirmed: true, consent_basis: "Candidate confirmed by phone on 16 Dec; note saved." });
@@ -352,6 +392,7 @@ describe("human approval and candidate consent gate", () => {
     expect(retry.status).toBe(409);
     await env.services.approvals.execute(approval.id);
     expect(env.fake.requests.filter((request) => request.route === "POST /assessment-invitations")).toHaveLength(1);
+    expect(env.fake.requests.filter((request) => request.route === "POST /assessment-invitations/:id/send")).toHaveLength(1);
     expect((await env.services.db.get<any>(`SELECT COUNT(*) AS count FROM outbox_events WHERE event_type = 'approval.execute'`))!.count).toBe(1);
     expect((await env.services.db.get<any>(`SELECT status FROM outbox_events WHERE event_type = 'approval.execute'`))!.status).toBe("published");
     void ORG_ID;

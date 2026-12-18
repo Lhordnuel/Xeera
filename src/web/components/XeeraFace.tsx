@@ -3,8 +3,9 @@ import { useId } from "react";
 export type XeeraMood = "idle" | "thinking" | "happy" | "listening";
 
 /**
- * Xeera's character: a small cat-eared robot with a dark visor, glowing eyes
- * and a navy hoodie with an X on the chest — tuned to Vaultio's calmer blue.
+ * Xeera's character: a small cat-eared robot with a glossy dark visor, glowing
+ * eyes and a navy hoodie with an X on the chest — tuned to Vaultio's calmer
+ * blue with soft 3D-style shading.
  *
  * - `XeeraFace` is the head-only mark used for avatars and chat bubbles.
  * - `XeeraCharacter` is the full waving character used on the landing page.
@@ -13,13 +14,16 @@ function useSvgIds() {
   const raw = useId().replace(/[^a-zA-Z0-9]/g, "");
   return {
     head: `xc-head-${raw}`,
+    headShade: `xc-hshade-${raw}`,
     ear: `xc-ear-${raw}`,
     earInner: `xc-ear-in-${raw}`,
     visor: `xc-visor-${raw}`,
     visorGlow: `xc-vglow-${raw}`,
     eye: `xc-eye-${raw}`,
     body: `xc-body-${raw}`,
+    bodyShade: `xc-bshade-${raw}`,
     hoodie: `xc-hoodie-${raw}`,
+    hoodieHi: `xc-hhood-${raw}`,
     glow: `xc-glow-${raw}`,
     halo: `xc-halo-${raw}`,
   };
@@ -28,52 +32,66 @@ function useSvgIds() {
 function Defs({ ids }: { ids: ReturnType<typeof useSvgIds> }) {
   return (
     <defs>
-      <linearGradient id={ids.head} x1="18%" y1="6%" x2="86%" y2="98%">
+      <radialGradient id={ids.head} cx="30%" cy="20%" r="88%">
         <stop offset="0%" stopColor="#ffffff" />
-        <stop offset="55%" stopColor="#eef2fd" />
-        <stop offset="100%" stopColor="#d5dff6" />
+        <stop offset="42%" stopColor="#f5f8ff" />
+        <stop offset="76%" stopColor="#e0e8fa" />
+        <stop offset="100%" stopColor="#c3d3f2" />
+      </radialGradient>
+      <linearGradient id={ids.headShade} x1="50%" y1="55%" x2="50%" y2="100%">
+        <stop offset="0%" stopColor="#9fb9ea" stopOpacity="0" />
+        <stop offset="100%" stopColor="#8ea9e2" stopOpacity="0.55" />
       </linearGradient>
-      <linearGradient id={ids.ear} x1="15%" y1="0%" x2="85%" y2="100%">
-        <stop offset="0%" stopColor="#3a78f4" />
-        <stop offset="55%" stopColor="#2f6cf2" />
-        <stop offset="100%" stopColor="#1b44a8" />
+      <linearGradient id={ids.ear} x1="18%" y1="0%" x2="82%" y2="100%">
+        <stop offset="0%" stopColor="#5a92ff" />
+        <stop offset="45%" stopColor="#2f6cf2" />
+        <stop offset="100%" stopColor="#1a43a6" />
       </linearGradient>
-      <linearGradient id={ids.earInner} x1="20%" y1="0%" x2="80%" y2="100%">
-        <stop offset="0%" stopColor="#c4deff" />
-        <stop offset="55%" stopColor="#8fbdfb" />
+      <radialGradient id={ids.earInner} cx="38%" cy="28%" r="85%">
+        <stop offset="0%" stopColor="#f0f8ff" />
+        <stop offset="45%" stopColor="#b6d7ff" />
         <stop offset="100%" stopColor="#5f97f0" />
+      </radialGradient>
+      <linearGradient id={ids.visor} x1="22%" y1="0%" x2="80%" y2="100%">
+        <stop offset="0%" stopColor="#1d2e4e" />
+        <stop offset="45%" stopColor="#0b1528" />
+        <stop offset="100%" stopColor="#03070f" />
       </linearGradient>
-      <linearGradient id={ids.visor} x1="20%" y1="0%" x2="80%" y2="100%">
-        <stop offset="0%" stopColor="#182742" />
-        <stop offset="55%" stopColor="#0b1528" />
-        <stop offset="100%" stopColor="#060c17" />
-      </linearGradient>
-      <radialGradient id={ids.visorGlow} cx="50%" cy="55%" r="55%">
-        <stop offset="0%" stopColor="#7fb0ff" stopOpacity="0.32" />
+      <radialGradient id={ids.visorGlow} cx="50%" cy="56%" r="55%">
+        <stop offset="0%" stopColor="#7fb0ff" stopOpacity="0.36" />
         <stop offset="100%" stopColor="#7fb0ff" stopOpacity="0" />
       </radialGradient>
-      <linearGradient id={ids.eye} x1="0%" y1="0%" x2="0%" y2="100%">
-        <stop offset="0%" stopColor="#f2f9ff" />
-        <stop offset="55%" stopColor="#b7d8ff" />
-        <stop offset="100%" stopColor="#7fb0ff" />
-      </linearGradient>
-      <linearGradient id={ids.body} x1="15%" y1="0%" x2="85%" y2="100%">
+      <radialGradient id={ids.eye} cx="42%" cy="34%" r="72%">
         <stop offset="0%" stopColor="#ffffff" />
-        <stop offset="60%" stopColor="#e9eefb" />
-        <stop offset="100%" stopColor="#cbd7f1" />
+        <stop offset="38%" stopColor="#e2f1ff" />
+        <stop offset="78%" stopColor="#9fc9ff" />
+        <stop offset="100%" stopColor="#74abff" />
+      </radialGradient>
+      <linearGradient id={ids.body} x1="18%" y1="0%" x2="84%" y2="100%">
+        <stop offset="0%" stopColor="#ffffff" />
+        <stop offset="52%" stopColor="#eef2fd" />
+        <stop offset="100%" stopColor="#c5d3f0" />
       </linearGradient>
-      <linearGradient id={ids.hoodie} x1="15%" y1="0%" x2="85%" y2="100%">
-        <stop offset="0%" stopColor="#22345c" />
-        <stop offset="50%" stopColor="#16264a" />
-        <stop offset="100%" stopColor="#0e1a33" />
+      <linearGradient id={ids.bodyShade} x1="50%" y1="0%" x2="50%" y2="100%">
+        <stop offset="0%" stopColor="#9fb6e4" stopOpacity="0.35" />
+        <stop offset="100%" stopColor="#9fb6e4" stopOpacity="0" />
+      </linearGradient>
+      <linearGradient id={ids.hoodie} x1="18%" y1="0%" x2="84%" y2="100%">
+        <stop offset="0%" stopColor="#30456f" />
+        <stop offset="42%" stopColor="#1b2d55" />
+        <stop offset="100%" stopColor="#0b1730" />
+      </linearGradient>
+      <linearGradient id={ids.hoodieHi} x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stopColor="#7fa4ff" stopOpacity="0.5" />
+        <stop offset="100%" stopColor="#7fa4ff" stopOpacity="0" />
       </linearGradient>
       <radialGradient id={ids.halo} cx="50%" cy="50%" r="50%">
-        <stop offset="0%" stopColor="#2f6cf2" stopOpacity="0.2" />
-        <stop offset="70%" stopColor="#2f6cf2" stopOpacity="0.05" />
+        <stop offset="0%" stopColor="#2f6cf2" stopOpacity="0.22" />
+        <stop offset="65%" stopColor="#2f6cf2" stopOpacity="0.06" />
         <stop offset="100%" stopColor="#2f6cf2" stopOpacity="0" />
       </radialGradient>
-      <filter id={ids.glow} x="-70%" y="-70%" width="240%" height="240%">
-        <feGaussianBlur stdDeviation="3" result="blur" />
+      <filter id={ids.glow} x="-80%" y="-80%" width="260%" height="260%">
+        <feGaussianBlur stdDeviation="3.4" result="blur" />
         <feMerge>
           <feMergeNode in="blur" />
           <feMergeNode in="blur" />
@@ -110,22 +128,25 @@ function Eyes({
   arcSpan: number;
 }) {
   const half = arcSpan / 2;
-  const peak = cy - ry * 1.9;
-  const arc = (cx: number) => `M${cx - half} ${cy + ry * 0.45} Q${cx} ${peak} ${cx + half} ${cy + ry * 0.45}`;
+  const peak = cy - ry * 1.95;
+  const baseY = cy + ry * 0.42;
+  const arc = (cx: number) => `M${cx - half} ${baseY} Q${cx} ${peak} ${cx + half} ${baseY}`;
   return (
     <>
       <g className="xc-eyes xc-eyes-happy" filter={`url(#${ids.glow})`}>
-        <path d={arc(leftX)} fill="none" stroke={`url(#${ids.eye})`} strokeWidth={ry * 0.58} strokeLinecap="round" />
-        <path d={arc(rightX)} fill="none" stroke={`url(#${ids.eye})`} strokeWidth={ry * 0.58} strokeLinecap="round" />
+        <path d={arc(leftX)} fill="none" stroke={`url(#${ids.eye})`} strokeWidth={ry * 0.58} strokeLinecap="round" transform={`rotate(-6 ${leftX} ${cy})`} />
+        <path d={arc(rightX)} fill="none" stroke={`url(#${ids.eye})`} strokeWidth={ry * 0.58} strokeLinecap="round" transform={`rotate(6 ${rightX} ${cy})`} />
       </g>
       <g className="xc-eyes-open" filter={`url(#${ids.glow})`}>
         <g className="xc-eye-open xc-eye-open-l">
           <ellipse cx={leftX} cy={cy} rx={rx} ry={ry} fill={`url(#${ids.eye})`} />
-          <circle cx={leftX - rx * 0.28} cy={cy - ry * 0.34} r={rx * 0.26} fill="#ffffff" opacity="0.92" />
+          <ellipse cx={leftX} cy={cy + ry * 0.08} rx={rx * 0.52} ry={ry * 0.6} fill="#ffffff" opacity="0.78" />
+          <circle cx={leftX - rx * 0.3} cy={cy - ry * 0.38} r={rx * 0.22} fill="#ffffff" opacity="0.95" />
         </g>
         <g className="xc-eye-open xc-eye-open-r">
           <ellipse cx={rightX} cy={cy} rx={rx} ry={ry} fill={`url(#${ids.eye})`} />
-          <circle cx={rightX - rx * 0.28} cy={cy - ry * 0.34} r={rx * 0.26} fill="#ffffff" opacity="0.92" />
+          <ellipse cx={rightX} cy={cy + ry * 0.08} rx={rx * 0.52} ry={ry * 0.6} fill="#ffffff" opacity="0.78" />
+          <circle cx={rightX - rx * 0.3} cy={cy - ry * 0.38} r={rx * 0.22} fill="#ffffff" opacity="0.95" />
         </g>
       </g>
     </>
@@ -155,34 +176,37 @@ export function XeeraFace({
     >
       <svg className="xf-svg" viewBox="0 0 160 150" width={size} height={size} focusable="false">
         <Defs ids={ids} />
-        <circle cx="80" cy="88" r="70" fill={`url(#${ids.halo})`} />
+        <circle cx="80" cy="84" r="72" fill={`url(#${ids.halo})`} />
         <g className="xc-float xc-float-face">
           {/* Ears */}
-          <path d="M48 74 C36 60 26 42 22 22 C40 20 63 28 79 45 Z" fill={`url(#${ids.ear})`} stroke="#2458cc" strokeWidth="3" strokeLinejoin="round" />
-          <path d="M112 74 C124 60 134 42 138 22 C120 20 97 28 81 45 Z" fill={`url(#${ids.ear})`} stroke="#1f4cba" strokeWidth="3" strokeLinejoin="round" />
-          <path className="xc-ear-inner" d="M47 65 C38 54 31 42 28 31 C41 31 56 37 67 48 Z" fill={`url(#${ids.earInner})`} />
-          <path className="xc-ear-inner" d="M113 65 C122 54 129 42 132 31 C119 31 104 37 93 48 Z" fill={`url(#${ids.earInner})`} />
+          <path d="M50 70 C38 56 28 38 25 17 C45 14 67 24 82 42 Z" fill={`url(#${ids.ear})`} stroke="#2458cc" strokeWidth="2.6" strokeLinejoin="round" />
+          <path d="M110 70 C122 56 132 38 135 17 C115 14 93 24 78 42 Z" fill={`url(#${ids.ear})`} stroke="#1f4cba" strokeWidth="2.6" strokeLinejoin="round" />
+          <path d="M47 58 C39 47 33 36 31 26 C44 26 58 32 69 43" fill="none" stroke="#8fb9ff" strokeOpacity="0.5" strokeWidth="2" strokeLinecap="round" />
+          <path className="xc-ear-inner" d="M50 62 C42 51 35 39 32 28 C46 27 62 34 73 46 Z" fill={`url(#${ids.earInner})`} />
+          <path className="xc-ear-inner" d="M110 62 C118 51 125 39 128 28 C114 27 98 34 87 46 Z" fill={`url(#${ids.earInner})`} />
 
           {/* Helmet */}
-          <rect x="22" y="42" width="116" height="94" rx="46" fill={`url(#${ids.head})`} stroke="#cfdbf3" strokeWidth="1.4" />
-          <ellipse cx="60" cy="60" rx="24" ry="9" fill="#ffffff" opacity="0.85" transform="rotate(-14 60 60)" />
-          <path d="M30 112 C44 134 116 134 130 112 C120 130 40 130 30 112 Z" fill="#bccdf0" opacity="0.45" />
+          <rect x="24" y="36" width="112" height="96" rx="46" fill={`url(#${ids.head})`} stroke="#cfdbf3" strokeWidth="1.4" />
+          <rect x="24" y="36" width="112" height="96" rx="46" fill={`url(#${ids.headShade})`} opacity="0.5" />
+          <path d="M38 58 C44 48 58 43 74 42" fill="none" stroke="#ffffff" strokeOpacity="0.95" strokeWidth="4.5" strokeLinecap="round" />
+          <path d="M128 66 C133 84 129 106 118 120" fill="none" stroke="#9cc0ff" strokeOpacity="0.45" strokeWidth="3.2" strokeLinecap="round" />
 
           {/* Visor */}
-          <rect x="37" y="59" width="86" height="61" rx="30.5" fill={`url(#${ids.visor})`} />
-          <ellipse cx="80" cy="92" rx="34" ry="18" fill={`url(#${ids.visorGlow})`} />
-          <path d="M49 71 C58 64 76 62 93 64" fill="none" stroke="#ffffff" strokeOpacity="0.18" strokeWidth="4" strokeLinecap="round" />
+          <rect x="40" y="55" width="80" height="64" rx="32" fill={`url(#${ids.visor})`} />
+          <ellipse cx="80" cy="90" rx="34" ry="20" fill={`url(#${ids.visorGlow})`} />
+          <path d="M52 71 C61 63 79 60 96 62" fill="none" stroke="#ffffff" strokeOpacity="0.15" strokeWidth="3.6" strokeLinecap="round" />
+          <path d="M48 82 C49 78 52 75 56 73" fill="none" stroke="#ffffff" strokeOpacity="0.08" strokeWidth="3" strokeLinecap="round" />
 
-          <Eyes ids={ids} leftX={64} rightX={96} cy={90} rx={9.5} ry={12} arcSpan={25} />
+          <Eyes ids={ids} leftX={61} rightX={99} cy={90} rx={9} ry={12} arcSpan={21} />
 
           {/* Thinking dots */}
           <g className="xc-think-dots" fill="#7fb0ff">
-            <circle cx="124" cy="36" r="3.2" />
-            <circle cx="135" cy="28" r="3.2" />
-            <circle cx="146" cy="20" r="3.2" />
+            <circle cx="124" cy="34" r="3.2" />
+            <circle cx="135" cy="26" r="3.2" />
+            <circle cx="146" cy="18" r="3.2" />
           </g>
         </g>
-        <Sparkle x={140} y={44} scale={0.85} />
+        <Sparkle x={141} y={44} scale={0.82} />
       </svg>
     </span>
   );
@@ -214,27 +238,30 @@ export function XeeraCharacter({
     >
       <svg className="xf-svg" viewBox="0 0 220 250" width={width} height={size} focusable="false">
         <Defs ids={ids} />
-        <ellipse cx="110" cy="240" rx="54" ry="7" fill="#0d1b2e" opacity="0.1" />
+        <ellipse cx="110" cy="241" rx="52" ry="6.5" fill="#0d1b2e" opacity="0.12" />
         <circle cx="110" cy="140" r="108" fill={`url(#${ids.halo})`} />
 
         <g className="xc-float">
           {/* Ears */}
-          <path d="M74 74 C60 58 48 38 44 16 C66 14 92 24 108 45 Z" fill={`url(#${ids.ear})`} stroke="#2458cc" strokeWidth="3.4" strokeLinejoin="round" />
-          <path d="M146 74 C160 58 172 38 176 16 C154 14 128 24 112 45 Z" fill={`url(#${ids.ear})`} stroke="#1f4cba" strokeWidth="3.4" strokeLinejoin="round" />
-          <path className="xc-ear-inner" d="M73 65 C63 53 54 39 51 27 C66 27 84 34 96 47 Z" fill={`url(#${ids.earInner})`} />
-          <path className="xc-ear-inner" d="M147 65 C157 53 166 39 169 27 C154 27 136 34 124 47 Z" fill={`url(#${ids.earInner})`} />
+          <path d="M72 76 C56 60 42 38 38 14 C62 10 92 22 110 46 Z" fill={`url(#${ids.ear})`} stroke="#2458cc" strokeWidth="3.2" strokeLinejoin="round" />
+          <path d="M148 76 C164 60 178 38 182 14 C158 10 128 22 110 46 Z" fill={`url(#${ids.ear})`} stroke="#1f4cba" strokeWidth="3.2" strokeLinejoin="round" />
+          <path d="M68 64 C58 51 49 37 45 24 C62 24 80 32 95 46" fill="none" stroke="#8fb9ff" strokeOpacity="0.5" strokeWidth="2.6" strokeLinecap="round" />
+          <path className="xc-ear-inner" d="M71 66 C60 53 50 38 46 25 C64 24 84 33 98 48 Z" fill={`url(#${ids.earInner})`} />
+          <path className="xc-ear-inner" d="M149 66 C160 53 170 38 174 25 C156 24 136 33 122 48 Z" fill={`url(#${ids.earInner})`} />
 
           {/* Helmet */}
-          <rect x="46" y="40" width="128" height="104" rx="51" fill={`url(#${ids.head})`} stroke="#cfdbf3" strokeWidth="1.6" />
-          <ellipse cx="88" cy="60" rx="27" ry="10" fill="#ffffff" opacity="0.85" transform="rotate(-14 88 60)" />
-          <path d="M56 118 C72 144 148 144 164 118 C150 138 70 138 56 118 Z" fill="#bccdf0" opacity="0.45" />
+          <rect x="40" y="36" width="140" height="114" rx="56" fill={`url(#${ids.head})`} stroke="#cfdbf3" strokeWidth="1.6" />
+          <rect x="40" y="36" width="140" height="114" rx="56" fill={`url(#${ids.headShade})`} opacity="0.5" />
+          <path d="M56 64 C64 50 82 44 104 42" fill="none" stroke="#ffffff" strokeOpacity="0.95" strokeWidth="5.2" strokeLinecap="round" />
+          <path d="M174 74 C180 96 174 122 160 138" fill="none" stroke="#9cc0ff" strokeOpacity="0.45" strokeWidth="3.8" strokeLinecap="round" />
 
           {/* Visor */}
-          <rect x="63" y="57" width="94" height="68" rx="34" fill={`url(#${ids.visor})`} />
-          <ellipse cx="110" cy="94" rx="38" ry="20" fill={`url(#${ids.visorGlow})`} />
-          <path d="M77 70 C87 62 107 60 126 62" fill="none" stroke="#ffffff" strokeOpacity="0.18" strokeWidth="4.4" strokeLinecap="round" />
+          <rect x="60" y="55" width="100" height="76" rx="38" fill={`url(#${ids.visor})`} />
+          <ellipse cx="110" cy="94" rx="42" ry="23" fill={`url(#${ids.visorGlow})`} />
+          <path d="M76 72 C88 62 112 59 132 62" fill="none" stroke="#ffffff" strokeOpacity="0.15" strokeWidth="4.2" strokeLinecap="round" />
+          <path d="M70 86 C71 80 75 76 81 73" fill="none" stroke="#ffffff" strokeOpacity="0.08" strokeWidth="3.4" strokeLinecap="round" />
 
-          <Eyes ids={ids} leftX={92} rightX={128} cy={92} rx={10.5} ry={13.5} arcSpan={27} />
+          <Eyes ids={ids} leftX={88} rightX={132} cy={94} rx={10.5} ry={14} arcSpan={24} />
 
           {/* Thinking dots */}
           <g className="xc-think-dots" fill="#7fb0ff">
@@ -244,50 +271,66 @@ export function XeeraCharacter({
           </g>
 
           {/* Legs */}
-          <rect x="86" y="206" width="20" height="28" rx="10" fill={`url(#${ids.body})`} />
-          <rect x="114" y="206" width="20" height="28" rx="10" fill={`url(#${ids.body})`} />
+          <rect x="88" y="208" width="20" height="30" rx="10" fill={`url(#${ids.body})`} />
+          <rect x="112" y="208" width="20" height="30" rx="10" fill={`url(#${ids.body})`} />
+          <rect x="88" y="208" width="20" height="14" rx="7" fill="#8ea9dc" opacity="0.35" />
+          <rect x="112" y="208" width="20" height="14" rx="7" fill="#8ea9dc" opacity="0.35" />
 
           {/* Boots */}
           <g>
-            <path d="M72 222 C72 217 76 214 81 214 L104 214 C110 214 114 218 114 224 L114 230 C114 235 110 238 104 238 L82 238 C76 238 72 234 72 229 Z" fill={`url(#${ids.body})`} stroke="#cfdbf3" strokeWidth="1.2" />
-            <rect x="72" y="231" width="42" height="8" rx="4" fill="#2f6cf2" />
-            <path d="M84 220 C90 226 100 226 106 220" fill="none" stroke="#1b2c52" strokeWidth="2.4" strokeLinecap="round" opacity="0.65" />
-            <path d="M108 222 C108 217 112 214 117 214 L140 214 C146 214 150 218 150 224 L150 230 C150 235 146 238 140 238 L118 238 C112 238 108 234 108 229 Z" fill={`url(#${ids.body})`} stroke="#cfdbf3" strokeWidth="1.2" />
-            <rect x="108" y="231" width="42" height="8" rx="4" fill="#2f6cf2" />
-            <path d="M120 220 C126 226 136 226 142 220" fill="none" stroke="#1b2c52" strokeWidth="2.4" strokeLinecap="round" opacity="0.65" />
+            <path d="M70 228 C70 222 74 219 80 219 L104 219 C111 219 115 223 115 229 L115 236 C115 241 111 244 104 244 L80 244 C74 244 70 240 70 235 Z" fill={`url(#${ids.body})`} stroke="#cfdbf3" strokeWidth="1.2" />
+            <rect x="70" y="237" width="45" height="8" rx="4" fill="#2f6cf2" />
+            <rect x="70" y="241.5" width="45" height="3.5" rx="1.75" fill="#1b44a8" opacity="0.7" />
+            <path d="M82 225 C89 232 100 232 107 225" fill="none" stroke="#1b2c52" strokeWidth="2.4" strokeLinecap="round" opacity="0.6" />
+            <path d="M78 222 C84 221 94 221 100 222" fill="none" stroke="#ffffff" strokeOpacity="0.8" strokeWidth="2.2" strokeLinecap="round" />
+            <path d="M105 228 C105 222 109 219 115 219 L139 219 C146 219 150 223 150 229 L150 236 C150 241 146 244 139 244 L115 244 C109 244 105 240 105 235 Z" fill={`url(#${ids.body})`} stroke="#cfdbf3" strokeWidth="1.2" />
+            <rect x="105" y="237" width="45" height="8" rx="4" fill="#2f6cf2" />
+            <rect x="105" y="241.5" width="45" height="3.5" rx="1.75" fill="#1b44a8" opacity="0.7" />
+            <path d="M117 225 C124 232 135 232 142 225" fill="none" stroke="#1b2c52" strokeWidth="2.4" strokeLinecap="round" opacity="0.6" />
+            <path d="M113 222 C119 221 129 221 135 222" fill="none" stroke="#ffffff" strokeOpacity="0.8" strokeWidth="2.2" strokeLinecap="round" />
           </g>
 
           {/* Hoodie collar */}
-          <path d="M64 142 C76 128 144 128 156 142 C168 154 164 172 152 176 L68 176 C56 172 52 154 64 142 Z" fill="#14223f" />
+          <path d="M62 144 C76 129 144 129 158 144 C170 156 166 174 153 178 L67 178 C54 174 50 156 62 144 Z" fill="#13203c" />
+          <path d="M74 150 C88 141 132 141 146 150" fill="none" stroke="#2c416f" strokeWidth="2.6" strokeLinecap="round" opacity="0.7" />
 
           {/* Left sleeve (resting) */}
-          <path d="M78 156 C60 160 49 181 51 201 C55 210 70 210 76 201 C80 187 86 172 90 163 Z" fill="#182a4e" />
-          <path d="M60 190 C64 196 70 198 76 196" fill="none" stroke="#2a3f6d" strokeWidth="2.4" strokeLinecap="round" opacity="0.7" />
+          <path d="M80 157 C62 161 50 182 52 202 C56 212 72 212 78 202 C82 188 88 173 92 164 Z" fill="#172a4f" />
+          <path d="M62 186 C66 194 72 198 78 198" fill="none" stroke="#33497a" strokeWidth="2.4" strokeLinecap="round" opacity="0.7" />
 
           {/* Hoodie body */}
-          <path d="M78 153 C88 147 132 147 142 153 C154 171 158 199 152 215 C136 223 84 223 68 215 C62 199 66 171 78 153 Z" fill={`url(#${ids.hoodie})`} />
-          <path d="M110 154 C106 176 106 198 108 219" fill="none" stroke="#0b1528" strokeWidth="2.6" opacity="0.55" />
-          <path d="M94 160 C89 178 89 200 94 218" fill="none" stroke="#2c416f" strokeWidth="2.2" opacity="0.55" />
-          <path d="M74 208 C90 216 130 216 146 208" fill="none" stroke="#0b1528" strokeWidth="2.2" opacity="0.4" />
+          <path d="M80 155 C90 148 130 148 140 155 C152 173 156 200 150 217 C134 225 86 225 70 217 C64 200 68 173 80 155 Z" fill={`url(#${ids.hoodie})`} />
+          <path d="M82 157 C90 151 104 149 112 149 L100 222 C86 222 76 220 70 217 C64 200 68 173 82 157 Z" fill={`url(#${ids.hoodieHi})`} opacity="0.5" />
+          <path d="M110 156 C106 178 106 200 108 222" fill="none" stroke="#081124" strokeWidth="2.6" opacity="0.6" />
+          <path d="M95 162 C90 180 90 202 95 221" fill="none" stroke="#31466f" strokeWidth="2.2" opacity="0.55" />
+          <path d="M74 208 C90 217 130 217 146 208" fill="none" stroke="#081124" strokeWidth="2.2" opacity="0.45" />
 
           {/* X emblem */}
-          <g transform="translate(128 168)" stroke="#a9d1ff" strokeWidth="4.8" strokeLinecap="round">
-            <path d="M0 0 L15 15" />
-            <path d="M15 0 L0 15" />
+          <g transform="translate(126 167)">
+            <g stroke="#2f6cf2" strokeWidth="7.4" strokeLinecap="round" opacity="0.45">
+              <path d="M0 0 L16 16" />
+              <path d="M16 0 L0 16" />
+            </g>
+            <g stroke="#a9d1ff" strokeWidth="4.8" strokeLinecap="round">
+              <path d="M0 0 L16 16" />
+              <path d="M16 0 L0 16" />
+            </g>
           </g>
 
           {/* Waving arm */}
           <g className="xc-arm">
-            <path d="M141 155 C156 148 172 150 182 157 C189 162 188 173 181 177 C169 181 155 179 145 174 Z" fill="#182a4e" />
-            <path d="M170 151 C174 156 176 166 174 176" fill="none" stroke="#2a3f6d" strokeWidth="2.4" strokeLinecap="round" opacity="0.7" />
-            <circle cx="181" cy="151" r="6.6" fill={`url(#${ids.body})`} stroke="#cfdbf3" strokeWidth="1" />
-            <circle cx="189" cy="165" r="13.8" fill={`url(#${ids.body})`} stroke="#cfdbf3" strokeWidth="1.2" />
-            <path d="M181 161 C185 163.5 189 163.5 194 161" fill="none" stroke="#b9c9ea" strokeWidth="1.8" strokeLinecap="round" />
+            <path d="M139 155 C155 148 172 149 184 156 C191 161 190 174 181 178 C168 182 154 180 144 175 Z" fill="#172a4f" />
+            <path d="M166 152 C172 158 175 168 173 178" fill="none" stroke="#33497a" strokeWidth="2.4" strokeLinecap="round" opacity="0.7" />
+            <ellipse cx="181" cy="168" rx="5.6" ry="11.4" fill="#0f1b33" transform="rotate(16 181 168)" />
+            <circle cx="179" cy="149" r="7" fill={`url(#${ids.body})`} stroke="#c3d2f0" strokeWidth="1.2" />
+            <circle cx="188" cy="164" r="14.2" fill={`url(#${ids.body})`} stroke="#c3d2f0" strokeWidth="1.3" />
+            <path d="M180 160 C184 162.6 189 162.6 194 160" fill="none" stroke="#b3c5e8" strokeWidth="1.9" strokeLinecap="round" />
+            <path d="M183 170 C187 172 191 171.5 194 169" fill="none" stroke="#b3c5e8" strokeWidth="1.7" strokeLinecap="round" opacity="0.8" />
           </g>
         </g>
 
-        <Sparkle x={30} y={38} scale={1} />
-        <Sparkle x={196} y={46} scale={0.72} className="xc-spark xc-spark-2" />
+        <Sparkle x={28} y={36} scale={1} />
+        <Sparkle x={196} y={44} scale={0.72} className="xc-spark xc-spark-2" />
       </svg>
     </span>
   );

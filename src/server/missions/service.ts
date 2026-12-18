@@ -700,6 +700,7 @@ export class MissionService {
             ? `${summary.unreviewed.length} applicant${summary.unreviewed.length === 1 ? "" : "s"} could not be fully reviewed; the report lists why.`
             : null,
           "Every finding is evidence-labelled for human review. Xeera has not rejected or contacted anyone.",
+          "When you're ready, open the report and choose **Prepare invitation** for anyone you'd like to invite — once you approve and confirm consent, Vaultio emails the invite for me. After that, just ask me to follow up with anyone who hasn't started.",
         ].filter(Boolean).join("\n\n");
         await this.db.run(
           `INSERT INTO messages (id, conversation_id, role, content, metadata, dedupe_key, created_at)

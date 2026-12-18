@@ -134,6 +134,53 @@ export const tools = {
       return context.client.createInvitation(input, key);
     },
   }),
+  "vaultio.send_invitation_email": defineTool({
+    name: "vaultio.send_invitation_email",
+    description:
+      "Email an approved assessment invitation link to the candidate through Vaultio's email service. Requires human approval and recorded candidate consent.",
+    scopes: ["assessment:invite"],
+    risk: "write",
+    inputSchema: z.object({
+      invitation_id: z.string().uuid(),
+      role_id: roleId,
+      candidate_id: candidateId,
+      custom_message: z.string().max(2000).nullable().optional(),
+      consent: z.object({ confirmed: z.literal(true), basis: z.string().min(3).max(500) }),
+    }),
+    outputSchema: z.unknown(),
+    execute: (input, context) => {
+      const key = context.approvalIdempotencyKey;
+      if (!key) throw new Error("Missing approval idempotency key");
+      return context.client.sendInvitationEmail(
+        input.invitation_id,
+        { candidate_id: input.candidate_id, consent: input.consent, custom_message: input.custom_message ?? null },
+        `${key}:email:${input.candidate_id}`,
+      );
+    },
+  }),
+  "vaultio.send_follow_up": defineTool({
+    name: "vaultio.send_follow_up",
+    description:
+      "Email a gentle follow-up reminder to an invited candidate who has not completed the assessment yet. Requires human approval; the original invitation recorded candidate consent.",
+    scopes: ["assessment:invite"],
+    risk: "write",
+    inputSchema: z.object({
+      invitation_id: z.string().uuid(),
+      role_id: roleId,
+      candidate_id: candidateId,
+      custom_message: z.string().max(2000).nullable().optional(),
+    }),
+    outputSchema: z.unknown(),
+    execute: (input, context) => {
+      const key = context.approvalIdempotencyKey;
+      if (!key) throw new Error("Missing approval idempotency key");
+      return context.client.sendFollowUpEmail(
+        input.invitation_id,
+        { candidate_id: input.candidate_id, custom_message: input.custom_message ?? null },
+        `${key}:followup:${input.candidate_id}`,
+      );
+    },
+  }),
 
   // -------------------------------------------------------------------------
   // Talent-account reads (the connected key is a personal Vaultio talent key).

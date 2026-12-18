@@ -36,6 +36,8 @@ describe("typed tool registry and deterministic policy", () => {
       "vaultio.list_applicants",
       "vaultio.list_roles",
       "vaultio.me",
+      "vaultio.send_follow_up",
+      "vaultio.send_invitation_email",
       "vaultio.talent_evidence",
       "vaultio.talent_job_matches",
       "vaultio.talent_profile",
@@ -46,7 +48,11 @@ describe("typed tool registry and deterministic policy", () => {
       expect(["read", "write"]).toContain(tool.risk);
       expect(isProhibitedTool(name)).toBe(false);
     }
-    expect(toolNames.filter((name) => getTool(name)!.risk === "write")).toEqual(["vaultio.create_invitation"]);
+    expect(toolNames.filter((name) => getTool(name)!.risk === "write")).toEqual([
+      "vaultio.create_invitation",
+      "vaultio.send_follow_up",
+      "vaultio.send_invitation_email",
+    ]);
     expect(getTool("vaultio.reject_candidate")).toBeUndefined();
     expect(getTool("vaultio.call_any_endpoint")).toBeUndefined();
     expect(isProhibitedTool("vaultio.reject_candidate")).toBe(true);

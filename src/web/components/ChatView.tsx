@@ -383,6 +383,12 @@ export function ChatView({
       case "open_computer":
         onToast("info", "Xeera's activity is recorded in the audit ledger.");
         break;
+      case "follow_up_pending":
+        void send({ content: "Follow up with candidates who haven't taken the assessment", action: "follow_up_pending" });
+        break;
+      case "follow_up_status":
+        void send({ content: "Who hasn't taken the assessment yet?", action: "follow_up_status" });
+        break;
       default:
         if (action.prompt) void send({ content: action.prompt });
         else if (action.label) void send({ content: action.label });
@@ -482,6 +488,7 @@ export function ChatView({
                     ) : (
                       <>
                         <button type="button" className="chip" onClick={() => void send({ content: "Screen the applicants" })}>Screen the applicants</button>
+                        <button type="button" className="chip" onClick={() => void send({ content: "Follow up with candidates who haven't taken the assessment", action: "follow_up_pending" })}>Follow up with pending candidates</button>
                         <button type="button" className="chip" onClick={() => void openApprovals()}>Approvals</button>
                       </>
                     )}

@@ -605,6 +605,10 @@ export interface FakeVaultioState {
   invitationsById: Map<string, VaultioInvitation>;
   invitationIdempotency: Map<string, { signature: string; invitationId: string }>;
   invitationPostCounts: Map<string, number>;
+  candidateEmails: Record<string, string>;
+  sentInvitationEmails: Array<{ invitationId: string; candidateId: string; roleId: string; idempotencyKey: string; recipientMasked: string; sentAt: string; messageId: string }>;
+  sentFollowUps: Array<{ invitationId: string; candidateId: string; roleId: string; idempotencyKey: string; recipientMasked: string; sentAt: string; messageId: string }>;
+  emailIdempotency: Map<string, { signature: string; status: number; response: any }>;
   expectedApiKey: string | null;
   /** Extra keys issued by the fake OAuth token exchange. */
   acceptedKeys: Map<string, { accountType: "organization" | "talent"; scopes: string[] }>;
@@ -641,6 +645,8 @@ const ROUTES: Array<{ key: string; method: string; pattern: RegExp; params: stri
   { key: "GET /candidates/:id/evidence", method: "GET", pattern: /^\/candidates\/([^/]+)\/evidence$/, params: ["candidate_id"] },
   { key: "POST /assessment-invitations", method: "POST", pattern: /^\/assessment-invitations$/, params: [] },
   { key: "GET /assessment-invitations/:id", method: "GET", pattern: /^\/assessment-invitations\/([^/]+)$/, params: ["invitation_id"] },
+  { key: "POST /assessment-invitations/:id/send", method: "POST", pattern: /^\/assessment-invitations\/([^/]+)\/send$/, params: ["invitation_id"] },
+  { key: "POST /assessment-invitations/:id/follow-up", method: "POST", pattern: /^\/assessment-invitations\/([^/]+)\/follow-up$/, params: ["invitation_id"] },
   { key: "POST /oauth/token", method: "POST", pattern: /^\/oauth\/token$/, params: [] },
   { key: "GET /talent/profile", method: "GET", pattern: /^\/talent\/profile$/, params: [] },
   { key: "GET /talent/evidence", method: "GET", pattern: /^\/talent\/evidence$/, params: [] },
@@ -697,6 +703,10 @@ export async function startFakeVaultio(options: {
     invitationsById: new Map(),
     invitationIdempotency: new Map(),
     invitationPostCounts: new Map(),
+    candidateEmails: {},
+    sentInvitationEmails: [],
+    sentFollowUps: [],
+    emailIdempotency: new Map(),
     expectedApiKey: options.apiKey === undefined ? (accountType === "talent" ? TALENT_API_KEY : TEST_API_KEY) : options.apiKey,
     acceptedKeys: new Map(),
     oauthCodes: new Map(),
@@ -1017,6 +1027,62 @@ export async function startFakeVaultio(options: {
         const found = state.invitationsById.get(params.invitation_id);
         if (!found) { send(res, 404, errorEnvelope(404, "not_found", "Invitation not found")); return; }
         send(res, 200, envelope(found));
+        return;
+      }
+
+      if (route.key === "POST /assessment-invitations/:id/send" || route.key === "POST /assessment-invitations/:id/follow-up") {
+        const isFollowUp = route.key.endsWith("/follow-up");
+        const idemKey = String(req.headers["idempotency-key"] ?? "");
+        if (!idemKey) { send(res, 400, errorEnvelope(400, "idempotency_key_required", "Provide an Idempotency-Key header")); return; }
+        const invite = state.invitationsById.get(params.invitation_id);
+        if (!invite) { send(res, 404, errorEnvelope(404, "not_found", "Invitation not found")); return; }
+        const candidateId = typeof body?.candidate_id === "string" ? body.candidate_id : "";
+        if (!candidateId) { send(res, 400, errorEnvelope(400, "validation_error", "candidate_id is required")); return; }
+        if (!isFollowUp) {
+          const consent = body?.consent;
+          if (!consent || consent.confirmed !== true || typeof consent.basis !== "string" || !consent.basis.trim()) {
+            send(res, 422, errorEnvelope(422, "candidate_consent_required", "Sending an invitation email requires consent.confirmed = true and consent.basis"));
+            return;
+          }
+        }
+        const signature = JSON.stringify({ isFollowUp, invitationId: invite.id, candidateId, consent: body?.consent ?? null, custom_message: body?.custom_message ?? null });
+        const idemCacheKey = `${route.key}:${idemKey}`;
+        const prior = state.emailIdempotency.get(idemCacheKey);
+        if (prior) {
+          if (prior.signature !== signature) {
+            send(res, 409, errorEnvelope(409, "idempotency_key_reuse", "This Idempotency-Key was already used with a different request body"));
+            return;
+          }
+          send(res, prior.status, prior.response, { "Idempotent-Replayed": "true" });
+          return;
+        }
+        const email = state.candidateEmails[candidateId] ?? `${candidateId}@example.xeera.dev`;
+        const masked = `${email.slice(0, 1)}****@${email.split("@")[1] ?? "example.xeera.dev"}`;
+        const sentAt = new Date().toISOString();
+        const messageId = `fake-message-${state.sentInvitationEmails.length + state.sentFollowUps.length + 1}`;
+        if (isFollowUp) {
+          const attempts = state.evidenceByCandidate[candidateId]?.assessment_attempts ?? [];
+          const completed = attempts.some((attempt) => (!attempt.role_id || attempt.role_id === invite.role_id) && (Boolean(attempt.completed_at) || attempt.status === "completed"));
+          if (completed) {
+            send(res, 409, errorEnvelope(409, "assessment_already_completed", "This candidate has already completed the assessment; no follow-up was sent."));
+            return;
+          }
+          state.sentFollowUps.push({ invitationId: invite.id, candidateId, roleId: invite.role_id, idempotencyKey: idemKey, recipientMasked: masked, sentAt, messageId });
+          const response = envelope({
+            sent: true, follow_up: true, delivery: "follow_up_email_sent", invitation_id: invite.id, candidate_id: candidateId,
+            role_id: invite.role_id, recipient_masked: masked, message_id: messageId, sent_at: sentAt,
+          });
+          state.emailIdempotency.set(idemCacheKey, { signature, status: 200, response });
+          send(res, 200, response);
+          return;
+        }
+        state.sentInvitationEmails.push({ invitationId: invite.id, candidateId, roleId: invite.role_id, idempotencyKey: idemKey, recipientMasked: masked, sentAt, messageId });
+        const response = envelope({
+          sent: true, delivery: "email_sent", invitation_id: invite.id, candidate_id: candidateId,
+          role_id: invite.role_id, recipient_masked: masked, message_id: messageId, sent_at: sentAt,
+        });
+        state.emailIdempotency.set(idemCacheKey, { signature, status: 200, response });
+        send(res, 200, response);
         return;
       }
 

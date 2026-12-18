@@ -725,7 +725,10 @@ function FindingRow({ finding, actions, missionId, existing }: { finding: Findin
       {error ? <div className="inline-error">{error}</div> : null}
       <div className="finding-actions">
         {existing ? (
-          <span className="muted small">Invitation: <StatusPill status={existing.status} /> {existing.execution_status.replace(/_/g, " ")}</span>
+          <span className="muted small">
+            Invitation: <StatusPill status={existing.status} /> {existing.execution_status.replace(/_/g, " ")}
+            {existing.result?.email_sent ? ` · emailed to ${existing.result.recipient_masked}` : ""}
+          </span>
         ) : (
           <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void prepareInvitation()}>Prepare invitation</button>
         )}
@@ -780,26 +783,40 @@ export function ReportPanelView({ mission, report, approvals, actions }: { missi
 }
 
 function approvalExecutionLabel(approval: ApprovalView): string {
-  if (approval.status === "rejected") return "Rejected — not executed";
+  const followUp = approval.action_type === "assessment_follow_up";
+  if (approval.status === "rejected") return followUp ? "Rejected - nothing was sent" : "Rejected - not executed";
   if (approval.status === "pending") return "Awaiting your decision";
-  if (approval.status === "executed" && approval.execution_status === "succeeded") return "Link created and verified";
-  if (approval.execution_status === "failed") return "Execution failed — unverified";
+  if (approval.status === "executed" && approval.execution_status === "succeeded") {
+    if (followUp) {
+      const count = approval.result?.sent_count ?? 0;
+      return count > 0 ? `Follow-up${count === 1 ? "" : "s"} sent to ${count} candidate${count === 1 ? "" : "s"}` : "Nothing was sent";
+    }
+    if (approval.result?.email_sent) return `Invite emailed to ${approval.result.recipient_masked ?? "the candidate"} - link verified`;
+    if (approval.result?.email_sent === false) return "Link created and verified - email not sent";
+    return "Link created and verified";
+  }
+  if (approval.execution_status === "failed") return approval.result?.invite_url ? "Link verified - email not sent" : "Execution failed - unverified";
   if (approval.execution_status === "blocked") return "Execution blocked";
   return approval.execution_status.replace(/_/g, " ");
 }
+
+const FOLLOW_UP_SKIP_LABELS: Record<string, string> = {
+  already_completed: "already completed the assessment",
+  followed_up_recently: "followed up recently",
+};
 
 export function ApprovalCardView({ approval: initial, actions, onUpdated }: { approval: ApprovalView; actions: CardActions; onUpdated?: (approval: ApprovalView) => void }) {
   const [approval, setApproval] = useState(initial);
   const [consent, setConsent] = useState(false);
   const [basis, setBasis] = useState("");
+  const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => { setApproval(initial); }, [initial.id, initial.status, initial.execution_status, initial.updated_at]);
 
-  // While Vaultio execution is in flight (outbox worker creating + verifying the
-  // link), poll the approval until it reaches a terminal state.
+  // While Vaultio execution is in flight, poll the approval until it reaches a terminal state.
   useEffect(() => {
     const inFlight = approval.status === "approved" && ["not_started", "queued", "started", "retrying"].includes(approval.execution_status);
     if (!inFlight) return;
@@ -811,7 +828,7 @@ export function ApprovalCardView({ approval: initial, actions, onUpdated }: { ap
         if (cancelled || !fresh) return;
         setApproval(fresh);
         onUpdated?.(fresh);
-      } catch { /* transient — keep polling */ }
+      } catch { /* transient - keep polling */ }
     }, 1500);
     return () => { cancelled = true; window.clearInterval(timer); };
   }, [approval.id, approval.status, approval.execution_status, onUpdated]);
@@ -832,17 +849,41 @@ export function ApprovalCardView({ approval: initial, actions, onUpdated }: { ap
     try { await navigator.clipboard.writeText(link); setCopied(true); setTimeout(() => setCopied(false), 2000); } catch { actions.toast("bad", "Couldn't copy the link."); }
   }
 
+  const isFollowUp = approval.action_type === "assessment_follow_up";
   const payload = approval.action_payload;
+  const candidates = Array.isArray(payload.candidates) ? payload.candidates : [];
+  const followUps = approval.result?.follow_ups;
+
   return (
     <section className="card card-compact">
       <header className="card-head">
-        <span className="card-kicker">Assessment invitation · {payload.role_title}</span>
+        <span className="card-kicker">{isFollowUp ? "Assessment follow-ups" : "Assessment invitation"} · {payload.role_title}</span>
         <StatusPill status={approval.status} />
       </header>
-      <div className="skill-name">{payload.candidate_name}</div>
-      <p className="muted small">{approvalExecutionLabel(approval)} · link only, not sent by Xeera</p>
 
-      {approval.status === "pending" ? (
+      {isFollowUp ? (
+        <>
+          <div className="skill-name">{candidates.length} candidate{candidates.length === 1 ? "" : "s"} without a completed assessment</div>
+          <p className="muted small">{approvalExecutionLabel(approval)}</p>
+          <ul className="plain-list small">
+            {candidates.map((candidate) => (
+              <li key={candidate.candidate_id}><strong>{candidate.candidate_name}</strong></li>
+            ))}
+          </ul>
+          <p className="muted small">Reminders go only to candidates who were invited after recorded consent and haven't completed the assessment yet.</p>
+        </>
+      ) : (
+        <>
+          <div className="skill-name">{payload.candidate_name}</div>
+          <p className="muted small">
+            {approval.status === "pending"
+              ? "After you approve and confirm consent, Vaultio creates the link and emails the candidate."
+              : approvalExecutionLabel(approval)}
+          </p>
+        </>
+      )}
+
+      {approval.status === "pending" && !isFollowUp ? (
         <>
           <label className="consent-check">
             <input type="checkbox" checked={consent} disabled={busy} onChange={(event) => setConsent(event.target.checked)} />
@@ -863,7 +904,7 @@ export function ApprovalCardView({ approval: initial, actions, onUpdated }: { ap
               disabled={busy || !consent || basis.trim().length < 3}
               onClick={() => void act(() => api.post<ApprovalView>(`/api/approvals/${approval.id}/approve`, { consent_confirmed: true, consent_basis: basis.trim() }))}
             >
-              Approve &amp; create link
+              Approve, create &amp; email invite
             </button>
             <button
               type="button"
@@ -877,24 +918,88 @@ export function ApprovalCardView({ approval: initial, actions, onUpdated }: { ap
         </>
       ) : null}
 
-      {approval.status === "executed" && approval.result?.invite_url ? (
+      {approval.status === "pending" && isFollowUp ? (
+        <>
+          <input
+            className="input"
+            placeholder="Optional note for the audit ledger"
+            value={note}
+            disabled={busy}
+            onChange={(event) => setNote(event.target.value)}
+          />
+          {error ? <div className="inline-error">{error}</div> : null}
+          <div className="pitch-actions">
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={busy}
+              onClick={() => void act(() => api.post<ApprovalView>(`/api/approvals/${approval.id}/approve`, { note: note.trim() || undefined }))}
+            >
+              Approve &amp; send follow-ups
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={busy}
+              onClick={() => void act(() => api.post<ApprovalView>(`/api/approvals/${approval.id}/reject`, {}))}
+            >
+              Reject
+            </button>
+          </div>
+        </>
+      ) : null}
+
+      {!isFollowUp && approval.result?.invite_url && (approval.status === "executed" || approval.execution_status === "failed") ? (
         <div className="approval-result">
           <a href={approval.result.invite_url} target="_blank" rel="noreferrer" className="invite-link">{approval.result.invite_url}</a>
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => void copyLink()}>{copied ? "Copied" : "Copy link"}</button>
         </div>
       ) : null}
+      {!isFollowUp && approval.result?.email_sent === true ? (
+        <p className="muted small">
+          Emailed to {approval.result.recipient_masked}
+          {approval.result.email_sent_at ? ` · ${formatWhen(approval.result.email_sent_at)}` : ""}
+        </p>
+      ) : null}
+      {!isFollowUp && approval.result?.email_sent === false && approval.result?.invite_url ? (
+        <div className="inline-warn">
+          The link is verified, but the email wasn't sent{approval.result.email_error ? `: ${approval.result.email_error}` : "."}
+        </div>
+      ) : null}
 
-      {["approved", "executed"].includes(approval.status) && approval.execution_status !== "succeeded" ? (
-        <div className="card-foot">
-          {approval.execution_error ? <div className="inline-error">{approval.execution_error}</div> : <p className="muted small">Working on creating the link…</p>}
-          {["failed", "blocked"].includes(approval.execution_status) ? (
-            <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void act(() => api.post<ApprovalView>(`/api/approvals/${approval.id}/retry`, {}))}>Retry safely</button>
+      {isFollowUp && approval.status === "executed" && followUps ? (
+        <div className="approval-result" style={{ flexDirection: "column", alignItems: "stretch" }}>
+          {followUps.sent.length > 0 ? (
+            <ul className="plain-list small">
+              {followUps.sent.map((item) => (
+                <li key={item.candidate_id}><strong>{item.candidate_name}</strong> — emailed {item.recipient_masked} · {formatWhen(item.sent_at)}</li>
+              ))}
+            </ul>
+          ) : null}
+          {followUps.skipped.length > 0 ? (
+            <p className="muted small">
+              Skipped: {followUps.skipped.map((item) => `${item.candidate_name} (${FOLLOW_UP_SKIP_LABELS[item.reason] ?? item.reason.replace(/_/g, " ")})`).join(", ")}
+            </p>
+          ) : null}
+          {followUps.failed.length > 0 ? (
+            <div className="inline-error">Couldn't email: {followUps.failed.map((item) => `${item.candidate_name} (${item.reason})`).join("; ")}</div>
           ) : null}
         </div>
       ) : null}
 
-      {approval.status === "rejected" ? <p className="muted small">Nothing was created or sent.</p> : null}
-      {approval.consent ? <p className="muted small">Consent recorded: “{approval.consent.basis}” · {formatWhen(approval.consent.confirmed_at)}</p> : null}
+      {["approved", "executed"].includes(approval.status) && approval.execution_status !== "succeeded" ? (
+        <div className="card-foot">
+          {approval.execution_error ? <div className="inline-error">{approval.execution_error}</div> : <p className="muted small">{isFollowUp ? "Sending follow-ups…" : "Working on the invitation…"}</p>}
+          {["failed", "blocked"].includes(approval.execution_status) ? (
+            <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void act(() => api.post<ApprovalView>(`/api/approvals/${approval.id}/retry`, {}))}>
+              Retry
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {approval.status === "rejected" ? <p className="muted small">{isFollowUp ? "No follow-ups were sent." : "Nothing was created or sent."}</p> : null}
+      {approval.consent ? <p className="muted small">{isFollowUp ? "Approval note" : "Consent recorded"}: “{approval.consent.basis}” · {formatWhen(approval.consent.confirmed_at)}</p> : null}
     </section>
   );
 }

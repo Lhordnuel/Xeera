@@ -428,6 +428,29 @@ CREATE TABLE IF NOT EXISTS discovery_oauth_states (
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS invitation_deliveries (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  mission_id TEXT NOT NULL,
+  approval_id TEXT NOT NULL,
+  role_id TEXT NOT NULL,
+  role_title TEXT,
+  candidate_id TEXT NOT NULL,
+  candidate_name TEXT,
+  invitation_id TEXT,
+  invite_url TEXT,
+  delivery_status TEXT NOT NULL DEFAULT 'sent' CHECK (delivery_status IN ('sent','failed')),
+  recipient_masked TEXT,
+  message_id TEXT,
+  sent_at TEXT,
+  follow_up_count INTEGER NOT NULL DEFAULT 0,
+  last_follow_up_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (organization_id, role_id, candidate_id)
+);
+CREATE INDEX IF NOT EXISTS invitation_deliveries_org_mission_idx ON invitation_deliveries(organization_id, mission_id);
 `;
 
 export interface RunResult {

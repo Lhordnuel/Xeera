@@ -273,7 +273,7 @@ candidate return the existing approval.
 | Method & path | Purpose |
 | --- | --- |
 | `GET /api/approvals?status=` | Organisation-scoped approvals (newest first), optionally filtered by `status`. |
-| `POST /api/approvals/:id/approve` | Body `{ consent_confirmed: true, consent_basis: "3–500 chars" }`. Records decision + attestation, queues execution. |
+| `POST /api/approvals/:id/approve` | Invitation approvals: body `{ consent_confirmed: true, consent_basis: "3-500 chars" }`. Follow-up approvals (`action_type: "assessment_follow_up"`): body `{}` or `{ note? }` (the original invitation consent is reused). Records decision + attestation, queues execution. |
 | `POST /api/approvals/:id/reject` | Body `{ reason? }`; records rejection, no external call. |
 | `POST /api/approvals/:id/retry` | Re-queues an approved approval whose execution is `failed` or `blocked` (and the connection is usable). |
 
@@ -285,13 +285,42 @@ organisations. Retry errors: `409 approval_not_retryable`, `409
 reauthorization_required`, `409 missing_scope`, `409 integration_revoked`.
 
 Approval view: `id`, `organization_id`, `mission_id`, `requested_from`,
-`action_type` (`assessment_invitation`), `action_payload` (role, candidate,
-custom message, deadline, consent text, delivery note), `status` (`pending |
-approved | rejected | expired | executed`), `execution_status` (`not_started |
-queued | started | retrying | succeeded | failed | blocked`), `consent`, `result`
-(invitation ID/URL, `verified: true`, `verified_at`, `delivery:
-"link_only_not_sent"`, `delivery_note`), `last_error: { code, message,
-recovery? } | null`, `decided_by`, `decided_at`, timestamps.
+`action_type` (`assessment_invitation` | `assessment_follow_up`),
+`action_payload` (role, candidate(s), custom message, deadline, consent text,
+delivery note; follow-up approvals list `candidates: [{ candidate_id,
+candidate_name, delivery_id }]`), `status` (`pending | approved | rejected |
+expired | executed`), `execution_status` (`not_started | queued | started |
+retrying | succeeded | failed | blocked`), `consent`, `result`, `last_error: {
+code, message, recovery? } | null`, `decided_by`, `decided_at`, timestamps.
+
+Invitation execution result: `invitation_id`, `invite_url`, `role_id`,
+`role_title`, `verified: true`, `verified_at`, `delivery` (`email_sent` or
+`email_failed`), `email_sent`, `email_sent_at`, `recipient_masked`,
+`email_message_id`, `email_error?`. Vaultio creates the link, verifies it, and
+emails the invitation through its existing transactional email service; if the
+email fails the verified link stays available on the approval and execution can
+be retried. Follow-up execution result: `sent_count`, `skipped_count`,
+`failed_count`, `follow_ups: { sent[], skipped[], failed[] }`, `completed_at`.
+
+### Assessment invitation emails + follow-ups (Vaultio API)
+
+Vaultio's `vaultio-api` (vaultio.2 repository) exposes two scope-gated
+(`assessment:invite`) endpoints that use Vaultio's existing
+`send-transactional-email` infrastructure:
+
+- `POST /assessment-invitations/:id/send` — body `{ candidate_id, consent: {
+  confirmed: true, basis }, custom_message? }`; emails the `assessment-invite`
+  template to the candidate (email resolved server-side) and returns `{ sent,
+  delivery: "email_sent", recipient_masked, message_id, sent_at }`.
+- `POST /assessment-invitations/:id/follow-up` — body `{ candidate_id,
+  custom_message? }`; refuses candidates who already completed the assessment
+  (`409 assessment_already_completed`), enforces a per-candidate cooldown
+  (`429 follow_up_too_soon`), and emails the `assessment-follow-up` reminder
+  template.
+
+Both require an `Idempotency-Key` header and replay the original response on
+retry. Xeera tracks deliveries in `invitation_deliveries` and checks assessment
+status through `vaultio.get_evidence` (`assessment_attempts`).
 
 ### Ledger
 

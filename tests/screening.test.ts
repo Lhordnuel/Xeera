@@ -404,8 +404,8 @@ describe("chat behaviour", () => {
     });
     expect(invite.status).toBe(200);
     expect(invite.body.data.mission).toBeNull();
-    expect(invite.body.data.messages.at(-1).content).toMatch(/pending until you approve it and confirm the candidate has consented/i);
-    expect(invite.body.data.messages.at(-1).content).toMatch(/does not send the message/i);
+    expect(invite.body.data.messages.at(-1).content).toMatch(/as soon as a screening report is complete/i);
+    expect(invite.body.data.messages.at(-1).content).toMatch(/Vaultio emails the invite for me/i);
     expect(env.fake.requests.filter((request) => request.route === "POST /assessment-invitations")).toHaveLength(0);
 
     const hello = await env.json(`/api/conversations/${id}/messages`, { method: "POST", cookie, body: { content: "Hello" } });
@@ -434,7 +434,7 @@ describe("chat behaviour", () => {
     });
     expect(followUp.status).toBe(200);
     expect(followUp.body.data.mission).toBeNull();
-    expect(followUp.body.data.messages.at(-1).content).toMatch(/Tell me which role to screen/i);
+    expect(followUp.body.data.messages.at(-1).content).toMatch(/Tell me which role/i);
     expect(followUp.body.data.messages.at(-1).metadata.actions.map((action: any) => action.kind)).toEqual(["screen_role", "open_approvals"]);
     expect(followUp.body.data.messages.at(-1).metadata.actions[0].prompt).toBe("Screen the applicants");
 

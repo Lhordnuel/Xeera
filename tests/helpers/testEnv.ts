@@ -16,7 +16,7 @@ const XEERA_TABLES = [
   "research_reports", "sourced_jobs", "job_sourcing_runs", "talent_reports", "talent_profiles",
   "integration_oauth_states", "integration_secrets", "integrations", "sessions", "organization_members", "users",
   "organizations", "webhook_events", "incidents", "password_reset_tokens",
-  "discovery_oauth_states", "discovery_messages", "discovery_sessions",
+  "discovery_oauth_states", "discovery_messages", "discovery_sessions", "invitation_deliveries",
 ];
 
 async function resetPostgres(connectionString: string): Promise<void> {
@@ -50,12 +50,13 @@ export interface TestEnv {
   cleanup(): Promise<void>;
 }
 
-export type TestConfigOverrides = Partial<Omit<XeeraConfig, "model" | "screening" | "worker" | "search" | "discovery">> & {
+export type TestConfigOverrides = Partial<Omit<XeeraConfig, "model" | "screening" | "worker" | "search" | "discovery" | "invitations">> & {
   model?: Partial<XeeraConfig["model"]>;
   screening?: Partial<XeeraConfig["screening"]>;
   worker?: Partial<XeeraConfig["worker"]>;
   search?: Partial<XeeraConfig["search"]>;
   discovery?: Partial<XeeraConfig["discovery"]>;
+  invitations?: Partial<XeeraConfig["invitations"]>;
 };
 
 export async function createTestEnv(options: {
@@ -96,6 +97,7 @@ export async function createTestEnv(options: {
     model: { provider: "deterministic", apiKey: null, baseUrl: null, name: null, timeoutMs: 2000 },
     screening: { maxApplicants: 100, batchSize: 8, maxPages: 40 },
     discovery: { messageLimit: 25, windowHours: 24, maxMessageChars: 2000 },
+    invitations: { followUpMaxPerCandidate: 2, followUpCooldownHours: 20 },
     worker: { enabled: false, pollMs: 25, maxAttempts: 5, baseBackoffMs: 10 },
     sessionTtlDays: 7,
   };
@@ -106,6 +108,7 @@ export async function createTestEnv(options: {
     model: { ...defaults.model, ...(overrides.model ?? {}) },
     screening: { ...defaults.screening, ...(overrides.screening ?? {}) },
     discovery: { ...defaults.discovery, ...(overrides.discovery ?? {}) },
+    invitations: { ...defaults.invitations, ...(overrides.invitations ?? {}) },
     worker: { ...defaults.worker, ...(overrides.worker ?? {}) },
     search: { ...defaults.search, ...(overrides.search ?? {}) },
   };

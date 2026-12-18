@@ -56,6 +56,12 @@ export interface XeeraConfig {
     /** Maximum characters accepted in one discovery message. */
     maxMessageChars: number;
   };
+  invitations: {
+    /** Maximum follow-up reminders Xeera will send a candidate per role. */
+    followUpMaxPerCandidate: number;
+    /** Minimum hours between follow-up reminders to the same candidate. */
+    followUpCooldownHours: number;
+  };
   worker: {
     enabled: boolean;
     pollMs: number;
@@ -197,6 +203,10 @@ export function loadConfig(overrides: Partial<XeeraConfig> = {}): XeeraConfig {
       messageLimit: intFromEnv("XEERA_DISCOVERY_LIMIT", 25, 1, 500),
       windowHours: intFromEnv("XEERA_DISCOVERY_WINDOW_HOURS", 24, 1, 720),
       maxMessageChars: intFromEnv("XEERA_DISCOVERY_MAX_MESSAGE_CHARS", 2000, 100, 8000),
+    },
+    invitations: overrides.invitations ?? {
+      followUpMaxPerCandidate: intFromEnv("XEERA_FOLLOW_UP_MAX", 2, 1, 10),
+      followUpCooldownHours: intFromEnv("XEERA_FOLLOW_UP_COOLDOWN_HOURS", 20, 1, 720),
     },
     worker: overrides.worker ?? {
       enabled: process.env.XEERA_WORKER_ENABLED !== "false",

@@ -4,7 +4,9 @@ import type {
   VaultioApplicant,
   VaultioCandidate,
   VaultioEvidence,
+  VaultioFollowUpEmailResult,
   VaultioInvitation,
+  VaultioInvitationEmailResult,
   VaultioMe,
   VaultioOAuthTokenResponse,
   VaultioRole,
@@ -270,6 +272,29 @@ const invitationSchema = z.object({
   consent_recorded: z.object({ confirmed: z.boolean(), basis: z.string(), recorded_by_principal: z.string(), recorded_at: z.string() }).optional(),
 });
 
+const invitationEmailSchema = z.object({
+  sent: z.literal(true),
+  delivery: z.literal("email_sent"),
+  invitation_id: z.string(),
+  candidate_id: z.string(),
+  role_id: z.string(),
+  recipient_masked: z.string(),
+  message_id: z.string().nullable().optional(),
+  sent_at: z.string(),
+});
+
+const followUpEmailSchema = z.object({
+  sent: z.literal(true),
+  follow_up: z.literal(true),
+  delivery: z.literal("follow_up_email_sent"),
+  invitation_id: z.string(),
+  candidate_id: z.string(),
+  role_id: z.string(),
+  recipient_masked: z.string(),
+  message_id: z.string().nullable().optional(),
+  sent_at: z.string(),
+});
+
 export interface RequestOptions {
   query?: Record<string, string | number | boolean | null | undefined>;
   body?: unknown;
@@ -503,6 +528,39 @@ export class VaultioClient {
       // can record attempt counts and reuse the exact same Idempotency-Key.
       maxRetries: 0,
     })).data;
+  }
+
+  async sendInvitationEmail(
+    invitationId: string,
+    input: {
+      candidate_id: string;
+      consent: { confirmed: true; basis: string };
+      custom_message?: string | null;
+    },
+    idempotencyKey: string,
+  ): Promise<VaultioInvitationEmailResult> {
+    if (!idempotencyKey) throw new Error("Idempotency key is required for invitation email delivery");
+    return (await this.rawRequest("POST", `/assessment-invitations/${encodeURIComponent(invitationId)}/send`, invitationEmailSchema, {
+      body: input,
+      idempotencyKey,
+      maxRetries: 0,
+    })).data as VaultioInvitationEmailResult;
+  }
+
+  async sendFollowUpEmail(
+    invitationId: string,
+    input: {
+      candidate_id: string;
+      custom_message?: string | null;
+    },
+    idempotencyKey: string,
+  ): Promise<VaultioFollowUpEmailResult> {
+    if (!idempotencyKey) throw new Error("Idempotency key is required for follow-up email delivery");
+    return (await this.rawRequest("POST", `/assessment-invitations/${encodeURIComponent(invitationId)}/follow-up`, followUpEmailSchema, {
+      body: input,
+      idempotencyKey,
+      maxRetries: 0,
+    })).data as VaultioFollowUpEmailResult;
   }
 }
 

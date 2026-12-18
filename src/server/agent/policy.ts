@@ -16,6 +16,8 @@ export interface ApprovalContext {
   consentBasis: string;
   candidateId: string;
   roleId: string;
+  /** Follow-up reminders reuse the consent recorded with the original invitation. */
+  kind?: "assessment_invitation" | "assessment_follow_up";
 }
 
 export interface PolicyContext {
@@ -109,11 +111,12 @@ export function validateToolCall(
         reason: "This action changes data outside Xeera and needs explicit human approval first.",
       };
     }
-    if (!context.approval.consentConfirmed || !context.approval.consentBasis.trim()) {
+    const followUp = context.approval.kind === "assessment_follow_up";
+    if (!followUp && (!context.approval.consentConfirmed || !context.approval.consentBasis.trim())) {
       return {
         decision: "deny",
         code: "consent_required",
-        reason: "Candidate consent must be confirmed before an assessment invitation is created.",
+        reason: "Candidate consent must be confirmed before an assessment invitation is created or emailed.",
       };
     }
     const payload = parsed.data as Record<string, unknown>;
@@ -130,7 +133,9 @@ export function validateToolCall(
     decision: "allow",
     code: "allowed",
     reason: tool.risk === "write"
-      ? "Approved by a human with recorded candidate consent."
+      ? context.approval?.kind === "assessment_follow_up"
+        ? "Approved by a human; the original invitation recorded candidate consent."
+        : "Approved by a human with recorded candidate consent."
       : "Allowed by the connection's read scope.",
   };
 }

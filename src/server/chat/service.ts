@@ -21,6 +21,7 @@ import type {
 } from "../../shared/domain";
 import { TALENT_INTAKE_FIELDS } from "../../shared/domain";
 import type { ActivityLog } from "../activity";
+import type { ApprovalService } from "../approvals/service";
 import { ToolExecutor } from "../agent/executor";
 import { PolicyError } from "../agent/policy";
 import type { XeeraConfig } from "../config";
@@ -110,6 +111,10 @@ export function matchRoles(content: string, roles: VaultioRole[]): VaultioRole[]
 
 const SCREENING_INTENT = /\b(screen|screening|shortlist|review (?:the )?applicants|assess (?:the )?applicants|evaluate (?:the )?applicants|review candidates)\b/i;
 const INVITE_INTENT = /\b(invite|invitation|assessment link|send (?:an? )?assessment)\b/i;
+const FOLLOW_UP_RE = /\b(follow[- ]?up|nudge|remind|chase|ping)\b/i;
+const FOLLOW_UP_WORDS_RE = /\b(assessment|assessments?|invite[sd]?|invitation[s]?|candidate[s]?|applicant[s]?|pending|them|yet to|haven'?t|hasn'?t|has not|not (?:yet )?(?:taken|started|completed))\b/i;
+const STATUS_WORDS_RE = /\b(who|which|status|progress|pending|yet to|hasn'?t|has not|haven'?t|have not|not (?:yet )?(?:taken|started|completed))\b/i;
+const ASSESSMENT_WORDS_RE = /\b(assessment|assessments|invite[sd]?|invitation[s]?|follow[- ]?up|completed|taken|started|pending candidates?)\b/i;
 
 // ---------------------------------------------------------------------------
 // Talent-flow intents (deterministic, no model required)
@@ -237,6 +242,7 @@ export class ChatService {
     private readonly talent: TalentService,
     private readonly schedules: ScheduleService,
     private readonly activity: ActivityLog,
+    private readonly approvals: ApprovalService,
   ) {}
 
   async listConversations(organizationId: string, userId: string): Promise<ConversationSummary[]> {
@@ -409,6 +415,24 @@ export class ChatService {
     }
 
     const content = input.content;
+
+    // Follow-up reminders / assessment status for already-invited candidates.
+    const wantsFollowUp = input.action === "follow_up_pending" || (FOLLOW_UP_RE.test(content) && FOLLOW_UP_WORDS_RE.test(content));
+    const wantsAssessmentStatus = input.action === "follow_up_status" || (!wantsFollowUp && STATUS_WORDS_RE.test(content) && ASSESSMENT_WORDS_RE.test(content));
+    if (wantsFollowUp || wantsAssessmentStatus) {
+      const mission = await this.resolveCompletedMission(organizationId, content);
+      if (!mission) {
+        await this.assistant(
+          conversation.id,
+          "I haven't screened a role yet, so there are no invitations to follow up on. Tell me which role to screen first — for example, \"Screen the applicants for Senior Backend Engineer\" — then I'll help you invite candidates and nudge anyone who hasn't started.",
+          [],
+        );
+        return null;
+      }
+      await this.respondFollowUps(organizationId, userId, conversation.id, mission, wantsFollowUp ? "prepare" : "status");
+      return null;
+    }
+
     const wantsScreening = input.action === "screen_role" || Boolean(input.role_id) || SCREENING_INTENT.test(content);
 
     if (wantsScreening) {
@@ -495,10 +519,51 @@ export class ChatService {
     }
 
     if (INVITE_INTENT.test(content)) {
+      const mission = await this.resolveCompletedMission(organizationId, content);
+      if (!mission) {
+        await this.assistant(
+          conversation.id,
+          "I can prepare assessment invitations as soon as a screening report is complete. Tell me which role to screen first — for example, \"Screen the applicants for Senior Backend Engineer\" — then I'll help you invite the candidates you choose. Once you approve and confirm consent, Vaultio emails the invite for me.",
+          [],
+        );
+        return null;
+      }
+      const report = await this.db.get<{ id: string }>(
+        `SELECT id FROM screening_reports WHERE mission_id = ? AND organization_id = ?`,
+        mission.id,
+        organizationId,
+      );
+      const findings = report
+        ? await this.db.all<{ external_candidate_id: string; candidate_name: string | null }>(
+            `SELECT external_candidate_id, candidate_name FROM screening_findings WHERE report_id = ? AND organization_id = ?`,
+            report.id,
+            organizationId,
+          )
+        : [];
+      const lower = content.toLowerCase();
+      const matches = findings.filter((finding) => {
+        const name = (finding.candidate_name ?? "").toLowerCase().trim();
+        if (!name) return false;
+        if (lower.includes(name)) return true;
+        const parts = name.split(/\s+/).filter((part) => part.replace(/[^a-z0-9]/g, "").length >= 3);
+        return parts.some((part) => {
+          const clean = part.replace(/[^a-z0-9]/g, "");
+          return clean.length >= 3 && new RegExp(`\\b${clean}\\b`, "i").test(lower);
+        });
+      });
+      if (matches.length === 1) {
+        await this.approvals.create(organizationId, userId, mission.id, { candidate_id: matches[0].external_candidate_id });
+        return null;
+      }
       await this.assistant(
         conversation.id,
-        "Assessment invitations are only prepared from a completed screening report, one candidate at a time. When you open a report, choose **Prepare invitation** on a finding. The action stays pending until you approve it and confirm the candidate has consented, and Vaultio creates a link only — it does not send the message for me.",
-        [{ label: "Open approvals", kind: "open_approvals" }],
+        matches.length > 1
+          ? `More than one candidate in the **${mission.role_title ?? "role"}** report matches that name. Open the report and choose **Prepare invitation** next to the person you mean — or tell me their full name.`
+          : `I can invite any candidate from the **${mission.role_title ?? "role"}** screening report. Open the report and choose **Prepare invitation** next to their name — or tell me their name (for example, "Invite Avery Stone"). Once you approve and confirm consent, Vaultio emails the invite for me.`,
+        [
+          { label: "Open report", kind: "open_report", mission_id: mission.id },
+          { label: "Review approvals", kind: "open_approvals" },
+        ],
       );
       return null;
     }
@@ -507,11 +572,141 @@ export class ChatService {
     await this.assistant(
       conversation.id,
       greetings || content.length < 3
-        ? "I'm Xeera. Tell me which role to screen — for example, “Screen the applicants for Appointment Sitter” — and I'll retrieve Vaultio records, produce an evidence-labelled report and flag anything that needs your judgement. I can prepare assessment invitations too, but only with your approval and confirmed candidate consent."
-        : "I can screen a role's existing Vaultio applicants and produce an evidence-backed report, or prepare a consent-gated assessment invitation from a completed report. Tell me which role to screen, or pick one below.",
+        ? "I'm Xeera, your recruiting work partner. Tell me which role to screen — for example, \"Screen the applicants for Senior Backend Engineer\" — and I'll build an evidence-labelled report. After you approve and confirm consent, I can email assessment invitations through Vaultio and follow up with anyone who hasn't started yet."
+        : "I can screen a role's existing Vaultio applicants and produce an evidence-backed report, email assessment invitations after your approval and candidate consent, and follow up with anyone who hasn't completed the assessment yet. Tell me which role to start with.",
       [{ label: "Choose a role to screen", kind: "screen_role", prompt: "Screen the applicants" }, { label: "Open approvals", kind: "open_approvals" }],
     );
     return null;
+  }
+
+  /** Most recent completed screening mission, preferring one whose role title is mentioned. */
+  private async resolveCompletedMission(
+    organizationId: string,
+    content: string,
+  ): Promise<{ id: string; role_title: string | null; external_role_id: string | null; conversation_id: string | null } | null> {
+    const missions = await this.db.all<{ id: string; role_title: string | null; external_role_id: string | null; conversation_id: string | null }>(
+      `SELECT id, role_title, external_role_id, conversation_id FROM missions
+       WHERE organization_id = ? AND status = 'completed'
+         AND EXISTS (SELECT 1 FROM screening_reports r WHERE r.mission_id = missions.id)
+       ORDER BY created_at DESC LIMIT 20`,
+      organizationId,
+    );
+    if (!missions.length) return null;
+    const text = ` ${content.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()} `;
+    const matched = missions.find((mission) => {
+      const title = (mission.role_title ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      if (!title) return false;
+      if (text.includes(` ${title} `)) return true;
+      const tokens = title.split(" ").filter((token) => token.length >= 4 && !STOP_WORDS.has(token));
+      return tokens.length >= 2 && tokens.every((token) => text.includes(` ${token} `));
+    });
+    return matched ?? missions[0];
+  }
+
+  /** Answer assessment status questions and prepare human-approved follow-up reminders. */
+  private async respondFollowUps(
+    organizationId: string,
+    userId: string,
+    conversationId: string,
+    mission: { id: string; role_title: string | null },
+    mode: "prepare" | "status",
+  ): Promise<void> {
+    const roleTitle = mission.role_title ?? "the role";
+    let result;
+    try {
+      result = await this.approvals.prepareFollowUps(organizationId, userId, mission.id, { dry_run: mode === "status" });
+    } catch (error) {
+      if (error instanceof IntegrationError) {
+        await this.assistant(conversationId, error.message, [{ label: "Reconnect Vaultio", kind: "connect" }]);
+        return;
+      }
+      throw error;
+    }
+
+    const stateLabel: Record<string, string> = {
+      completed: "completed",
+      in_progress: "started, not finished",
+      not_started: "not started",
+      unknown: "couldn't check status",
+    };
+    const skipLabel: Record<string, string> = {
+      completed: "already completed",
+      invitation_not_sent: "invitation not emailed",
+      status_unavailable: "status unavailable",
+      follow_up_limit_reached: "follow-up limit reached",
+      followed_up_recently: "followed up recently",
+    };
+
+    if (result.reason === "no_invitations") {
+      await this.assistant(
+        conversationId,
+        `I haven't emailed any assessment invitations for **${roleTitle}** yet. Open the report and choose **Prepare invitation** on the candidates you want to invite — once you approve and confirm consent, Vaultio sends the invite for me. After that I can follow up with anyone who hasn't started.`,
+        [{ label: "Open report", kind: "open_report", mission_id: mission.id }],
+      );
+      return;
+    }
+
+    const pending = result.statuses.filter((item) => item.state !== "completed");
+    if (mode === "status") {
+      const lines = [`Here's where the **${roleTitle}** invitations stand:`];
+      for (const item of result.statuses) {
+        const extra = item.follow_up_count > 0 ? ` · ${item.follow_up_count} follow-up${item.follow_up_count === 1 ? "" : "s"} sent` : "";
+        lines.push(`- **${item.candidate_name}** — ${stateLabel[item.state]}${extra}`);
+      }
+      if (result.reason === "all_completed") {
+        lines.push("Everyone invited has completed the assessment — nothing to follow up on.");
+      } else if (pending.length) {
+        const eligibleCount = result.statuses.filter((item) => item.eligible).length;
+        lines.push(
+          eligibleCount
+            ? `${pending.length} candidate${pending.length === 1 ? " hasn't" : "s haven't"} completed it yet. Say "follow up with pending candidates" and I'll prepare gentle reminders for your approval.`
+            : `${pending.length} candidate${pending.length === 1 ? " hasn't" : "s haven't"} completed it yet, but they were followed up recently or reached the follow-up limit.`,
+        );
+      }
+      await this.assistant(
+        conversationId,
+        lines.join("\n"),
+        pending.some((item) => item.eligible)
+          ? [{ label: "Prepare follow-ups", kind: "follow_up_pending" }, { label: "Open report", kind: "open_report", mission_id: mission.id }]
+          : [{ label: "Open report", kind: "open_report", mission_id: mission.id }],
+      );
+      return;
+    }
+
+    if (result.reason === "all_completed") {
+      await this.assistant(
+        conversationId,
+        `Good news — everyone invited for **${roleTitle}** has already completed the assessment. Nothing to follow up on.`,
+        [{ label: "Open report", kind: "open_report", mission_id: mission.id }],
+      );
+      return;
+    }
+
+    if (result.reason === "none_eligible") {
+      const notes = result.statuses
+        .filter((item) => item.state !== "completed")
+        .map((item) => `- **${item.candidate_name}** — ${stateLabel[item.state]} (${skipLabel[item.reason ?? ""] ?? "not eligible yet"})`);
+      await this.assistant(
+        conversationId,
+        `I checked the **${roleTitle}** invitations — nobody is due a reminder right now:\n${notes.join("\n")}\n\nI space follow-ups out and cap them so candidates aren't spammed.`,
+        [{ label: "Open report", kind: "open_report", mission_id: mission.id }],
+      );
+      return;
+    }
+
+    if (result.approval) {
+      const eligible = result.statuses.filter((item) => item.eligible);
+      const list = eligible.map((item) => `- **${item.candidate_name}** — ${stateLabel[item.state]}`).join("\n");
+      const skipped = result.statuses.filter((item) => !item.eligible && item.state !== "completed");
+      const skippedNote = skipped.length
+        ? `\n\nNot included: ${skipped.map((item) => `${item.candidate_name} (${skipLabel[item.reason ?? ""] ?? item.reason ?? "skipped"})`).join(", ")}.`
+        : "";
+      await this.assistant(
+        conversationId,
+        `Here's who hasn't completed the **${roleTitle}** assessment yet:\n${list}${skippedNote}\n\nI've prepared a gentle follow-up reminder for your approval. Approve it and Vaultio will email them their assessment link again — nothing is sent until you approve.`,
+        [{ label: "Review approval", kind: "open_approvals" }],
+      );
+    }
   }
 
   private async listRoles(organizationId: string, userId: string, conversationId: string, messageId: string): Promise<VaultioRole[]> {

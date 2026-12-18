@@ -67,12 +67,23 @@ snapshots, its own workflow state, approvals and audit trail locally (SQLite).
    mission pages through applicants, reads profiles and evidence, labels every
    requirement `proven`, `partial`, `not_shown` or `not_assessed`, and posts the
    report as an inline card in chat.
-5. **Approve, only with consent** — from a completed report a recruiter can
-   prepare an assessment invitation for one candidate. Nothing is created until
-   a recruiter approves it and attests that the candidate consented (with a
-   basis). The outbox worker calls Vaultio with an `Idempotency-Key`, verifies
-   the invitation with an independent `GET`, and only then reports it executed.
-   Vaultio creates a link only; Xeera never sends the message.
+5. **Approve, then Vaultio emails the invite** - from a completed report a
+   recruiter can prepare an assessment invitation for one candidate (or say
+   "Invite <name>" in chat). Nothing is created or sent until a recruiter
+   approves it and attests that the candidate consented (with a basis). The
+   outbox worker creates the invitation with an `Idempotency-Key`, verifies it
+   with an independent `GET`, then asks Vaultio to email the invitation link to
+   the candidate through Vaultio's existing transactional email service
+   (`send-transactional-email`). The verified link and masked recipient are
+   saved on the approval and in `invitation_deliveries`.
+   **Follow-ups:** Xeera checks Vaultio for each invited candidate's assessment
+   status (via `assessment_attempts`) and, when asked ("follow up with pending
+   candidates" / "who hasn't taken the assessment?"), reports who hasn't
+   completed it and prepares one human-approved batch of gentle reminders.
+   Follow-ups reuse the consent recorded with the original invitation, are
+   capped (`XEERA_FOLLOW_UP_MAX`, default 2) and spaced out
+   (`XEERA_FOLLOW_UP_COOLDOWN_HOURS`, default 20); Vaultio enforces its own
+   cooldown and never reminds a candidate who already completed the assessment.
 6. **Schedules** — recurring prompts (“every Monday at 09:00 find new jobs”, or
    via Settings) run in a fresh conversation through the same chat guardrails.
 7. **Resilience** — mission checkpoints, outbox events and schedules live in the
