@@ -39,14 +39,20 @@ const RIBBON = [
 
 const STEPS = [
   {
+    tab: "Tell Xeera",
+    window: "xeera · new conversation",
     title: "Tell Xeera what you need.",
     body: "Chat the way you'd text a friend. A role you're hiring for, or the job you want.",
   },
   {
+    tab: "Reads evidence",
+    window: "xeera · evidence report",
     title: "Xeera reads the evidence.",
     body: "Verified skills, what each label means, and real job listings.",
   },
   {
+    tab: "You approve",
+    window: "xeera · approval",
     title: "You approve, then it goes.",
     body: "Report and pitch drafts stay drafts until you send them, and invitations wait on candidate consent.",
   },
@@ -109,21 +115,149 @@ const REPORT_ROWS = [
 const GUARDRAILS = [
   {
     icon: <Icon><path d="M18 6 6 18" /><path d="m6 6 12 12" /></Icon>,
-    text: "Drafts are never sent by Xeera.",
+    title: "Drafts are never sent by Xeera.",
+    body: "Pitch drafts stay “draft ready — not sent by Xeera” until you copy, export or send them from your own mailbox.",
   },
   {
     icon: <Icon><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="m16 11 2 2 4-4" /></Icon>,
-    text: "Invitations need your approval and the candidate's consent.",
+    title: "Invitations need your approval and the candidate's consent.",
+    body: "A human approves every invitation, and the candidate consents before anything is sent.",
   },
   {
     icon: <Icon><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /><path d="M12 8v4" /><path d="M12 16h.01" /></Icon>,
-    text: "No auto-reject. Xeera never rejects or hires anyone.",
+    title: "No auto-reject. Xeera never rejects or hires anyone.",
+    body: "Missing evidence is never proof of inability, and no one is rejected or hired automatically.",
   },
   {
     icon: <Icon><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" /></Icon>,
-    text: "Every action is recorded in an audit ledger.",
+    title: "Every action is recorded in an audit ledger.",
+    body: "Append-only, tenant-isolated and reviewable — with a durable outbox for retries.",
+  },
+  {
+    icon: <Icon><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6" /><path d="M8 13h8" /><path d="M8 17h5" /></Icon>,
+    title: "Cited, not guessed.",
+    body: "Every company claim carries a source URL, a verbatim quote and a fetch time. Unknowns are listed as unknown.",
+  },
+  {
+    icon: <Icon><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></Icon>,
+    title: "Only what the connection allows.",
+    body: "Xeera reads only the Vaultio scopes you grant, with encrypted keys and no automatic external side effects.",
   },
 ];
+
+/** Resend-style tabbed window for the three steps. */
+function StepShowcase({ onStart }: { onStart: (prompt?: string) => void }) {
+  const [step, setStep] = useState(0);
+  const active = STEPS[step];
+  return (
+    <div className="lp-showcase">
+      <div className="lp-tabs" role="tablist" aria-label="How it works">
+        {STEPS.map((item, index) => (
+          <button
+            key={item.tab}
+            type="button"
+            role="tab"
+            id={`lp-step-tab-${index}`}
+            aria-selected={step === index}
+            aria-controls="lp-step-window"
+            className={step === index ? "lp-tab lp-tab-on" : "lp-tab"}
+            onClick={() => setStep(index)}
+          >
+            <span className="lp-tab-num">0{index + 1}</span>
+            {item.tab}
+          </button>
+        ))}
+      </div>
+
+      <div id="lp-step-window" role="tabpanel" aria-labelledby={`lp-step-tab-${step}`} className="lp-window">
+        <div className="lp-window-bar">
+          <span className="lp-window-dots" aria-hidden="true"><i /><i /><i /></span>
+          <span className="lp-window-title">{active.window}</span>
+          <span className="lp-chip lp-window-chip">Illustrative</span>
+        </div>
+        <div className="lp-window-body lp-window-body-split">
+          <div className="lp-window-copy">
+            <span className="lp-window-step">Step 0{step + 1}</span>
+            <h3 className="lp-h3">{active.title}</h3>
+            <p className="lp-lead lp-window-lead">{active.body}</p>
+            <ul className="lp-window-points">
+              {step === 0 ? (
+                <>
+                  <li><span className="lp-check"><Check /></span>No sign-up form — start in chat</li>
+                  <li><span className="lp-check"><Check /></span>One question at a time, like a colleague</li>
+                </>
+              ) : step === 1 ? (
+                <>
+                  <li><span className="lp-check"><Check /></span>Four labels: proven, partial, not assessed, not shown</li>
+                  <li><span className="lp-check"><Check /></span>Every company claim cited with URL, quote and fetch time</li>
+                </>
+              ) : (
+                <>
+                  <li><span className="lp-check"><Check /></span>You approve every invitation — nothing auto-sends</li>
+                  <li><span className="lp-check"><Check /></span>Candidate consent comes first; no auto-reject</li>
+                </>
+              )}
+            </ul>
+          </div>
+
+          <div className="lp-window-visual">
+            {step === 0 ? (
+              <div className="lp-chat-body">
+                <div className="lp-bubble lp-bubble-user">Screen the applicants on my Senior Backend role.</div>
+                <div className="lp-bubble lp-bubble-ai">
+                  On it — reading the role and its applicants from Vaultio. Nothing is sent without your approval.
+                </div>
+                <div className="lp-hero-chips lp-chips-left">
+                  <span className="lp-hero-chip lp-chip-static">Screen a role</span>
+                  <span className="lp-hero-chip lp-chip-static">Find jobs for me</span>
+                  <span className="lp-hero-chip lp-chip-static">Research a company</span>
+                </div>
+              </div>
+            ) : step === 1 ? (
+              <div className="lp-chat-body">
+                <div className="lp-skill-rows">
+                  {REPORT_ROWS.map((row) => (
+                    <div key={row.skill} className="lp-skill-row">
+                      <span className={`lp-pill lp-tone-${row.tone}`}>{row.label}</span>
+                      <div><b>{row.skill}</b><span className="lp-skill-note">{row.note}</span></div>
+                    </div>
+                  ))}
+                </div>
+                <p className="lp-panel-note">Missing evidence is never proof of inability.</p>
+              </div>
+            ) : (
+              <div className="lp-chat-body">
+                <div className="lp-approval">
+                  <div className="lp-approval-head">
+                    <span className="lp-pill lp-tone-accent">Approval needed</span>
+                    <span className="lp-chip">Nothing sent yet</span>
+                  </div>
+                  <div className="lp-approval-rows">
+                    <div><b>Invitation batch</b><span>Senior Backend Engineer · 6 candidates</span></div>
+                    <div><b>Consent + email</b><span>Verified by Vaultio before anything is sent</span></div>
+                    <div><b>Delivery</b><span>Vaultio emails the invite; failures stay retryable</span></div>
+                  </div>
+                  <div className="lp-approval-actions">
+                    <span className="lp-mock-btn lp-mock-btn-primary">Approve &amp; send</span>
+                    <span className="lp-mock-btn">Not now</span>
+                  </div>
+                </div>
+                <p className="lp-panel-note">Report and pitch drafts stay drafts until you send them.</p>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="lp-window-links">
+        <button type="button" className="lp-textlink" onClick={() => onStart()}>
+          Talk to Xeera <ArrowRight />
+        </button>
+        <a href="#evidence" className="lp-textlink">See the evidence <ArrowRight /></a>
+      </div>
+    </div>
+  );
+}
 
 export function LandingPage({
   onSignIn,
@@ -156,6 +290,7 @@ export function LandingPage({
             <a href="#teams" className="lp-navlink">For hiring teams</a>
             <a href="#talent" className="lp-navlink">For talent</a>
             <a href="#evidence" className="lp-navlink">Evidence</a>
+            <a href="#guardrails" className="lp-navlink">Guardrails</a>
           </nav>
           <div className="lp-nav-actions">
             <button type="button" className="lp-navlink lp-plain" onClick={onSignIn}>Sign in</button>
@@ -168,7 +303,7 @@ export function LandingPage({
       </header>
 
       <main>
-        {/* 1. Hero — Xeera's face, audience toggle, live prompt and an animated visual */}
+        {/* Hero — Resend-style centered headline, live prompt and animated visual */}
         <section className="lp-hero">
           <div className="lp-glow" aria-hidden="true" />
           <div className="lp-blueprint" aria-hidden="true" />
@@ -242,7 +377,7 @@ export function LandingPage({
           </div>
         </section>
 
-        {/* Ribbon */}
+        {/* Trust strip */}
         <div className="lp-ribbon">
           <div className="lp-wrap lp-ribbon-inner">
             {RIBBON.map((item, index) => (
@@ -254,78 +389,61 @@ export function LandingPage({
           </div>
         </div>
 
-        {/* 2. How it works */}
+        {/* How it works — Resend "Integrate" style: centered heading, tabs, window */}
         <section id="how" className="lp-section lp-bordered">
           <div className="lp-wrap">
-            <div className="lp-section-head">
-              <div>
-                <p className="lp-eyebrow">How it works</p>
-                <h2 className="lp-h2">Three steps.</h2>
-              </div>
-              <button type="button" className="lp-textlink" onClick={() => onStart()}>
-                Talk to Xeera <ArrowRight />
-              </button>
+            <div className="lp-center">
+              <p className="lp-eyebrow">How it works</p>
+              <h2 className="lp-h2">Three steps.</h2>
+              <p className="lp-lead lp-center-lead">
+                One conversation from first message to approved send. No dashboard to learn, no forms to fill — pick a step to see it.
+              </p>
             </div>
-            <div className="lp-steps">
-              {STEPS.map((step, index) => (
-                <article key={step.title} className="lp-step">
-                  <div className="lp-step-top">
-                    <span className="lp-step-num">0{index + 1}</span>
-                    {index === 0 ? (
-                      <Icon><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></Icon>
-                    ) : index === 1 ? (
-                      <Icon><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /><path d="m9 12 2 2 4-4" /></Icon>
-                    ) : (
-                      <Icon><path d="M20 6 9 17l-5-5" /></Icon>
-                    )}
-                  </div>
-                  <h3 className="lp-h3">{step.title}</h3>
-                  <p className="lp-step-body">{step.body}</p>
-                </article>
-              ))}
-            </div>
+            <StepShowcase onStart={onStart} />
           </div>
         </section>
 
-        {/* 3. No tool to learn */}
+        {/* No tool to learn — Resend "First-class experience" style: centered heading + live showcase */}
         <section id="engine" className="lp-section lp-bordered">
-          <div className="lp-wrap lp-split">
-            <div>
+          <div className="lp-wrap">
+            <div className="lp-center">
               <p className="lp-eyebrow">No tool to learn</p>
               <h2 className="lp-h2">
                 Nobody learns Vaultio.
                 <br />
                 <span className="lp-soft">They just get the result.</span>
               </h2>
-              <p className="lp-lead lp-split-lead">
+              <p className="lp-lead lp-center-lead">
                 You hire a firm, you don&rsquo;t buy screening software. The role is already in Vaultio, the assessments are built, the
                 grading runs.
               </p>
-              <p className="lp-lead lp-split-lead lp-split-lead-next">
+              <p className="lp-lead lp-center-lead lp-center-lead-next">
                 Xeera is the front door, Vaultio is the engine underneath. You ask in the chat, Xeera calls Vaultio, and the report comes
                 back with the scores, the must-have skills and the next action.
               </p>
-              <div className="lp-cta-row">
-                <button type="button" className="lp-btn" onClick={() => onStart()}>
-                  Talk to Xeera <ArrowRight />
-                </button>
-              </div>
             </div>
-            <div className="lp-split-panel">
-              <div className="lp-panel lp-side-panel">
-                <div className="lp-chat-head">
-                  <XeeraFace size={34} mood="thinking" />
-                  <div className="lp-chat-title"><b>Xeera</b><span>the front door</span></div>
-                  <span className="lp-chip">Illustrative</span>
-                </div>
+
+            <div className="lp-window lp-showcase-window">
+              <div className="lp-window-bar">
+                <span className="lp-window-dots" aria-hidden="true"><i /><i /><i /></span>
+                <span className="lp-window-title">xeera · chat → vaultio → report</span>
+                <span className="lp-chip lp-window-chip">Illustrative</span>
+              </div>
+              <div className="lp-window-body lp-showcase-grid">
                 <div className="lp-chat-body">
                   <div className="lp-bubble lp-bubble-user">Screen the applicants on my Senior Backend role.</div>
+                  <div className="lp-bubble lp-bubble-ai">
+                    The report is back with the scores, the must-have skills and the next action.
+                  </div>
+                  <div className="lp-panel-note">You never open Vaultio. Xeera calls it for you.</div>
+                </div>
+                <div className="lp-chat-body">
                   <div className="lp-engine-card">
                     <div className="lp-engine-head">
                       <img src={vaultioLogo} alt="" />
                       <div>
                         <b>Vaultio engine underneath</b>
-                        <span>You never open it. Xeera calls it for you.</span>
+                        <span>Role, assessments and grading already live there.</span>
                       </div>
                     </div>
                     <ul className="lp-engine-steps">
@@ -333,9 +451,6 @@ export function LandingPage({
                       <li><span className="lp-engine-dot"><Check /></span>Assessments built</li>
                       <li><span className="lp-engine-dot"><Check /></span>Grading runs</li>
                     </ul>
-                  </div>
-                  <div className="lp-bubble lp-bubble-ai">
-                    The report is back with the scores, the must-have skills and the next action.
                   </div>
                   <div className="lp-skill-rows">
                     <div className="lp-skill-row">
@@ -354,10 +469,15 @@ export function LandingPage({
                 </div>
               </div>
             </div>
+            <div className="lp-showcase-cta">
+              <button type="button" className="lp-btn" onClick={() => onStart()}>
+                Talk to Xeera <ArrowRight />
+              </button>
+            </div>
           </div>
         </section>
 
-        {/* 4. Hiring teams */}
+        {/* Hiring teams — Resend feature block: copy + product window */}
         <section id="teams" className="lp-section lp-bordered">
           <div className="lp-wrap lp-split">
             <div>
@@ -375,7 +495,7 @@ export function LandingPage({
                 <button type="button" className="lp-btn" onClick={() => onStart("Screen applicants on my role")}>
                   Screen a role <ArrowRight />
                 </button>
-                <button type="button" className="lp-btn lp-btn-outline" onClick={onSignIn}>Sign in</button>
+                <a href="#evidence" className="lp-textlink">How the labels work <ArrowRight /></a>
               </div>
             </div>
             <div className="lp-split-panel">
@@ -407,9 +527,9 @@ export function LandingPage({
           </div>
         </section>
 
-        {/* 5. Talent */}
+        {/* Talent — reversed feature block: product window + copy */}
         <section id="talent" className="lp-section lp-bordered">
-          <div className="lp-wrap lp-split">
+          <div className="lp-wrap lp-split lp-split-reverse">
             <div>
               <p className="lp-eyebrow">Talent</p>
               <h2 className="lp-h2">A message with a reason in it.</h2>
@@ -425,7 +545,7 @@ export function LandingPage({
                 <button type="button" className="lp-btn" onClick={() => onStart("I'm looking for my next role")}>
                   Start your search <ArrowRight />
                 </button>
-                <button type="button" className="lp-btn lp-btn-outline" onClick={onSignIn}>Sign in</button>
+                <a href="#evidence" className="lp-textlink">Real citations only <ArrowRight /></a>
               </div>
             </div>
             <div className="lp-split-panel">
@@ -467,7 +587,7 @@ export function LandingPage({
           </div>
         </section>
 
-        {/* 6. The evidence — kept as is */}
+        {/* The evidence — kept as is */}
         <section id="evidence" className="lp-section lp-bordered">
           <div className="lp-wrap lp-split lp-split-evidence">
             <div>
@@ -503,30 +623,40 @@ export function LandingPage({
           </div>
         </section>
 
-        {/* 7. Guardrails */}
+        {/* Guardrails — Resend "Reach humans, not spam folders" style: centered head + feature grid + quote card */}
         <section id="guardrails" className="lp-section lp-bordered">
           <div className="lp-wrap">
-            <div className="lp-integrity">
-              <div className="lp-integrity-copy">
-                <p className="lp-eyebrow">Guardrails</p>
-                <h2 className="lp-h2 lp-h2-sm">Nothing leaves without you.</h2>
-                <p className="lp-lead lp-integrity-lead">
-                  Xeera is built so nothing leaves your hands without you — and nothing is claimed without evidence.
-                </p>
-              </div>
-              <div className="lp-integrity-grid">
-                {GUARDRAILS.map((item) => (
-                  <div key={item.text} className="lp-signal">
-                    {item.icon}
-                    <h3 className="lp-signal-line">{item.text}</h3>
-                  </div>
-                ))}
-              </div>
+            <div className="lp-center">
+              <p className="lp-eyebrow">Guardrails</p>
+              <h2 className="lp-h2">Nothing leaves without you.</h2>
+              <p className="lp-lead lp-center-lead">
+                Xeera is built so nothing leaves your hands without you — and nothing is claimed without evidence.
+              </p>
             </div>
+            <div className="lp-guard-grid">
+              {GUARDRAILS.map((item) => (
+                <article key={item.title} className="lp-guard">
+                  {item.icon}
+                  <h3>{item.title}</h3>
+                  <p>{item.body}</p>
+                </article>
+              ))}
+            </div>
+            <figure className="lp-quote">
+              <div className="lp-quote-mark">
+                <img src={vaultioLogo} alt="" />
+                The evidence standard
+              </div>
+              <blockquote>&ldquo;Missing evidence is never proof of inability.&rdquo;</blockquote>
+              <figcaption className="lp-quote-by">
+                Every skill carries one of four labels, earned from Vaultio records. A Vaultio Verified assessment is the only thing that
+                earns Proven.
+              </figcaption>
+            </figure>
           </div>
         </section>
 
-        {/* 8. Close */}
+        {/* Close — final CTA */}
         <section className="lp-section lp-cta-section">
           <div className="lp-wrap">
             <div className="lp-cta">
@@ -560,25 +690,35 @@ export function LandingPage({
                 <span className="lp-brand-pill">Xeera</span>
               </div>
               <p>Xeera is the AI work partner for talent and hiring teams — evidence-backed, human-approved, never invented.</p>
+              <span className="lp-footer-status"><i aria-hidden="true" /> Built on Vaultio</span>
             </div>
             <div className="lp-footer-col">
               <h4>Product</h4>
               <a href="#how">How it works</a>
+              <a href="#engine">No tool to learn</a>
               <a href="#teams">For hiring teams</a>
               <a href="#talent">For talent</a>
               <a href="#evidence">The evidence</a>
             </div>
             <div className="lp-footer-col">
-              <h4>Account</h4>
-              <button type="button" onClick={onSignIn}>Sign in</button>
-              <button type="button" onClick={() => onStart()}>Talk to Xeera</button>
-            </div>
-            <div className="lp-footer-col">
               <h4>Trust</h4>
+              <a href="#guardrails">Guardrails</a>
               <span>Evidence labels, always</span>
               <span>Cited research only</span>
               <span>Human approval + consent</span>
               <span>Append-only audit ledger</span>
+            </div>
+            <div className="lp-footer-col">
+              <h4>Account</h4>
+              <button type="button" onClick={onSignIn}>Sign in</button>
+              <button type="button" onClick={() => onStart()}>Talk to Xeera</button>
+              <button type="button" onClick={() => onStart("I'm hiring for a team")}>Screen a role</button>
+              <button type="button" onClick={() => onStart("I'm looking for my next role")}>Start your search</button>
+            </div>
+            <div className="lp-footer-col">
+              <h4>Vaultio</h4>
+              <a href="https://vaultio.tech" target="_blank" rel="noreferrer">Vaultio home</a>
+              <span>Source of truth for roles, applicants, evidence and jobs.</span>
             </div>
           </div>
           <div className="lp-footer-bottom">
