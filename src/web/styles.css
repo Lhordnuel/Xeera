@@ -2308,7 +2308,6 @@ textarea.input { resize: vertical; min-height: 44px; }
    Landing page — Resend-style structure: centered section heads, tabbed
    step window, showcase windows, feature grid, quote card, dense footer
    -------------------------------------------------------------------------- */
-.lp-face-halo { background: radial-gradient(circle, rgb(47 108 242 / 0.14), rgb(47 108 242 / 0) 68%); }
 .lp-center-lead { margin: 20px auto 0; max-width: 640px; text-wrap: pretty; }
 .lp-center-lead-next { margin-top: 14px; }
 .lp-cta-row { align-items: center; }
