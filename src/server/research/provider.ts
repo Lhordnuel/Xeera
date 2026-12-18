@@ -386,7 +386,9 @@ async function firecrawlScrapePage(url: string, fallback: PageFetchFallback, max
     parsed = null;
   }
   if (!response.ok || parsed?.success === false) {
-    throw new SearchProviderError(`firecrawl_http_${response.status}`, `Firecrawl returned HTTP ${response.status}`, response.status);
+    const detail = typeof parsed?.error === "string" ? parsed.error : typeof parsed?.code === "string" ? parsed.code : null;
+    const code = response.ok ? "firecrawl_failed" : `firecrawl_http_${response.status}`;
+    throw new SearchProviderError(code, detail ? `Firecrawl: ${detail}` : `Firecrawl returned HTTP ${response.status}`, response.status);
   }
   const data = parsed?.data ?? parsed;
   const markdown = typeof data?.markdown === "string" ? data.markdown : typeof data?.content === "string" ? data.content : "";
