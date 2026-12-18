@@ -1,4 +1,4 @@
-﻿/* Xeera â€” Vaultio brand system (calm blue + white, verification-room feel). */
+/* Xeera â€” Vaultio brand system (calm blue + white, verification-room feel). */
 :root {
   --bg: hsl(214 42% 98%);
   --fg: hsl(222 47% 11%);
@@ -1918,59 +1918,77 @@ textarea.input { resize: vertical; min-height: 44px; }
 
 
 /* --------------------------------------------------------------------------
-   Xeera's face â€” animated character used on the landing, discovery chat and
-   workspace chat avatars.
+   Xeera's character â€” cat-eared robot with a dark visor and navy hoodie,
+   tuned to Vaultio's calmer blue. Used on the landing page, discovery chat
+   and workspace chat avatars.
    -------------------------------------------------------------------------- */
 .xf { display: inline-flex; flex: none; position: relative; line-height: 0; vertical-align: middle; }
 .xf-svg { display: block; width: 100%; height: 100%; overflow: visible; }
-.xf-bob { transform-origin: 60px 62px; animation: xf-bob 4.4s ease-in-out infinite; }
-@keyframes xf-bob {
+.xc-float { transform-origin: 110px 150px; animation: xc-float 4.8s ease-in-out infinite; }
+.xc-float-face { transform-origin: 80px 90px; animation-duration: 5s; }
+@keyframes xc-float {
   0%, 100% { transform: translateY(0) rotate(-0.7deg); }
-  50% { transform: translateY(-3.2px) rotate(0.7deg); }
+  50% { transform: translateY(-4px) rotate(0.7deg); }
 }
-.xf-eye { transform-box: fill-box; transform-origin: center; animation: xf-blink 5.6s infinite; }
-.xf-eye-r { animation-delay: 0.14s; }
-@keyframes xf-blink {
+.xc-arm { transform-origin: 144px 162px; transform-box: view-box; animation: xc-wave 2.8s ease-in-out infinite; }
+@keyframes xc-wave {
+  0%, 100% { transform: rotate(-7deg); }
+  50% { transform: rotate(10deg); }
+}
+.xc-no-wave .xc-arm { animation: none; transform: rotate(-10deg); }
+.xc-happy .xc-arm { animation-duration: 1.5s; }
+.xc-happy .xc-float { animation-duration: 2.2s; }
+.xc-thinking .xc-arm { animation-play-state: paused; transform: rotate(-16deg); }
+.xc-thinking .xc-float { animation-duration: 3.2s; }
+
+.xc-ear-inner { transform-box: fill-box; transform-origin: center; }
+.xc-listening .xc-ear-inner { animation: xc-ear-pulse 1.5s ease-in-out infinite; }
+@keyframes xc-ear-pulse {
+  0%, 100% { opacity: 0.8; }
+  50% { opacity: 1; filter: brightness(1.12); }
+}
+
+/* Eyes: happy arcs by default for .xc-happy, open glowing eyes otherwise. */
+.xc-eyes-open { display: inline; }
+.xc-eyes-happy { display: none; }
+.xc-happy .xc-eyes-open { display: none; }
+.xc-happy .xc-eyes-happy { display: inline; }
+.xc-eye-open { transform-box: fill-box; transform-origin: center; animation: xc-blink 5.6s infinite; }
+.xc-eye-open-r { animation-delay: 0.14s; }
+@keyframes xc-blink {
   0%, 91%, 100% { transform: scaleY(1); }
-  94% { transform: scaleY(0.12); }
+  94% { transform: scaleY(0.1); }
   96.5% { transform: scaleY(1); }
 }
-.xf-pupil { animation: xf-look 7.5s ease-in-out infinite; }
-@keyframes xf-look {
-  0%, 26%, 100% { transform: translate(0, 0); }
-  36%, 48% { transform: translate(2.4px, -0.6px); }
-  58%, 70% { transform: translate(-2px, 0.4px); }
-  80% { transform: translate(0.6px, 1px); }
+.xc-eyes-open { transform-box: fill-box; transform-origin: center; transition: transform 0.25s ease; }
+.xc-thinking .xc-eyes-open { transform: translateY(-2px); }
+.xc-listening .xc-eyes-open { transform: scale(1.06); }
+
+.xc-think-dots { display: none; }
+.xc-thinking .xc-think-dots { display: inline; }
+.xc-think-dots circle { transform-box: fill-box; transform-origin: center; animation: xc-dot 1.1s ease-in-out infinite; }
+.xc-think-dots circle:nth-child(2) { animation-delay: 0.15s; }
+.xc-think-dots circle:nth-child(3) { animation-delay: 0.3s; }
+@keyframes xc-dot {
+  0%, 100% { transform: translateY(0); opacity: 0.45; }
+  50% { transform: translateY(-4px); opacity: 1; }
 }
-.xf-spark { transform-origin: 98px 20px; animation: xf-twinkle 3.8s ease-in-out infinite; }
-@keyframes xf-twinkle {
-  0%, 100% { opacity: 0.45; transform: scale(0.8) rotate(0deg); }
-  50% { opacity: 1; transform: scale(1.1) rotate(14deg); }
+
+.xc-spark { transform-box: fill-box; transform-origin: center; animation: xc-twinkle 3.8s ease-in-out infinite; }
+.xc-spark-2 { animation-delay: 1.3s; }
+@keyframes xc-twinkle {
+  0%, 100% { opacity: 0.4; transform: scale(0.82) rotate(0deg); }
+  50% { opacity: 1; transform: scale(1.08) rotate(12deg); }
 }
-.xf-orbit { transform-origin: 60px 60px; animation: xf-spin 5.5s linear infinite; }
-@keyframes xf-spin { to { transform: rotate(360deg); } }
-.xf-ring { transform-origin: 60px 60px; animation: xf-pulse 2.4s ease-out infinite; }
-.xf-ring-2 { animation-delay: 1.2s; }
-@keyframes xf-pulse {
-  0% { transform: scale(0.86); opacity: 0.5; }
-  100% { transform: scale(1.14); opacity: 0; }
-}
-.xf-thinking .xf-pupil { animation: none; transform: translate(3px, -3.4px); }
-.xf-thinking .xf-bob { animation-duration: 2.6s; }
-.xf-happy .xf-bob { animation-duration: 2s; }
-.xf-happy .xf-spark { animation-duration: 1.6s; opacity: 1; }
-.xf-listening .xf-pupil { animation: none; transform: translate(0, -0.5px); }
-.xf-glow { animation: xf-glow 4.4s ease-in-out infinite; }
-@keyframes xf-glow {
-  0%, 100% { opacity: 0.85; }
-  50% { opacity: 1; }
-}
+.xc-happy .xc-spark { animation-duration: 1.8s; }
+
 @media (prefers-reduced-motion: reduce) {
-  .xf-bob, .xf-eye, .xf-pupil, .xf-spark, .xf-orbit, .xf-ring, .xf-glow { animation: none !important; }
+  .xc-float, .xc-arm, .xc-eye-open, .xc-think-dots circle, .xc-spark, .xc-ear-inner { animation: none !important; }
 }
 
 /* Workspace chat avatar shows Xeera's face instead of a letter tile. */
 .avatar-face { background: transparent !important; padding: 0; overflow: visible; }
+
 
 /* --------------------------------------------------------------------------
    Landing page additions â€” Xeera face hero, live prompt, personality cards
@@ -2118,9 +2136,9 @@ textarea.input { resize: vertical; min-height: 44px; }
   box-shadow: 0 1px 2px rgb(13 27 46 / 0.04);
 }
 .lp-personality-face {
-  width: 88px;
-  height: 88px;
-  border-radius: 24px;
+  width: 118px;
+  height: 118px;
+  border-radius: 28px;
   display: grid;
   place-items: center;
   margin-bottom: 8px;
@@ -2138,10 +2156,10 @@ textarea.input { resize: vertical; min-height: 44px; }
 .lp-personality-card p { margin: 0; font-size: 14px; line-height: 1.6; color: var(--lp-ink-soft); }
 
 .lp-cta-face {
-  width: 100px;
-  height: 100px;
+  width: 136px;
+  height: 136px;
   margin: 0 auto 16px;
-  border-radius: 30px;
+  border-radius: 36px;
   display: grid;
   place-items: center;
   background: rgb(255 255 255 / 0.12);
@@ -2159,4 +2177,3 @@ textarea.input { resize: vertical; min-height: 44px; }
   .lp-prompt-form { padding-left: 8px; }
   .lp-prompt-input { font-size: 14px; }
 }
-

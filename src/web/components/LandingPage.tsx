@@ -1,6 +1,6 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import vaultioLogo from "../assets/vaultio-logo.webp";
-import { XeeraFace } from "./XeeraFace";
+import { XeeraCharacter, XeeraFace } from "./XeeraFace";
 
 function ArrowRight({ className = "lp-i" }: { className?: string }) {
   return (
@@ -158,7 +158,7 @@ export function LandingPage({
           <div className="lp-wrap lp-hero-inner">
             <div className="lp-face-stage">
               <div className="lp-face-halo" aria-hidden="true" />
-              <XeeraFace size={140} mood="happy" title="Xeera" />
+              <XeeraCharacter size={226} mood="happy" title="Xeera" />
               <div className="lp-face-bubble">
                 <span className="lp-face-dot" aria-hidden="true" />
                 Hi, I&rsquo;m Xeera — tell me what you&rsquo;re looking for
@@ -278,7 +278,7 @@ export function LandingPage({
               {PERSONALITY.map((item) => (
                 <article key={item.trait} className="lp-personality-card lp-lift">
                   <div className="lp-personality-face">
-                    <XeeraFace size={76} mood={item.mood} />
+                    <XeeraCharacter size={104} mood={item.mood} />
                   </div>
                   <span className="lp-personality-tag">{item.trait}</span>
                   <h3 className="lp-h3">{item.title}</h3>
@@ -518,7 +518,7 @@ export function LandingPage({
           <div className="lp-wrap">
             <div className="lp-cta">
               <div className="lp-cta-face" aria-hidden="true">
-                <XeeraFace size={86} mood="happy" />
+                <XeeraCharacter size={112} mood="happy" />
               </div>
               <p className="lp-eyebrow lp-eyebrow-invert">Ready when you are</p>
               <h2 className="lp-h2">Start with a conversation.</h2>
