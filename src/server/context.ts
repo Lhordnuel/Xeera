@@ -1,6 +1,7 @@
 import { ActivityLog } from "./activity";
 import { ApprovalService } from "./approvals/service";
 import { seedLocalAccounts } from "./auth";
+import { MorningBriefService } from "./briefs/service";
 import { ChatService } from "./chat/service";
 import { loadConfig, type XeeraConfig } from "./config";
 import { resolveMasterKey } from "./crypto";
@@ -23,6 +24,7 @@ export interface AppServices {
   activity: ActivityLog;
   memory: UserMemoryService;
   talent: TalentService;
+  briefs: MorningBriefService;
   schedules: ScheduleService;
   chat: ChatService;
   discovery: DiscoveryService;
@@ -54,9 +56,20 @@ export async function createServices(options: CreateServicesOptions = {}): Promi
   missions.setActivity(activity);
   const approvals = new ApprovalService(db, config, integrations);
   const talent = new TalentService(db, config, integrations, activity);
+  const briefs = new MorningBriefService(db, config, talent, missions, approvals, integrations, activity);
   const schedules = new ScheduleService(db, activity);
   const chat = new ChatService(db, config, integrations, missions, talent, schedules, activity, approvals, memory);
-  schedules.setRunner((input) => chat.runPrompt(input.organizationId, input.userId, input.prompt, input.title));
+  schedules.setRunner(async (input) => {
+    if (input.kind === "morning_brief") {
+      const result = await briefs.runForUser({
+        organizationId: input.organizationId,
+        userId: input.userId,
+        scheduleId: input.scheduleId,
+      });
+      return { conversation_id: result.conversation_id, summary: result.summary };
+    }
+    return await chat.runPrompt(input.organizationId, input.userId, input.prompt, input.title);
+  });
   const discovery = new DiscoveryService(db, config, masterKey, integrations, chat, activity);
   const worker = new OutboxWorker(db, config, missions, approvals, schedules);
 
@@ -71,6 +84,7 @@ export async function createServices(options: CreateServicesOptions = {}): Promi
     activity,
     memory,
     talent,
+    briefs,
     schedules,
     chat,
     discovery,

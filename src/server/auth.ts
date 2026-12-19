@@ -10,6 +10,7 @@ interface UserRow {
   email: string;
   display_name: string | null;
   password_hash: string | null;
+  timezone_offset_minutes?: number | null;
   created_at: string;
 }
 
@@ -155,7 +156,7 @@ export async function membershipsForUser(db: XeeraDb, userId: string): Promise<M
 
 async function createSession(
   db: XeeraDb,
-  user: Pick<UserRow, "id" | "email" | "display_name">,
+  user: Pick<UserRow, "id" | "email" | "display_name"> & { timezone_offset_minutes?: number | null },
   memberships: MembershipRow[],
   active: MembershipRow,
   ttlDays: number,
@@ -181,6 +182,7 @@ async function createSession(
         id: user.id,
         email: user.email,
         display_name: user.display_name ?? user.email,
+        timezone_offset_minutes: user.timezone_offset_minutes ?? 0,
         organizations: memberships.map((m) => ({ id: m.id, name: m.name, role: m.role })),
       },
       organization: { id: active.id, name: active.name },
@@ -297,8 +299,8 @@ export async function register(
 
 export async function readSession(db: XeeraDb, token: string | undefined | null): Promise<AuthSession | null> {
   if (!token) return null;
-  const row = await db.get<SessionRow & { email: string; display_name: string | null }>(
-    `SELECT s.id, s.user_id, s.organization_id, s.expires_at, u.email, u.display_name
+  const row = await db.get<SessionRow & { email: string; display_name: string | null; timezone_offset_minutes: number | null }>(
+    `SELECT s.id, s.user_id, s.organization_id, s.expires_at, u.email, u.display_name, u.timezone_offset_minutes
      FROM sessions s JOIN users u ON u.id = s.user_id
      WHERE s.token_hash = ?`,
     sha256Hex(token),
@@ -321,6 +323,7 @@ export async function readSession(db: XeeraDb, token: string | undefined | null)
       id: row.user_id,
       email: row.email,
       display_name: row.display_name ?? row.email,
+      timezone_offset_minutes: row.timezone_offset_minutes ?? 0,
       organizations: memberships.map((m) => ({ id: m.id, name: m.name, role: m.role })),
     },
     organization: { id: active.id, name: active.name },
@@ -352,6 +355,16 @@ export async function updateDisplayName(db: XeeraDb, userId: string, displayName
   }
   await db.run(`UPDATE users SET display_name = ? WHERE id = ?`, clean, userId);
   return clean;
+}
+
+/** Store the browser's UTC offset (minutes east of UTC) for local-time scheduling (morning brief). */
+export async function updateTimezoneOffset(db: XeeraDb, userId: string, value: unknown): Promise<number> {
+  const parsed = typeof value === "number" ? value : Number(value);
+  if (!Number.isInteger(parsed) || parsed < -840 || parsed > 840) {
+    throw new AuthError("validation_error", "timezone_offset_minutes must be an integer between -840 and 840.", 400);
+  }
+  await db.run(`UPDATE users SET timezone_offset_minutes = ? WHERE id = ?`, parsed, userId);
+  return parsed;
 }
 
 /**

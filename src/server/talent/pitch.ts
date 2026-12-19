@@ -29,6 +29,8 @@ export interface BuildPitchInput {
   talentReport: TalentVerificationReport | null;
   intake: TalentIntake;
   talentName: string;
+  /** The talent's own direction from the focus solution chat, when one exists. */
+  talentDirection?: string | null;
   now?: string;
 }
 
@@ -116,6 +118,9 @@ export function buildPitchDraft(input: BuildPitchInput): PitchDraft {
   const parts: string[] = [];
   parts.push(greeting);
   parts.push(intro);
+  if (input.talentDirection && input.talentDirection.trim()) {
+    parts.push(`The angle I want to lead with: ${input.talentDirection.trim()}`);
+  }
   if (needsLines.length) {
     parts.push(`What the listing asks for${job.url ? ` (${job.url})` : ""}:\n${needsLines.join("\n")}`);
   }

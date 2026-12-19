@@ -17,7 +17,7 @@ const XEERA_TABLES = [
   "integration_oauth_states", "integration_secrets", "integrations", "sessions", "organization_members", "users",
   "organizations", "webhook_events", "incidents", "password_reset_tokens",
   "discovery_oauth_states", "discovery_messages", "discovery_sessions", "signin_oauth_states", "invitation_deliveries",
-  "user_memories",
+  "user_memories", "morning_briefs", "talent_focus_companies", "talent_weekly_focus", "talent_opportunities", "opportunity_pool",
 ];
 
 async function resetPostgres(connectionString: string): Promise<void> {

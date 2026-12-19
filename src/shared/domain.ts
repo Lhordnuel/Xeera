@@ -244,6 +244,8 @@ export interface SessionUser {
   id: string;
   email: string;
   display_name: string;
+  /** Minutes east of UTC, reported by the browser; drives the 08:00 local morning brief. */
+  timezone_offset_minutes?: number;
   organizations: Array<{ id: string; name: string; role: string }>;
 }
 
@@ -293,7 +295,13 @@ export type MessageActionKind =
   | "open_computer"
   | "open_profile"
   | "follow_up_pending"
-  | "follow_up_status";
+  | "follow_up_status"
+  | "confirm_focus"
+  | "swap_focus"
+  | "show_solution"
+  | "research_opportunity"
+  | "open_focus"
+  | "open_opportunities";
 
 export interface MessageAction {
   label: string;
@@ -728,12 +736,12 @@ export const TALENT_INTAKE_FIELDS = [
 ] as const;
 export type TalentIntakeField = (typeof TALENT_INTAKE_FIELDS)[number];
 export const TALENT_INTAKE_QUESTIONS: Record<TalentIntakeField, string> = {
-  desired_role: "What role are you looking for? A title and the kind of company or industry you'd like is perfect.",
-  locations: "Where would you like to work — and what setup suits you (remote, hybrid, onsite, open to relocation)?",
-  seniority: "What's your seniority, and roughly how many years of relevant experience do you have?",
-  skills: "Which skills should I lead with? I'll only call a skill verified when Vaultio Verified evidence supports it.",
-  preferences: "What matters most in your next company or role — and are there any deal-breakers?",
-  compensation: "What compensation are you targeting, and when could you start or are you flexible?",
+  desired_role: "What role are you looking for? A title and the kind of company or industry you'd like is plenty — plain words are fine.",
+  locations: "Where do you want to work — and what setup suits you: remote, hybrid, onsite, or open to relocating?",
+  seniority: "What level are you at, and roughly how many years of relevant experience do you have?",
+  skills: "Which skills should I lead with? I'll only call one verified when Vaultio evidence backs it up.",
+  preferences: "What matters most in your next company or role — and what's a hard no?",
+  compensation: "What compensation are you aiming for, and when could you start?",
 };
 export type TalentStep = "intake" | "connect" | "verify" | "jobs" | "research" | "pitch" | "ready";
 
@@ -1029,6 +1037,13 @@ export interface PitchDraft {
   feedback: string | null;
   sent_by_xeera: false;
   export_formats: string[];
+  /** True when this pitch is for one of the week's 3 focus companies. */
+  focus_company?: boolean;
+  /** How many pitch drafts exist this week (hard cap is 10). */
+  weekly_pitch_count?: number;
+  weekly_pitch_cap?: number;
+  /** Plain-language warning about spreading beyond the week's 3 focus companies. */
+  focus_warning?: string | null;
 }
 
 export interface PitchExport {
@@ -1043,7 +1058,7 @@ export interface PitchExport {
   sent_by_xeera: false;
 }
 
-export type ScheduleKind = "job_scan" | "evidence_check" | "reminder";
+export type ScheduleKind = "job_scan" | "evidence_check" | "reminder" | "morning_brief";
 export type ScheduleCadence = "daily" | "weekly" | "monthly" | "once";
 
 export interface ScheduleView {
@@ -1065,6 +1080,92 @@ export interface ScheduleView {
   status: "active" | "paused";
   created_at: string;
   updated_at: string;
+}
+
+// ---------------------------------------------------------------------------
+// Autonomous work: shared opportunities, weekly focus, morning briefs
+// ---------------------------------------------------------------------------
+/**
+ * A public job opportunity Xeera matched to this talent from listings surfaced
+ * in other talent searches. It carries only public listing data plus a fit
+ * reason computed from this talent's own brief/evidence — never another
+ * person's identity, evidence, pitch or conversation.
+ */
+export interface TalentOpportunityView {
+  id: string;
+  opportunity_id: string;
+  title: string;
+  company: string | null;
+  location: string | null;
+  url: string | null;
+  snippet: string | null;
+  salary: string | null;
+  job_type: string | null;
+  required_skills: string[];
+  source_label: string;
+  board: string | null;
+  match_score: number;
+  match_reasons: string[];
+  status: "new" | "saved" | "dismissed" | "researched";
+  shared_at: string;
+  shared: true;
+}
+
+/** A grounded solution plan for one focus company (research + verified evidence only). */
+export interface FocusSolutionPlan {
+  company_need: Array<{ text: string; quote: string; citation_url: string | null }>;
+  proposed_approach: string;
+  evidence_to_lead: Array<{ skill: string; status: EvidenceStatus; note: string }>;
+  outreach_angle: string;
+  steps: string[];
+  cautions: string[];
+  citations: Array<{ url: string; title: string | null; quote: string }>;
+  /** The talent's own direction from chat, applied when the pitch is drafted. */
+  refinements?: string[];
+}
+
+export interface WeeklyFocusItemView {
+  id: string;
+  position: number;
+  status: "proposed" | "confirmed" | "replaced";
+  company: string | null;
+  role_title: string;
+  location: string | null;
+  job_url: string | null;
+  sourced_job_id: string | null;
+  research_report_id: string | null;
+  opportunity_id: string | null;
+  solution_plan: FocusSolutionPlan | null;
+  pitch_id: string | null;
+  pitch_status: PitchDraft["status"] | null;
+}
+
+export interface WeeklyFocusView {
+  id: string;
+  week_start: string;
+  week_end: string;
+  status: "proposed" | "confirmed";
+  confirmed_at: string | null;
+  items: WeeklyFocusItemView[];
+  /** How many companies Xeera recommends focusing on each week. */
+  focus_size: number;
+  /** Pitch drafts created this week and the hard weekly cap (10). */
+  pitches_this_week: number;
+  pitch_cap: number;
+  pitches_remaining: number;
+  /** Plain-language explanation of why focus matters and what happens past it. */
+  message: string;
+}
+
+export interface MorningBriefView {
+  id: string;
+  brief_date: string;
+  account_type: AccountType;
+  content: string;
+  email_status: "sent" | "failed" | "skipped" | "not_configured";
+  email_reason: string | null;
+  conversation_id: string | null;
+  created_at: string;
 }
 
 export interface ActivityEvent {

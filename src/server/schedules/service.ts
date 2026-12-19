@@ -6,8 +6,10 @@ import type { XeeraDb } from "../db";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const UUID_LOOSE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TIME_RE = /^([01][0-9]|2[0-3]):([0-5][0-9])$/;
-const KINDS: ScheduleKind[] = ["job_scan", "evidence_check", "reminder"];
+const KINDS: ScheduleKind[] = ["job_scan", "evidence_check", "reminder", "morning_brief"];
 const CADENCES: ScheduleCadence[] = ["daily", "weekly", "monthly", "once"];
+const MORNING_BRIEF_TITLE = "Morning brief";
+const MORNING_BRIEF_PROMPT = "Send my morning brief: today's priorities, matches and next steps.";
 
 export class ScheduleError extends Error {
   code: string;
@@ -49,6 +51,7 @@ export type ScheduleRunner = (input: {
   prompt: string;
   title: string;
   scheduleId: string;
+  kind: ScheduleKind;
 }) => Promise<{ conversation_id: string | null; summary: string }>;
 
 function view(row: ScheduleRow): ScheduleView {
@@ -154,8 +157,97 @@ export class ScheduleService {
   }
 
   async list(organizationId: string, userId: string): Promise<ScheduleView[]> {
+    // The morning brief is auto-on at 08:00 local time; make sure it is visible
+    // in Schedules so it can be rescheduled or paused.
+    try {
+      await this.ensureMorningBrief(organizationId, userId);
+    } catch (error) {
+      console.warn("[xeera] could not ensure morning brief schedule", error);
+    }
     const rows = await this.db.all<ScheduleRow>(`SELECT * FROM schedules WHERE organization_id = ? AND user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 100`, organizationId, userId);
     return rows.map(view);
+  }
+
+  /**
+   * Make sure this user has their auto-on morning brief schedule (daily 08:00
+   * in their local timezone). When the browser reports a new timezone offset,
+   * the existing schedule is moved to match.
+   */
+  async ensureMorningBrief(organizationId: string, userId: string, timezoneOffsetMinutes?: number): Promise<ScheduleRow> {
+    const existing = await this.db.get<ScheduleRow>(
+      `SELECT * FROM schedules WHERE organization_id = ? AND user_id = ? AND kind = 'morning_brief' ORDER BY created_at ASC, rowid ASC LIMIT 1`,
+      organizationId,
+      userId,
+    );
+    if (existing) {
+      if (typeof timezoneOffsetMinutes === "number" && Number.isFinite(timezoneOffsetMinutes)
+        && timezoneOffsetMinutes !== existing.timezone_offset_minutes) {
+        const offset = normalizeOffset(timezoneOffsetMinutes, existing.timezone_offset_minutes);
+        const now = new Date();
+        const nextRunAt = existing.status === "active"
+          ? computeNextRunAt(now, existing.cadence, existing.time_of_day, existing.day_of_week, existing.day_of_month, offset)
+          : existing.next_run_at;
+        await this.db.run(
+          `UPDATE schedules SET timezone_offset_minutes = ?, next_run_at = ?, updated_at = ? WHERE id = ?`,
+          offset,
+          nextRunAt,
+          now.toISOString(),
+          existing.id,
+        );
+        return (await this.db.get<ScheduleRow>(`SELECT * FROM schedules WHERE id = ?`, existing.id))!;
+      }
+      return existing;
+    }
+    const offset = normalizeOffset(timezoneOffsetMinutes, 0);
+    const now = new Date();
+    const timestamp = now.toISOString();
+    const nextRunAt = computeNextRunAt(now, "daily", "08:00", null, null, offset);
+    const id = newId();
+    await this.db.run(
+      `INSERT INTO schedules (id, organization_id, user_id, title, prompt, kind, cadence, time_of_day, day_of_week, day_of_month,
+         timezone_offset_minutes, next_run_at, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'morning_brief', 'daily', '08:00', NULL, NULL, ?, ?, 'active', ?, ?)`,
+      id,
+      organizationId,
+      userId,
+      MORNING_BRIEF_TITLE,
+      MORNING_BRIEF_PROMPT,
+      offset,
+      nextRunAt,
+      timestamp,
+      timestamp,
+    );
+    await this.activity.record({
+      organizationId,
+      userId,
+      kind: "schedule.created",
+      title: "Morning brief enabled",
+      detail: `Every day at 08:00 local time. Next run ${nextRunAt}. Pause or reschedule it in Schedules.`,
+      status: "info",
+      refs: { schedule_id: id },
+    });
+    return (await this.db.get<ScheduleRow>(`SELECT * FROM schedules WHERE id = ?`, id))!;
+  }
+
+  /** Create the auto-on morning brief schedule for every user who lacks one. */
+  async ensureMorningBriefs(): Promise<void> {
+    const rows = await this.db.all<{ organization_id: string; user_id: string; timezone_offset_minutes: number | null }>(
+      `SELECT om.organization_id, om.user_id, u.timezone_offset_minutes
+       FROM organization_members om JOIN users u ON u.id = om.user_id
+       WHERE NOT EXISTS (
+         SELECT 1 FROM schedules s
+         WHERE s.organization_id = om.organization_id AND s.user_id = om.user_id AND s.kind = 'morning_brief'
+       )
+       ORDER BY om.organization_id, om.user_id
+       LIMIT 200`,
+    );
+    for (const row of rows) {
+      try {
+        await this.ensureMorningBrief(row.organization_id, row.user_id, row.timezone_offset_minutes ?? 0);
+      } catch (error) {
+        console.warn("[xeera] could not create morning brief schedule", error);
+      }
+    }
   }
 
   async get(organizationId: string, userId: string, scheduleId: string): Promise<ScheduleView> {
@@ -165,6 +257,9 @@ export class ScheduleService {
   async create(organizationId: string, userId: string, input: Record<string, unknown>): Promise<ScheduleView> {
     const kind = String(input.kind ?? "job_scan") as ScheduleKind;
     if (!KINDS.includes(kind)) throw new ScheduleError("validation_error", `kind must be one of: ${KINDS.join(", ")}`, 400);
+    if (kind === "morning_brief") {
+      throw new ScheduleError("validation_error", "The morning brief is created automatically — reschedule or pause it in Schedules instead.", 400);
+    }
     const cadence = String(input.cadence ?? "weekly") as ScheduleCadence;
     if (!CADENCES.includes(cadence)) throw new ScheduleError("validation_error", `cadence must be one of: ${CADENCES.join(", ")}`, 400);
     const title = typeof input.title === "string" && input.title.trim() ? input.title.trim().slice(0, 120) : defaultTitle(kind, cadence);
@@ -283,6 +378,9 @@ export class ScheduleService {
 
   async delete(organizationId: string, userId: string, scheduleId: string): Promise<{ deleted: true; id: string }> {
     const row = await this.requireRow(organizationId, userId, scheduleId);
+    if (row.kind === "morning_brief") {
+      throw new ScheduleError("morning_brief_protected", "The morning brief can be paused or rescheduled, not deleted.", 409);
+    }
     await this.db.run(`DELETE FROM schedules WHERE id = ? AND organization_id = ?`, row.id, organizationId);
     await this.activity.record({
       organizationId,
@@ -297,6 +395,8 @@ export class ScheduleService {
 
   /** Run every active schedule whose next_run_at is due. */
   async runDue(now: Date = new Date(), limit = 10): Promise<{ processed: number; results: Array<{ schedule_id: string; status: string }> }> {
+    // Auto-on morning briefs: every user gets a daily 08:00 local schedule.
+    await this.ensureMorningBriefs();
     const rows = await this.db.all<ScheduleRow>(
       `SELECT * FROM schedules WHERE status = 'active' AND next_run_at <= ? ORDER BY next_run_at ASC LIMIT ?`,
       now.toISOString(),
@@ -330,6 +430,7 @@ export class ScheduleService {
         prompt: row.prompt,
         title: row.title,
         scheduleId: row.id,
+        kind: row.kind,
       });
       conversationId = result.conversation_id;
       resultText = result.summary || "Completed.";
@@ -365,7 +466,7 @@ export class ScheduleService {
 }
 
 function defaultTitle(kind: ScheduleKind, cadence: ScheduleCadence): string {
-  const base = kind === "job_scan" ? "Job scan" : kind === "evidence_check" ? "Evidence check" : "Reminder";
+  const base = kind === "job_scan" ? "Job scan" : kind === "evidence_check" ? "Evidence check" : kind === "morning_brief" ? "Morning brief" : "Reminder";
   return `${base} (${cadence})`;
 }
 

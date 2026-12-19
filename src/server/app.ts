@@ -17,6 +17,7 @@ import {
   SESSION_COOKIE,
   switchOrganization,
   updateDisplayName,
+  updateTimezoneOffset,
   type AuthSession,
 } from "./auth";
 import { passwordResetEmail, sendEmail } from "./email";
@@ -505,6 +506,18 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     return c.json({ data: detail });
   });
 
+  app.delete("/api/conversations/:id/messages", async (c) => {
+    const auth = c.get("auth");
+    const detail = await services.chat.clearConversation(auth.organization.id, auth.user.id, c.req.param("id"));
+    return c.json({ data: detail });
+  });
+
+  app.delete("/api/conversations/:id", async (c) => {
+    const auth = c.get("auth");
+    const result = await services.chat.deleteConversation(auth.organization.id, auth.user.id, c.req.param("id"));
+    return c.json({ data: result });
+  });
+
   app.post("/api/conversations/:id/messages", async (c) => {
     const auth = c.get("auth");
     const limited = enforceRateLimit(c, `chat:${auth.user.id}`, CHAT_RATE_LIMIT);
@@ -730,6 +743,7 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     const pitch = await services.talent.draftPitch(auth.organization.id, auth.user.id, {
       research_report_id: body.research_report_id,
       sourced_job_id: body.sourced_job_id,
+      timezone_offset_minutes: body.timezone_offset_minutes,
     });
     return c.json({ data: pitch }, 201);
   });
@@ -758,6 +772,82 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     const auth = requireTalent(c);
     const exported = await services.talent.exportPitch(auth.organization.id, auth.user.id, c.req.param("id"), c.req.query("format") ?? "text");
     return c.json({ data: exported });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Autonomous work: shared opportunities, weekly focus, morning briefs
+  // ---------------------------------------------------------------------------
+  app.get("/api/talent/opportunities", async (c) => {
+    const auth = requireTalent(c);
+    return c.json({ data: await services.talent.listOpportunities(auth.organization.id) });
+  });
+
+  app.post("/api/talent/opportunities/:id/research", async (c) => {
+    const auth = requireTalent(c);
+    const report = await services.talent.researchOpportunity(auth.organization.id, auth.user.id, c.req.param("id"));
+    return c.json({ data: report }, 201);
+  });
+
+  app.get("/api/talent/focus", async (c) => {
+    const auth = requireTalent(c);
+    const generate = c.req.query("generate") === "1" || c.req.query("generate") === "true";
+    const offsetRaw = c.req.query("tz_offset");
+    const offset = offsetRaw !== undefined ? Number(offsetRaw) : undefined;
+    const focus = await services.talent.getWeeklyFocus(auth.organization.id, auth.user.id, {
+      generate,
+      ...(offset !== undefined && Number.isFinite(offset) ? { timezone_offset_minutes: offset } : {}),
+    });
+    return c.json({ data: focus });
+  });
+
+  app.post("/api/talent/focus/propose", async (c) => {
+    const auth = requireTalent(c);
+    const body: Record<string, unknown> = await readJson(c).catch(() => ({}));
+    const focus = await services.talent.ensureWeeklyFocus(auth.organization.id, auth.user.id, {
+      timezone_offset_minutes: body.timezone_offset_minutes,
+    });
+    return c.json({ data: focus });
+  });
+
+  app.post("/api/talent/focus/confirm", async (c) => {
+    const auth = requireTalent(c);
+    const body: Record<string, unknown> = await readJson(c).catch(() => ({}));
+    const focus = await services.talent.confirmWeeklyFocus(auth.organization.id, auth.user.id, {
+      timezone_offset_minutes: body.timezone_offset_minutes,
+    });
+    return c.json({ data: focus });
+  });
+
+  app.post("/api/talent/focus/replace", async (c) => {
+    const auth = requireTalent(c);
+    const body: Record<string, unknown> = await readJson(c).catch(() => ({}));
+    const focus = await services.talent.replaceFocusCompany(
+      auth.organization.id,
+      auth.user.id,
+      body.position,
+      { sourced_job_id: body.sourced_job_id, job_id: body.job_id, opportunity_id: body.opportunity_id },
+      { timezone_offset_minutes: body.timezone_offset_minutes },
+    );
+    return c.json({ data: focus });
+  });
+
+  app.get("/api/briefs", async (c) => {
+    const auth = c.get("auth");
+    return c.json({ data: await services.briefs.list(auth.organization.id, auth.user.id) });
+  });
+
+  app.post("/api/briefs/run", async (c) => {
+    const auth = c.get("auth");
+    const result = await services.briefs.runForUser({ organizationId: auth.organization.id, userId: auth.user.id });
+    return c.json({ data: result });
+  });
+
+  app.put("/api/preferences/timezone", async (c) => {
+    const auth = c.get("auth");
+    const body = await readJson(c);
+    const offset = await updateTimezoneOffset(db, auth.user.id, body.timezone_offset_minutes);
+    await services.schedules.ensureMorningBrief(auth.organization.id, auth.user.id, offset);
+    return c.json({ data: { timezone_offset_minutes: offset } });
   });
 
   // ---------------------------------------------------------------------------

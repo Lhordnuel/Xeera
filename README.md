@@ -116,7 +116,31 @@ snapshots, its own workflow state, approvals and audit trail locally (SQLite).
    cooldown and never reminds a candidate who already completed the assessment.
 6. **Schedules** — recurring prompts (“every Monday at 09:00 find new jobs”, or
    via Settings) run in a fresh conversation through the same chat guardrails.
-7. **Resilience** — mission checkpoints, outbox events and schedules live in the
+   The **morning brief** is auto-on for every user at 08:00 local time: it
+   appears in Schedules (reschedule or pause it there), and each morning
+   delivers a new in-app chat brief plus an email from
+   `hello@xeera.vaultio.tech`. Talent briefs cover the week's focus companies,
+   newly shared opportunities and pitch status; recruiter briefs cover
+   missions, pending approvals and follow-ups.
+7. **Autonomous work (talent)** — runs through the same worker and guardrails:
+   - **Weekly 3-company focus.** Each Monday Xeera proposes 3 companies from
+     your research/shortlist (scanning for more when it's thin), researches them
+     with cited sources and builds a grounded solution plan (company need →
+     proposed approach → proven evidence to lead with → outreach angle). You
+     confirm the 3, refine each solution in chat (“changes for focus 2: …”) and
+     can swap any company during the week.
+   - **Shared public opportunities.** When a job found in one talent's search
+     also fits another talent's brief/evidence, only the public listing (title,
+     company, location, URL, listing text) enters a shared pool and is matched
+     to the other talent from their own profile — never anyone's identity,
+     evidence, pitch or conversation. Shared opportunities appear in the
+     morning brief and can be researched like any job.
+   - **Strict anti-spam rules.** Xeera never does mass pitches or mass
+     applications and never sends or applies for anyone. Pitch drafts are one
+     per company with a hard cap of 10 per week; going beyond the week's 3
+     focus companies triggers a plain-language warning about the consequences
+     of spreading thin.
+8. **Resilience** — mission checkpoints, outbox events and schedules live in the
    database. Transient Vaultio failures retry with exponential backoff and resume
    from the page they reached. Exhausted retries are reported as `failed`, never
    as `completed`. Revoked or rejected credentials block work and say how to
@@ -203,7 +227,7 @@ from the Worker's static assets (`dist/`), and Supabase Postgres as the database
   aggregate-count narrative — labels, ranking, research claims and pitch
   content remain deterministic and evidence-checked.
 - **Migrations**: apply `migrations/0001_xeera_schema.sql` through
-  `0008_xeera_user_memory.sql` to the Supabase database (e.g.
+  `0009_xeera_autonomy.sql` to the Supabase database (e.g.
   `supabase db query --linked --file migrations/0001_xeera_schema.sql`).
   `0007` adds `signin_oauth_states` for **Continue with Vaultio** sign-in;
   `0008` adds server-only `user_memories` (RLS enabled, no client grants) for
@@ -259,7 +283,9 @@ src/
     model/           optional narrative gateway + decision-language guard
     missions/        durable screening orchestration + report builder
     approvals/       consent-gated approvals and verified invitation execution
-    talent/          intake, verification report, job sourcing, cited research, pitch drafts
+    talent/          intake, verification report, job sourcing, cited research, pitch drafts,
+                     weekly focus + solution plans, shared public opportunity matching
+    briefs/          morning brief generation (in-app conversation + Resend email)
     research/        pluggable search provider (Tavily/Brave/Serper/Firecrawl/Monid), safe page
                  fetch with Firecrawl/Monid fallbacks, enrichment adapters (Sprout Data,
                  Hunter, Monid.ai)

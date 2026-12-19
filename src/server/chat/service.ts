@@ -17,9 +17,12 @@ import type {
   ScheduleKind,
   TalentIntakeField,
   TalentIntakeView,
+  TalentOpportunityView,
   TalentVerificationReport,
   UserMemoryKind,
   VaultioRole,
+  WeeklyFocusItemView,
+  WeeklyFocusView,
 } from "../../shared/domain";
 import { TALENT_INTAKE_FIELDS } from "../../shared/domain";
 import type { ActivityLog } from "../activity";
@@ -37,6 +40,7 @@ import { ModelUnavailableError, modelEndpoints } from "../model/endpoints";
 import { XEERA_HARD_RULES, XEERA_VOICE } from "../model/persona";
 import type { MissionService } from "../missions/service";
 import type { ScheduleService } from "../schedules/service";
+import { FOCUS_PHILOSOPHY, WEEKLY_FOCUS_SIZE, WEEKLY_PITCH_CAP } from "../talent/focus";
 import { TalentError, type TalentService } from "../talent/service";
 import { VaultioApiError } from "../vaultio/client";
 
@@ -130,13 +134,53 @@ const TALENT_HELP_RE = /^(hi|hello|hey|help|start|get started|what can you do|ho
 const TALENT_HELP_TEXT_RE = /\b(what can you do|how does this work|what should i do next|where do i start)\b/i;
 const CONNECT_RE = /\b(connect|reconnect|link)\b[^.!?]{0,20}\bvaultio\b/i;
 const REFRESH_RE = /\b(refresh|update|regenerate|recheck|re-check|show|view|see|read|check)\b[^.!?]{0,40}\b(report|evidence|verification|verified skills?)\b|\bmy (verified |verification )?report\b|\bevidence check\b/i;
-const JOBS_RE = /\b(find|source|search for|look for|show|get|fetch|refresh|see|more|any)\b[^.!?]{0,30}\b(jobs?|roles?|openings?|positions?|matches|vacanc(?:y|ies))\b|\bjob matches\b|\bsource jobs\b|\bfind (me )?(a )?job\b/i;
+// Natural ways people ask for a job search — "find matching jobs", "find
+// companies matching my skills", "show me roles that fit", "just find" — not
+// only the literal word "jobs" after a verb.
+const JOBS_RE = new RegExp([
+  "\\b(?:find|source|search(?:\\s+for)?|look(?:ing)?\\s+for|scan|show|get|fetch|refresh|see|more|any|pull|match)\\b[^.!?]{0,45}\\b(?:jobs?|roles?|openings?|positions?|vacanc(?:y|ies)|matches|companies|employers|work)\\b",
+  "\\b(?:jobs?|roles?|openings?|positions?|vacanc(?:y|ies)|companies|employers)\\b[^.!?]{0,30}\\b(?:match(?:es|ing)?|for me|that fit|fit(?:ting)?)\\b",
+  "\\b(?:job\\s+matches?|job\\s+search|match\\s+me|matching\\s+(?:jobs?|roles?|companies)|source\\s+jobs|find\\s+(?:me\\s+)?(?:a\\s+)?(?:job|work|something)|just\\s+find|what'?s\\s+out\\s+there)\\b",
+].join("|"), "i");
 const RESEARCH_RE = /^(?:\s*(?:please|can you|could you|would you|will you|go ahead and|i want you to|i need you to)\s+)*(?:research|investigate|look into|deep[- ]dive(?:\s+into)?)\b|\b(?:company research|company report|background check)\b|\bresearch job\s*#?\d+\b/i;
 const PITCH_RE = /\b(draft|write|create|prepare|make|update|redo)\b[^.!?]{0,30}\b(pitch|cover letter|application|intro|outreach email|application email)\b|\bpitch draft\b|\bdraft my pitch\b|\bcover letter\b/i;
 const APPROVE_RE = /^(?:yes[,\s]+)?(?:i\s+)?(?:approve(?:d)?(?:\s+(?:it|the pitch|this pitch|draft))?|looks (?:good|great)(?:\s+to me)?|sign off|ship it|send it)[\s!.]*$/i;
-const CHANGES_RE = /^(?:please\s+)?(?:request\s+)?changes?\s*[:\-–—]\s*(.+)$/is;
+const CHANGES_RE = /^(?:please\s+)?(?:request\s+)?(?:changes?|edits?|feedback)\b[^:\n]{0,40}[:\-–—]\s*(.+)$/is;
 const SCHEDULE_RE = /\b(schedule|schedules|remind me|every day|every morning|every week|every month|daily|weekly|monthly|every (sunday|monday|tuesday|wednesday|thursday|friday|saturday))\b/i;
-const NEXTISH_RE = /^(ok(ay)?|next|continue|go ahead|yes|sure|sounds good|do it|please do|ready|yep|yup)[\s!.]*$/i;
+const NEXTISH_RE = /^(ok(ay)?|next|continue|go ahead|yes+|yeah+|yep+|yup+|yessir|sure|sounds good|do it|please do|ready|definitely|go for it|run it)[\s!.]*$/i;
+// Affirmative replies to a question/offer the assistant just asked.
+const AFFIRM_RE = /^(?:yes+|yeah+|yep+|yup+|yessir|yes sir|sure(?: thing)?|ok(?:ay)?|alright|all right|go ahead|go for it|do it|please do|please|run it|start it|let'?s do it|bet|sounds good|definitely|absolutely|of course|why not)(?:[\s,]+(?:please|then|tho|though|do it|go ahead|let'?s go))?[\s!.,]*$/i;
+// The assistant just offered to run a job/matching search in prose (not a button).
+const JOB_OFFER_RE = /\b(?:want me to|should i|shall i|ready for me to|shall we|should we|do you want me to)\b[^.!?]{0,80}\b(?:run|start|do|kick off|pull|scan|search|find|look)\b[^.!?]{0,60}\b(?:search|scan|jobs?|roles?|matches|matching|companies|listings?|openings?|positions?)\b|\b(?:run|start)\s+(?:the\s+|that\s+|your\s+)?(?:matching\s+)?(?:search|scan|job\s+search)\b/i;
+// "just find", "find me something", "whatever you think" — stop asking and scan.
+const JUST_FIND_RE = /\b(?:just\s+(?:find|search|scan|pick|go)|find\s+(?:me\s+)?(?:something|anything|whatever)|search\s+(?:something|anything)|whatever\s+(?:works|you\s+think)|don'?t\s+care|idc|you\s+(?:pick|choose|decide))\b/i;
+
+// ---------------------------------------------------------------------------
+// Autonomous-work intents (shared opportunities, weekly focus, strict limits)
+// ---------------------------------------------------------------------------
+// Mass pitches / mass applications: Xeera never does these — one tailored
+// pitch per company, hard cap 10 per week, never sends or applies for anyone.
+const MASS_APPLY_RE = new RegExp([
+  "\\b(?:mass|bulk|batch|spray|shotgun|auto[-\\s]?apply)\\b[^.!?]{0,30}\\b(?:apply|applications?|pitches|pitch|jobs?|roles?)\\b",
+  "\\bapply\\s+(?:to\\s+|for\\s+)?(?:all|every|everything|everywhere|every\\s+job|all\\s+jobs|all\\s+roles|as\\s+many|many|a\\s+bunch|\\d{2,})\\b",
+  "\\b(?:draft|write|create|prepare|send|make|fire\\s+off|blast)\\b[^.!?]{0,40}\\b(?:all|every|each|multiple|many|several|a\\s+bunch\\s+of|\\d{2,})\\b[^.!?]{0,30}\\b(?:pitch(?:es)?|applications?|cover\\s+letters?|jobs?|roles?|companies)\\b",
+  "\\b(?:all|every|each|multiple|many|several|\\d{2,})\\b[^.!?]{0,20}\\b(?:pitch\\s+drafts?|applications?|cover\\s+letters?)\\b",
+  "\\b(?:apply|submit\\s+(?:my\\s+)?applications?)\\s+(?:for\\s+me|on\\s+my\\s+behalf)\\b",
+].join("|"), "i");
+const OPPORTUNITY_RESEARCH_RE = /\bresearch\s+(?:the\s+)?(?:shared\s+)?opportunit(?:y|ies)\s+#?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d{1,2})\b/i;
+const OPPORTUNITY_LIST_RE = /\b(?:shared\s+opportunit(?:y|ies)|opportunit(?:y|ies)|shared\s+(?:jobs?|leads?|roles?)|jobs?\s+shared\s+with\s+me|leads?\s+for\s+me|new\s+opportunit(?:y|ies)|anything\s+new\s+for\s+me)\b/i;
+const FOCUS_CONFIRM_RE = /\b(?:confirm|lock\s+in|lock|go\s+with)\b[^.!?]{0,40}\b(?:focus|this\s+week'?s?\s*(?:3|three|companies|picks?)|the\s+(?:3|three)\s+compan(?:y|ies)|these\s+(?:3|three)?|them|those)\b|\bconfirm\s+(?:this\s+week'?s?\s+)?(?:3|three|focus|companies|picks?)\b|\block\s+(?:them|these|those)\s+in\b/i;
+const FOCUS_SWAP_RE = /\b(?:swap|replace|change|switch)\b[^.!?]{0,40}\b(?:focus\s*(?:compan(?:y|ies))?\s*#?\s*|#\s*|compan(?:y|ies)\s*#?\s*|slot\s*#?\s*|number\s*)([1-3])\b/i;
+const FOCUS_SOLUTION_RE = /\b(?:solution|approach|outreach\s+angle|game\s+plan|how\s+(?:do|should)\s+i\s+(?:pitch|approach|reach|win))\b[^.!?]{0,40}\b(?:focus|compan(?:y|ies)|#\s*[1-3]|(?:number|no\.?)\s*[1-3]|for\s+[1-3])\b|\bfocus\s*#?\s*[1-3]\b[^.!?]{0,30}\b(?:solution|approach|plan)\b|\bsolution\s+for\s+focus\s*#?\s*[1-3]\b/i;
+const FOCUS_SHOW_RE = /\b(?:weekly\s+focus|focus\s+compan(?:y|ies)|my\s+focus|this\s+week'?s?\s+focus|this\s+week'?s?\s+(?:3|three|companies|plan|picks?)|plan\s+my\s+week|focus\s+for\s+(?:the|this)\s+week|who\s+are\s+my\s+(?:3|three)|(?:3|three)\s+compan(?:y|ies)\s+for\s+(?:this|the)\s+week|show\s+(?:me\s+)?(?:my\s+)?focus|open\s+focus|propose\s+(?:this\s+week'?s?\s+)?(?:3|three|focus))\b/i;
+
+function parseFocusPosition(content: string): number | null {
+  const match = /\b(?:focus\s*(?:compan(?:y|ies))?\s*#?\s*|#\s*|compan(?:y|ies)\s*#?\s*|slot\s*#?\s*|number\s*|no\.?\s*)([1-3])\b/i.exec(content);
+  if (match) return Number(match[1]);
+  const word = /\b(one|two|three)\b/i.exec(content);
+  if (word) return ({ one: 1, two: 2, three: 3 } as Record<string, number>)[word[1].toLowerCase()] ?? null;
+  return null;
+}
 
 /** Which source the candidate chose for job sourcing: their Vaultio account or across the net. */
 const WEB_SCOPE_RE = /\b(?:across\s+(?:the\s+|th\s+)?(?:net|web|next|internet|all(?:\s+(?:job\s+boards?|boards?|jobs?|roles?|sites?|openings?|positions?))?|every(?:thing|\s+(?:job\s+)?boards?|\s+site)?)|the\s+(?:net|web)|internet|all\s+(?:the\s+)?(?:job\s+boards?|boards?|sites?|jobs?|openings?|positions?)|every\s+(?:job\s+)?board|any\s+(?:job\s+)?boards?|everywhere|anywhere|job\s+boards?|boards?|online|external|open\s+web|wider\s+web|whole\s+web)\b/i;
@@ -332,6 +376,7 @@ export class ChatService {
       XEERA_VOICE,
       "",
       "Keep most replies to 2–5 short sentences (go longer when the question genuinely needs it). Light markdown is fine.",
+      "Write like someone worth talking to: specific, alive, occasionally funny, never like a support bot reading a script. If you're not adding something they couldn't have guessed, cut it.",
       "",
       XEERA_HARD_RULES,
       "",
@@ -368,7 +413,7 @@ export class ChatService {
   /** Brief, human reply to a plain greeting or "thanks" — no workflow push, no cards. */
   private async smallTalkReply(conversationId: string, accountType: AccountType, about: string[], deterministic: string): Promise<string> {
     const system = this.workspaceSystemPrompt(accountType, [
-      "This message is just a greeting, thanks or small talk — not a task. Reply briefly and warmly like a person in 1–2 short sentences. Do not pitch features, list steps, or steer into a workflow unless they ask.",
+      "This message is just a greeting, thanks or small talk — not a task. Reply briefly and warmly like a person in 1–2 short sentences, with a little personality. Do not pitch features, list steps, or steer into a workflow unless they ask.",
       ...about,
     ]);
     return this.naturalReply(conversationId, system, deterministic);
@@ -405,6 +450,38 @@ export class ChatService {
   async getConversation(organizationId: string, userId: string, conversationId: string): Promise<{ conversation: ConversationSummary; messages: MessageView[] }> {
     const row = await this.requireConversationRow(organizationId, userId, conversationId);
     return { conversation: this.conversationSummary(row), messages: await this.messages(conversationId) };
+  }
+
+  /** Wipe the transcript but keep the conversation (and any saved artifacts) intact. */
+  async clearConversation(organizationId: string, userId: string, conversationId: string): Promise<{ conversation: ConversationSummary; messages: MessageView[] }> {
+    await this.requireConversationRow(organizationId, userId, conversationId);
+    const timestamp = nowIso();
+    await this.db.transaction(async () => {
+      await this.db.run(`DELETE FROM messages WHERE conversation_id = ?`, conversationId);
+      await this.db.run(
+        `UPDATE conversations SET title = NULL, updated_at = ? WHERE id = ? AND organization_id = ? AND user_id = ?`,
+        timestamp,
+        conversationId,
+        organizationId,
+        userId,
+      );
+    });
+    return this.getConversation(organizationId, userId, conversationId);
+  }
+
+  /** Delete a conversation and its transcript. Missions/reports are kept and simply detached. */
+  async deleteConversation(organizationId: string, userId: string, conversationId: string): Promise<{ id: string }> {
+    await this.requireConversationRow(organizationId, userId, conversationId);
+    await this.db.transaction(async () => {
+      await this.db.run(`DELETE FROM messages WHERE conversation_id = ?`, conversationId);
+      await this.db.run(
+        `DELETE FROM conversations WHERE id = ? AND organization_id = ? AND user_id = ?`,
+        conversationId,
+        organizationId,
+        userId,
+      );
+    });
+    return { id: conversationId };
   }
 
   async messages(conversationId: string): Promise<MessageView[]> {
@@ -555,6 +632,11 @@ export class ChatService {
   ): Promise<MissionView | null> {
     const integration = await this.integrations.get(organizationId);
     const about = await this.aboutUser(organizationId, userId);
+    if (this.modelConfigured() && !input.action && !input.role_id && SMALL_TALK_RE.test(input.content.trim())) {
+      const text = await this.smallTalkReply(conversation.id, "company", about, "Hey — what's on your mind?");
+      await this.assistant(conversation.id, text, []);
+      return null;
+    }
     if (!integration) {
       const deterministic = "I'm Xeera, your recruiting work partner. Connect Vaultio first so I can read the roles, applicants and verified evidence I need. I never see or store more than the key needs.";
       const text = await this.naturalReply(
@@ -566,9 +648,10 @@ export class ChatService {
         ]),
         deterministic,
       );
-      await this.assistant(conversation.id, text, [
+      const showConnectCta = !this.modelConfigured() || !isMetaQuestion(input.content);
+      await this.assistant(conversation.id, text, showConnectCta ? [
         { label: "Connect Vaultio", kind: "connect" },
-      ], { cards: [this.connectCard("company", integration)] });
+      ] : [], showConnectCta ? { cards: [this.connectCard("company", integration)] } : {});
       return null;
     }
     if (integration.status === "reauthorization_required") {
@@ -582,10 +665,11 @@ export class ChatService {
         ]),
         deterministic,
       );
-      await this.assistant(conversation.id, text, [
+      const showReconnectCta = !this.modelConfigured() || !isMetaQuestion(input.content);
+      await this.assistant(conversation.id, text, showReconnectCta ? [
         { label: "Reconnect Vaultio", kind: "connect" },
         { label: "Open approvals", kind: "open_approvals" },
-      ], { cards: [this.connectCard("company", integration)] });
+      ] : [], showReconnectCta ? { cards: [this.connectCard("company", integration)] } : {});
       return null;
     }
     if (integration.status !== "active") {
@@ -599,9 +683,10 @@ export class ChatService {
         ]),
         deterministic,
       );
-      await this.assistant(conversation.id, text, [
+      const showConnectCta = !this.modelConfigured() || !isMetaQuestion(input.content);
+      await this.assistant(conversation.id, text, showConnectCta ? [
         { label: "Connect Vaultio", kind: "connect" },
-      ], { cards: [this.connectCard("company", integration)] });
+      ] : [], showConnectCta ? { cards: [this.connectCard("company", integration)] } : {});
       return null;
     }
 
@@ -768,13 +853,16 @@ export class ChatService {
       `Vaultio connection: active${integration.external_account_name ? ` (${integration.external_account_name})` : ""}.`,
       "What you can do in this workspace: screen the applicants already on a Vaultio role and produce an evidence-backed report with honest labels (proven, partial, not shown, not assessed); prepare assessment invitations and follow-up reminders that only run after the recruiter approves and confirms candidate consent; create recurring check-ins; open reports, approvals or Settings.",
       "This message is free-form, not a workflow command. Respond as Xeera with a real reaction and your honest take first — push back if their premise is weak. Only bring up screening or a button when it's what they're actually after; don't funnel every message into 'tell me which role to screen', and don't end every reply with a question. If they do want to screen a role, ask which one (or point to the role chips) — don't start screening on your own.",
+      "Leave them with something worth thinking about — a sharp observation, a useful distinction or a concrete suggestion — not a menu of buttons.",
       ...about,
     ]);
     const text = await this.naturalReply(conversation.id, system, deterministic);
     await this.assistant(
       conversation.id,
       text,
-      [{ label: "Choose a role to screen", kind: "screen_role", prompt: "Screen the applicants" }, { label: "Open approvals", kind: "open_approvals" }],
+      this.modelConfigured()
+        ? []
+        : [{ label: "Choose a role to screen", kind: "screen_role", prompt: "Screen the applicants" }, { label: "Open approvals", kind: "open_approvals" }],
     );
     return null;
   }
@@ -1054,6 +1142,18 @@ export class ChatService {
 
     // 1. Intake comes first — before Vaultio is connected.
     if (view.next_field) {
+      // A plain "hey" while we're getting to know them should feel like meeting
+      // a person, not trigger the feature tour or a progress card.
+      if (this.modelConfigured() && !action && SMALL_TALK_RE.test(content)) {
+        const system = this.workspaceSystemPrompt("talent", [
+          `Current step: talent intake (before Vaultio is connected). The next intake question is: ${view.next_question}`,
+          "They just greeted you or said thanks — it's not an answer to the intake question. Reply in 1–2 warm, natural sentences like a person meeting them for the first time. You can lightly invite them to say what they're looking for, in your own words, but don't dump a feature list, don't interrogate them, and don't pretend their greeting was saved as an answer.",
+          ...about,
+        ]);
+        const text = await this.naturalReply(conversation.id, system, "Hey — good to see you. What kind of role are you chasing?");
+        await this.assistant(conversation.id, text, []);
+        return;
+      }
       if (TALENT_HELP_RE.test(content) || TALENT_HELP_TEXT_RE.test(content)) {
         const deterministic = `${this.talentIntro()}\n\nLet's start with your search. ${view.next_question}`;
         const system = this.workspaceSystemPrompt("talent", [
@@ -1097,8 +1197,8 @@ export class ChatService {
           const system = this.workspaceSystemPrompt("talent", [
             `Current step: talent intake. You just saved their answer for ${FIELD_LABEL[field]}: "${content}".`,
             `Search brief so far — ${filled}.`,
-            `Reply like a person in 1–3 short sentences: react to the specific thing they said (a quick honest take is welcome), then ask the next question naturally: ${view.next_question}`,
-            "Don't say 'Got it — saved under' and don't read the brief back as a list; this should feel like a conversation, not a form.",
+            `Reply like a person in 1–3 short sentences: react to the specific thing they said with a quick honest take (not generic praise), then ask the next question naturally: ${view.next_question}`,
+            "Don't say 'Got it — saved under' and don't read the brief back as a list; this should feel like a sharp friend helping them think, not a form. If they packed extra detail into their answer, acknowledge the most interesting part.",
             ...about,
           ]);
           const text = await this.naturalReply(conversation.id, system, deterministic);
@@ -1205,8 +1305,114 @@ export class ChatService {
         return;
       }
 
+      // Strict anti-spam rule: no mass pitches, no mass applications.
+      if (!action && MASS_APPLY_RE.test(content)) {
+        await this.assistant(
+          conversation.id,
+          `I don't do mass pitches or mass applications — that's a hard rule. ${FOCUS_PHILOSOPHY} I'll draft one tailored pitch per company, up to ${WEEKLY_PITCH_CAP} a week, and you approve every one. I never send anything or apply on your behalf.`,
+          [
+            { label: "Show this week's focus", kind: "open_focus", prompt: "Show this week's focus" },
+            { label: "Draft my pitch", kind: "draft_pitch" },
+          ],
+        );
+        return;
+      }
+
+      // Weekly focus: confirm the proposed 3 companies.
+      if (action === "confirm_focus" || (!meta && FOCUS_CONFIRM_RE.test(content))) {
+        const current = await this.talent.getWeeklyFocus(organizationId, userId, { generate: false, timezone_offset_minutes: input.timezone_offset_minutes });
+        if (!current) {
+          await this.assistant(
+            conversation.id,
+            "I haven't proposed this week's 3 companies yet. Say “show this week's focus” and I'll pick the 3 that fit best, research them and build a solution plan for each.",
+            [{ label: "Show this week's focus", kind: "open_focus", prompt: "Show this week's focus" }],
+          );
+          return;
+        }
+        const focus = await this.talent.confirmWeeklyFocus(organizationId, userId, { timezone_offset_minutes: input.timezone_offset_minutes });
+        await this.assistant(conversation.id, this.focusIntro(focus, "Locked in — these are your focus companies for the week."), this.focusActions(focus));
+        return;
+      }
+
+      // Weekly focus: swap one of the 3 for another good-fit company.
+      const swapMatch = !action && !meta ? FOCUS_SWAP_RE.exec(content) : null;
+      if (action === "swap_focus" || swapMatch) {
+        const pos = swapMatch ? Number(swapMatch[1]) : parseFocusPosition(content) ?? 1;
+        const run = await this.talent.latestRun(organizationId);
+        const jobId = pickJobFromText(content, run) ?? undefined;
+        const focus = await this.talent.replaceFocusCompany(
+          organizationId,
+          userId,
+          pos,
+          jobId ? { sourced_job_id: jobId } : {},
+          { timezone_offset_minutes: input.timezone_offset_minutes },
+        );
+        await this.assistant(conversation.id, this.focusIntro(focus, `Swapped focus company #${pos} — here's your updated week.`), this.focusActions(focus));
+        return;
+      }
+
+      // Weekly focus: show the solution plan for one focus company (collaborative).
+      if (action === "show_solution" || (!meta && FOCUS_SOLUTION_RE.test(content))) {
+        const focus = await this.talent.getWeeklyFocus(organizationId, userId, { generate: false, timezone_offset_minutes: input.timezone_offset_minutes });
+        if (!focus || !focus.items.length) {
+          await this.assistant(
+            conversation.id,
+            "There's no weekly focus yet. Say “show this week's focus” and I'll propose 3 companies with cited research and a solution plan for each.",
+            [{ label: "Show this week's focus", kind: "open_focus", prompt: "Show this week's focus" }],
+          );
+          return;
+        }
+        const pos = parseFocusPosition(content) ?? 1;
+        const item = focus.items.find((entry) => entry.position === pos);
+        if (!item) {
+          await this.assistant(conversation.id, `Focus #${pos} is empty. Here's your week instead.`, this.focusActions(focus));
+          return;
+        }
+        await this.assistant(conversation.id, this.solutionIntro(focus, item), this.solutionActions(item));
+        return;
+      }
+
+      // Weekly focus: show (or propose) this week's 3 companies.
+      if (action === "open_focus" || (!meta && FOCUS_SHOW_RE.test(content))) {
+        const focus = await this.talent.getWeeklyFocus(organizationId, userId, { generate: true, timezone_offset_minutes: input.timezone_offset_minutes });
+        if (!focus || !focus.items.length) {
+          await this.assistant(
+            conversation.id,
+            "I need a few sourced jobs or researched companies before I can propose your weekly 3. Say “find jobs” and I'll scan, then pick the 3 that fit best and research them for you.",
+            [{ label: "Find jobs", kind: "source_jobs", prompt: "Find jobs" }],
+          );
+          return;
+        }
+        await this.assistant(conversation.id, this.focusIntro(focus), this.focusActions(focus));
+        return;
+      }
+
+      // Shared public opportunities matched to this talent.
+      const oppResearch = !action && !meta ? OPPORTUNITY_RESEARCH_RE.exec(content) : null;
+      if (action === "research_opportunity" || oppResearch) {
+        await this.talentResearchOpportunity(organizationId, userId, conversation.id, oppResearch?.[1] ?? content);
+        return;
+      }
+      if (action === "open_opportunities" || (!meta && OPPORTUNITY_LIST_RE.test(content))) {
+        await this.talentListOpportunities(organizationId, userId, conversation.id);
+        return;
+      }
+
       const changes = CHANGES_RE.exec(content);
       if (changes) {
+        const focusHint = /\bfocus\s*(?:compan(?:y|ies))?\s*#?\s*[1-3]\b|\bfor\s+focus\b/i.test(content);
+        if (focusHint) {
+          const pos = parseFocusPosition(content) ?? 1;
+          const refined = await this.talent.refineFocusSolution(organizationId, userId, pos, changes[1], {
+            timezone_offset_minutes: input.timezone_offset_minutes,
+          });
+          await this.assistant(
+            conversation.id,
+            `Got it — I've added that direction to focus #${pos}.\n\n${this.solutionIntro(refined.focus, refined.item)}`,
+            this.solutionActions(refined.item),
+          );
+          return;
+        }
         const latest = await this.talent.latestPitch(organizationId);
         if (!latest) {
           await this.assistant(conversation.id, "There's no pitch draft to change yet. Pick a job to research and I'll draft one first.", [
@@ -1224,9 +1430,20 @@ export class ChatService {
       // the chosen source. A typed choice ("find jobs across the net") counts.
       const pendingScopeQuestion = await this.pendingJobScopeQuestion(conversation.id);
       const chosenScope: JobScope | null = input.job_scope ?? parseJobScope(content);
-      if (action === "source_jobs" || (!meta && JOBS_RE.test(content))) {
+      // If Xeera's last message offered to run a matching/job search and the
+      // person simply says "yessir" / "go ahead", treat that as a job request
+      // instead of letting the model claim it can't search from chat.
+      const confirmedJobOffer = !action && !input.job_scope && !pendingScopeQuestion
+        && AFFIRM_RE.test(content)
+        && JOB_OFFER_RE.test(await this.lastAssistantText(conversation.id));
+      if (action === "source_jobs" || (!meta && JOBS_RE.test(content)) || confirmedJobOffer) {
         if (chosenScope) {
           await this.talentSourceJobs(organizationId, userId, conversation.id, chosenScope);
+        } else if (confirmedJobOffer || JUST_FIND_RE.test(content)) {
+          // They already said yes to an offered search or "just find" — don't
+          // make them answer another question first. Prefer the wider net when
+          // it's configured; otherwise use their Vaultio jobs.
+          await this.talentSourceJobs(organizationId, userId, conversation.id, this.talent.searchProviderName() ? "web" : "vaultio");
         } else {
           await this.talentAskJobScope(conversation.id);
         }
@@ -1267,7 +1484,10 @@ export class ChatService {
       }
 
       if (action === "draft_pitch" || (!meta && PITCH_RE.test(content))) {
-        await this.talentDraftPitch(organizationId, userId, conversation.id, input.research_report_id);
+        await this.talentDraftPitch(organizationId, userId, conversation.id, input.research_report_id, {
+          content,
+          timezone_offset_minutes: input.timezone_offset_minutes,
+        });
         return;
       }
 
@@ -1406,12 +1626,32 @@ export class ChatService {
         view.intake.desired_role ? `desired role: ${view.intake.desired_role}` : null,
         view.intake.locations ? `locations: ${view.intake.locations}` : null,
       ].filter(Boolean).join("; ");
+      const focusContext = await this.talent.getWeeklyFocus(organizationId, userId, {
+        generate: false,
+        timezone_offset_minutes: input.timezone_offset_minutes,
+      });
+      if (focusContext && focusContext.items.length) {
+        stepContext = [
+          ...stepContext,
+          `This week's focus (${focusContext.status}): ${focusContext.items.map((item) => `#${item.position} ${item.company ?? item.role_title} — ${item.role_title}${item.solution_plan ? ` · approach: ${item.solution_plan.proposed_approach.slice(0, 160)}${item.solution_plan.refinements?.length ? ` · talent direction: ${item.solution_plan.refinements.join(" | ").slice(0, 200)}` : ""}` : ""}${item.pitch_id ? " · pitch drafted" : ""}`).join("; ")}. Pitch drafts this week: ${focusContext.pitches_this_week}/${focusContext.pitch_cap}.`,
+        ];
+      }
+      const sharedOpportunities = await this.talent.listOpportunities(organizationId, 5);
+      const freshOpportunities = sharedOpportunities.filter((item) => item.status === "new");
+      if (freshOpportunities.length) {
+        stepContext = [
+          ...stepContext,
+          `Shared public opportunities waiting for them: ${freshOpportunities.slice(0, 3).map((item) => `${item.title}${item.company ? ` at ${item.company}` : ""}`).join("; ")}. They can say “show shared opportunities” to see them.`,
+        ];
+      }
       const system = this.workspaceSystemPrompt("talent", [
         `Current step in the talent flow: ${view.step}. Background (not something to recite): ${deterministic}`,
         ...(briefParts ? [`Search brief: ${briefParts}.`] : []),
         ...stepContext,
         "This message is free-form, not a workflow command. Respond as Xeera with a real reaction and your honest take first — push back if their premise is weak, or just chat if they're chatting. Only steer to a workflow step when it's genuinely what they're after; never funnel every reply into the next step, and don't end every reply with a question.",
-        "What you can do in chat when asked: refresh the verified report, find matching jobs, research a company, draft or approve a pitch, or create recurring check-ins. Never claim any of those happened unless it actually did in this conversation.",
+        "Make it worth replying to: give one specific observation or insight from what they said, and if you ask something make it genuinely interesting rather than a generic check-in. No 'How can I help?' or 'Anything else?' endings.",
+        "What you can do in chat when asked: refresh the verified report, find matching jobs, research a company, draft or approve a pitch, or create recurring check-ins. You CAN start a job/matching search from chat — when they ask for jobs, matches or companies that fit their skills, the app runs it. Never tell them you can't search from chat or that they have to go to the Jobs tab; never claim any of those happened unless it actually did in this conversation.",
+        "You can also show this week's focus companies, shared opportunities, solution plans and research. If they ask what to focus on, explain honestly why 3 well-researched companies with tailored solutions beat mass pitching. Hard rules: never draft mass pitches or mass applications; one pitch per company per week and at most 10 pitch drafts per week; Xeera never sends anything or applies on their behalf.",
         ...about,
       ]);
       const text = await this.naturalReply(conversation.id, system, deterministic);
@@ -1498,13 +1738,21 @@ export class ChatService {
   private async talentAskJobScope(conversationId: string): Promise<void> {
     await this.assistant(
       conversationId,
-      "Where do you want the jobs from?\n\n**Vaultio jobs** — matches and cached listings from your Vaultio talent account.\n**Across the net** — I scan all the job boards plus the wider web and pick your top 3 fits. No board picking needed.",
+      "On it. Where do you want me to look?\n\n**Vaultio jobs** — your matches and cached listings.\n**Across the net** — I scan the job boards and wider web and pick your top 3 fits.",
       [
         { label: "Vaultio jobs", kind: "source_jobs", job_scope: "vaultio" },
         { label: "Across the net", kind: "source_jobs", job_scope: "web" },
       ],
       { job_scope_prompt: true },
     );
+  }
+
+  private async lastAssistantText(conversationId: string): Promise<string> {
+    const row = await this.db.get<{ content: string }>(
+      `SELECT content FROM messages WHERE conversation_id = ? AND role = 'assistant' ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      conversationId,
+    );
+    return row?.content ?? "";
   }
 
   private async pendingJobScopeQuestion(conversationId: string): Promise<boolean> {
@@ -1568,6 +1816,10 @@ export class ChatService {
     jobId?: string,
   ): Promise<void> {
     const research = await this.talent.researchJob(organizationId, userId, jobId ? { sourced_job_id: jobId } : {});
+    await this.postResearch(conversationId, research);
+  }
+
+  private async postResearch(conversationId: string, research: CompanyResearchReport): Promise<void> {
     const webLine = research.web_research_status === "completed"
       ? `Web research: completed via ${research.search_provider} — ${research.citations.filter((c) => c.source_kind === "web_page").length} quoted passage(s) from fetched public pages.`
       : research.web_research_status === "not_configured"
@@ -1603,14 +1855,175 @@ export class ChatService {
     ], { cards: [this.researchCard(research)] });
   }
 
+  private async talentResearchOpportunity(
+    organizationId: string,
+    userId: string,
+    conversationId: string,
+    ref: string,
+  ): Promise<void> {
+    const opportunities = await this.talent.listOpportunities(organizationId, 20);
+    const uuid = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(ref)?.[1] ?? null;
+    const indexMatch = /\b(?:opportunity\s*)?#?\s*(\d{1,2})\b/i.exec(ref.replace(uuid ?? "", ""));
+    let target: TalentOpportunityView | undefined;
+    if (uuid) target = opportunities.find((item) => item.opportunity_id === uuid);
+    else if (indexMatch) target = opportunities[Number(indexMatch[1]) - 1];
+    if (!target) {
+      await this.assistant(
+        conversationId,
+        "I couldn't find that shared opportunity. Say “shared opportunities” to see what's waiting for you — each one is matched to your own brief and evidence.",
+        [{ label: "Shared opportunities", kind: "open_opportunities", prompt: "Show my shared opportunities" }],
+      );
+      return;
+    }
+    const research = await this.talent.researchOpportunity(organizationId, userId, target.opportunity_id);
+    await this.postResearch(conversationId, research);
+  }
+
+  private async talentListOpportunities(organizationId: string, userId: string, conversationId: string): Promise<void> {
+    const opportunities = await this.talent.listOpportunities(organizationId, 10);
+    if (!opportunities.length) {
+      await this.assistant(
+        conversationId,
+        "No shared opportunities are waiting right now. When Xeera spots a public job that fits your brief and proven skills, it lands here and in your morning brief. You can also say “find jobs” to scan yourself.",
+        [{ label: "Find jobs", kind: "source_jobs", prompt: "Find jobs" }],
+      );
+      return;
+    }
+    const lines = [
+      "Here are public opportunities matched to your own brief and evidence. Only the listing details are shared — never anyone else's identity, evidence, pitch or conversation.",
+      ...opportunities.slice(0, 8).map((item, index) => {
+        const where = [item.company, item.location].filter(Boolean).join(" · ");
+        return `${index + 1}. **${item.title}**${where ? ` — ${where}` : ""}${item.match_reasons.length ? ` · ${item.match_reasons.slice(0, 2).join("; ")}` : ""}${item.status === "researched" ? " · researched" : ""}`;
+      }),
+      "Say “research opportunity 1” (or tap below) and I'll dig into the company with cited sources.",
+    ];
+    const actions: MessageAction[] = opportunities.slice(0, 4).map((item, index) => ({
+      label: `Research ${index + 1}: ${item.title.slice(0, 30)}${item.company ? ` — ${item.company.slice(0, 18)}` : ""}`,
+      kind: "research_opportunity",
+      prompt: `Research opportunity ${item.opportunity_id}`,
+    }));
+    await this.assistant(conversationId, lines.join("\n\n"), actions);
+  }
+
+  private focusIntro(focus: WeeklyFocusView, lead?: string): string {
+    const statusLine = focus.status === "confirmed"
+      ? "Status: locked in."
+      : "Status: proposed — confirm these 3 to lock in the week.";
+    const lines = [
+      lead ?? `This week's focus (${focus.week_start} → ${focus.week_end})`,
+      statusLine,
+      ...focus.items.map((item) => {
+        const company = item.company ? `**${item.company}**` : `**${item.role_title}**`;
+        const role = item.company ? ` — ${item.role_title}` : "";
+        const where = item.location ? ` · ${item.location}` : "";
+        const plan = item.solution_plan ? " · solution plan ready" : " · research pending";
+        const pitch = item.pitch_id ? ` · pitch ${item.pitch_status ?? "draft"}` : "";
+        return `${item.position}. ${company}${role}${where}${plan}${pitch}`;
+      }),
+      focus.message,
+      `Pitch drafts this week: ${focus.pitches_this_week} of ${focus.pitch_cap}.`,
+    ];
+    return lines.join("\n\n");
+  }
+
+  private focusActions(focus: WeeklyFocusView): MessageAction[] {
+    const actions: MessageAction[] = [];
+    if (focus.status === "proposed") {
+      actions.push({ label: "Confirm these 3", kind: "confirm_focus", prompt: "Confirm this week's 3 companies" });
+    }
+    for (const item of focus.items.slice(0, 3)) {
+      actions.push({ label: `Solution #${item.position}`, kind: "show_solution", prompt: `Show solution for focus ${item.position}` });
+    }
+    const next = focus.items.find((item) => !item.pitch_id);
+    if (next) {
+      actions.push({ label: `Draft pitch #${next.position}`, kind: "draft_pitch", prompt: `Draft pitch for focus ${next.position}` });
+    }
+    return actions.slice(0, 6);
+  }
+
+  private solutionIntro(focus: WeeklyFocusView, item: WeeklyFocusItemView): string {
+    const plan = item.solution_plan;
+    const title = `**Focus #${item.position} — ${item.company ?? item.role_title}${item.company ? ` · ${item.role_title}` : ""}**`;
+    if (!plan) {
+      return `${title}\n\nI haven't finished the research and solution plan for this company yet. Give it a moment, or say “show this week's focus” to refresh.`;
+    }
+    const lines: string[] = [title];
+    if (plan.company_need.length) {
+      lines.push(`**What the listing asks for**\n${plan.company_need.slice(0, 4).map((need) => `• ${need.text} — “${need.quote}”${need.citation_url ? ` (source: ${need.citation_url})` : ""}`).join("\n")}`);
+    }
+    lines.push(`**Proposed approach**\n${plan.proposed_approach}`);
+    if (plan.evidence_to_lead.length) {
+      lines.push(`**Lead with your evidence**\n${plan.evidence_to_lead.map((entry) => `• ${entry.skill} — ${entry.status}. ${entry.note}`).join("\n")}`);
+    }
+    lines.push(`**Outreach angle**\n${plan.outreach_angle}`);
+    if (plan.refinements?.length) {
+      lines.push(`**Your direction so far**\n${plan.refinements.map((note) => `• ${note}`).join("\n")}`);
+    }
+    if (plan.cautions.length) {
+      lines.push(`**Caveats**\n${plan.cautions.slice(0, 4).map((note) => `• ${note}`).join("\n")}`);
+    }
+    lines.push(`Let's shape it together: reply “changes for focus ${item.position}: …” with how you want to lead, and when it feels right say “draft pitch for focus ${item.position}”. Xeera drafts one tailored pitch for this company — you approve it and send it yourself.`);
+    return lines.join("\n\n");
+  }
+
+  private solutionActions(item: WeeklyFocusItemView): MessageAction[] {
+    return [
+      { label: "Draft pitch for this company", kind: "draft_pitch", prompt: `Draft pitch for focus ${item.position}` },
+      { label: "Show this week's focus", kind: "open_focus", prompt: "Show this week's focus" },
+    ];
+  }
+
   private async talentDraftPitch(
     organizationId: string,
     userId: string,
     conversationId: string,
     researchReportId?: string,
+    options: { content?: string; timezone_offset_minutes?: number } = {},
   ): Promise<void> {
-    const pitch = await this.talent.draftPitch(organizationId, userId, researchReportId ? { research_report_id: researchReportId } : {});
-    await this.assistant(conversationId, this.pitchIntro(pitch), [{ label: "Open pitch", kind: "open_pitch" }], {
+    let targetResearchId = researchReportId;
+    const content = options.content ?? "";
+    if (!targetResearchId) {
+      const focus = await this.talent.getWeeklyFocus(organizationId, userId, {
+        generate: false,
+        timezone_offset_minutes: options.timezone_offset_minutes,
+      });
+      const items = focus?.items ?? [];
+      if (items.length) {
+        const pos = parseFocusPosition(content);
+        let item: WeeklyFocusItemView | undefined;
+        if (pos) item = items.find((entry) => entry.position === pos);
+        if (!item && content) {
+          const lower = content.toLowerCase();
+          item = items.find((entry) =>
+            Boolean(entry.company && lower.includes(entry.company.toLowerCase()))
+            || lower.includes(entry.role_title.toLowerCase()),
+          );
+        }
+        // "draft my pitch" with a focus in place goes to the first focus
+        // company that doesn't have a pitch yet.
+        if (!item && !pos) item = items.find((entry) => !entry.pitch_id) ?? items[0];
+        if (item) {
+          if (item.research_report_id) {
+            targetResearchId = item.research_report_id;
+          } else if (item.opportunity_id) {
+            const report = await this.talent.researchOpportunity(organizationId, userId, item.opportunity_id);
+            targetResearchId = report.id;
+          } else if (item.sourced_job_id) {
+            const report = await this.talent.researchJob(organizationId, userId, { sourced_job_id: item.sourced_job_id });
+            targetResearchId = report.id;
+          }
+        }
+      }
+    }
+    const pitch = await this.talent.draftPitch(organizationId, userId, {
+      ...(targetResearchId ? { research_report_id: targetResearchId } : {}),
+      ...(options.timezone_offset_minutes !== undefined ? { timezone_offset_minutes: options.timezone_offset_minutes } : {}),
+    });
+    const warning = pitch.focus_warning ? `${pitch.focus_warning}\n\n` : "";
+    await this.assistant(conversationId, `${warning}${this.pitchIntro(pitch)}`, [
+      { label: "Open pitch", kind: "open_pitch" },
+      { label: "Show this week's focus", kind: "open_focus", prompt: "Show this week's focus" },
+    ], {
       cards: [this.pitchCard(pitch)],
     });
   }

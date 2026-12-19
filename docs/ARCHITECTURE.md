@@ -349,14 +349,48 @@ lifecycle events.
 ## Schedules (`src/server/schedules/`)
 
 User-defined recurring prompts (`schedules` table) with kind
-(`job_scan | evidence_check | reminder`), cadence (`daily | weekly | monthly |
-once`), wall-clock time and a timezone offset. `computeNextRunAt` uses UTC
-arithmetic so the server timezone never matters. The worker ticks due schedules
-(`OutboxWorker.tickSchedules`), runs the prompt through `ChatService.runPrompt`
-in a fresh conversation (so every chat guardrail applies), records the outcome
-on the schedule and in the activity feed, and pauses `once` schedules after
-running. Schedules can be created in Settings or in chat (“every Monday at
-09:00 find new jobs”).
+(`job_scan | evidence_check | reminder | morning_brief`), cadence (`daily |
+weekly | monthly | once`), wall-clock time and a timezone offset.
+`computeNextRunAt` uses UTC arithmetic so the server timezone never matters.
+The worker ticks due schedules (`OutboxWorker.tickSchedules`), runs the prompt
+through `ChatService.runPrompt` in a fresh conversation (so every chat
+guardrail applies), records the outcome on the schedule and in the activity
+feed, and pauses `once` schedules after running. Schedules can be created in
+Settings or in chat (“every Monday at 09:00 find new jobs”).
+
+The **morning brief** is a system-managed `morning_brief` schedule: auto-created
+for every user at 08:00 local time (daily), visible in Schedules, reschedulable
+or pausable but not deletable. Its runner calls `MorningBriefService.runForUser`
+instead of chat: one brief per user per local day (unique constraint) delivered
+as a new in-app conversation message with action chips plus a Resend email.
+Talent briefs summarize the week's 3 focus companies, shared opportunities and
+pitch status (proposing the week's 3 on Monday); recruiter briefs summarize
+screening missions, pending approvals and recent activity.
+
+## Autonomous work (`src/server/talent/focus.ts`, `opportunities.ts`, `briefs/`)
+
+- **Weekly 3-company focus.** `TalentService.ensureWeeklyFocus` picks up to 3
+  candidates from existing research, sourced jobs and shared opportunities
+  (scanning Vaultio/web when the shortlist is thin), researches each with cited
+  sources and stores a grounded `FocusSolutionPlan` (listing needs with quotes,
+  proposed approach, proven/partial evidence to lead with, outreach angle,
+  cautions, citations). The week starts `proposed`; `confirmWeeklyFocus` locks it
+  in. The talent can refine a solution in chat (`changes for focus N: …`) and
+  swap a company (`replaceFocusCompany`) during the week.
+- **Shared public opportunities.** After a talent's job sourcing run, the public
+  listing fields (title, company, location, URL, listing text, skills, source)
+  are upserted into `opportunity_pool` (no tenant/user columns). Each other
+  talent workspace is matched against its own intake and verified report
+  (`matchOpportunityForTalent`); matches land in `talent_opportunities` with
+  fit reasons computed only from that talent's own profile, capped at 5 new
+  shares per talent per day. `researchOpportunity` materializes the shared
+  listing as a local sourced job and runs the normal cited research flow.
+- **Strict pitch rules.** `draftPitch` enforces one pitch per company per week
+  (returns the existing draft), a hard cap of 10 pitch drafts per week
+  (`429 weekly_pitch_limit`), and attaches a consequence warning
+  (`focus_warning`) when a pitch goes beyond the week's 3 focus companies.
+  Chat refuses mass-pitch / mass-apply requests; there is no bulk endpoint and
+  Xeera never sends or applies for anyone.
 
 ## Durable outbox and worker
 
@@ -402,7 +436,11 @@ crash is safe. Read calls are de-duplicated per mission via `tool_executions`.
 | `job_sourcing_runs`, `sourced_jobs` | sourcing runs and normalised jobs (Vaultio / cached / web leads) |
 | `research_reports` | cited company research reports |
 | `pitch_drafts` | pitch drafts, approval state, feedback |
-| `schedules` | recurring prompts, next/last run, status |
+| `opportunity_pool` | shared PUBLIC job listing data only (no organisation/user/evidence columns) |
+| `talent_opportunities` | per-talent inbox of matched public opportunities with fit reasons from the recipient's own profile |
+| `talent_weekly_focus`, `talent_focus_companies` | weekly 3-company focus (proposed/confirmed) and grounded solution plans |
+| `morning_briefs` | one in-app + email morning brief per user per local day (email status recorded) |
+| `schedules` | recurring prompts (incl. auto `morning_brief`), next/last run, status |
 | `activity_events` | append-only activity feed ("Xeera's computer") |
 | `tool_executions` | idempotent typed tool-call log |
 | `action_ledger` | append-only audit trail |

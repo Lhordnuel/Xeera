@@ -205,6 +205,27 @@ summaries) is treated as untrusted data.
   decisions, does not reject candidates and that missing evidence is not proof
   of inability.
 
+## Autonomous sharing, weekly focus and morning briefs
+
+- **Shared opportunity pool carries public listing data only.**
+  `opportunity_pool` has no organisation, user, evidence, pitch or conversation
+  columns. When a job found in one talent's search also fits another talent,
+  Xeera copies only title, company, location, URL and public listing text; fit
+  reasons are computed from the recipient's own brief and Vaultio evidence.
+  Tests assert the recipient's response never contains the finder's name,
+  organisation, user id or email, and that the finder never receives their own
+  jobs back. All new tables are server-only (RLS enabled, no client grants).
+- **Pitch limits are enforced server-side, not just in chat.** `draftPitch`
+  returns the existing draft for a company already pitched this week, refuses
+  the 11th weekly pitch with `429 weekly_pitch_limit`, and attaches a
+  plain-language consequence warning when a pitch is outside the week's 3 focus
+  companies. Mass-pitch / mass-apply requests are refused in chat and there is
+  no bulk endpoint. Xeera still never sends or applies for anyone.
+- **Morning briefs** are one per user per local day (unique constraint),
+  delivered in-app and by email via Resend from the configured sender; the
+  schedule is auto-created and can be paused or rescheduled, not deleted. The
+  browser's UTC offset is stored only to schedule the brief at 08:00 local.
+
 ## Human approval and candidate consent
 
 - No tool classified as `write` runs without an approval context:

@@ -3,6 +3,7 @@ export interface SessionInfo {
     id: string;
     email: string;
     display_name: string;
+    timezone_offset_minutes?: number;
     organizations: Array<{ id: string; name: string; role: string }>;
   };
   organization: { id: string; name: string };

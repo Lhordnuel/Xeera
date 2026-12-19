@@ -128,6 +128,22 @@ export default function App() {
     return () => { cancelled = true; };
   }, []);
 
+  // Report the browser's UTC offset so the morning brief fires at 08:00 local
+  // time. Only sent when it differs from what the server already has.
+  useEffect(() => {
+    if (!session) return;
+    const offset = -new Date().getTimezoneOffset();
+    if (session.user.timezone_offset_minutes === offset) return;
+    const userId = session.user.id;
+    api.put<{ timezone_offset_minutes: number }>("/api/preferences/timezone", { timezone_offset_minutes: offset })
+      .then((result) => {
+        setSession((current) => current && current.user.id === userId
+          ? { ...current, user: { ...current.user, timezone_offset_minutes: result.timezone_offset_minutes } }
+          : current);
+      })
+      .catch(() => { /* non-critical */ });
+  }, [session?.user.id, session?.user.timezone_offset_minutes]);
+
   async function logout() {
     try { await api.post("/api/auth/logout"); } catch { /* ignore */ }
     setSession(null);

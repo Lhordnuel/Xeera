@@ -418,7 +418,7 @@ describe("talent flow through chat", () => {
     // Jobs: Xeera first asks which source to scan, then scans only the chosen one.
     const scopeQuestion = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "find jobs" } });
     const scopeMessage = scopeQuestion.body.data.messages.at(-1);
-    expect(scopeMessage.content).toMatch(/where do you want the jobs from/i);
+    expect(scopeMessage.content).toMatch(/where do you want me to look/i);
     expect(scopeMessage.metadata.actions).toEqual([
       expect.objectContaining({ kind: "source_jobs", job_scope: "vaultio" }),
       expect.objectContaining({ kind: "source_jobs", job_scope: "web" }),
@@ -587,6 +587,19 @@ describe("talent flow through chat", () => {
     registerTalentKey(env);
     const maya = await env.login("maya@talent.xeera.dev");
     await connectTalentVaultio(env);
+
+    // A greeting during intake is conversation, not a feature tour or a card.
+    const fresh = await env.json("/api/conversations", { method: "POST", cookie: maya, body: {} });
+    const early = await env.json(`/api/conversations/${fresh.body.data.id}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "hey" },
+    });
+    expect(early.status).toBe(200);
+    expect(early.body.data.messages.at(-1).content).toBe("Hey — what's on your mind?");
+    expect(early.body.data.messages.at(-1).metadata.cards ?? []).toEqual([]);
+    expect(early.body.data.messages.at(-1).metadata.actions ?? []).toEqual([]);
+
     const conversationId = await completeIntake(env, maya);
 
     // Get to the exact state from the bug report: jobs sourced, company
@@ -648,7 +661,7 @@ describe("talent flow through chat", () => {
     expect(last.metadata.cards.some((card: any) => card.type === "verification_report")).toBe(true);
 
     const next = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "next" } });
-    expect(next.body.data.messages.at(-1).content).toMatch(/where do you want the jobs from/i);
+    expect(next.body.data.messages.at(-1).content).toMatch(/where do you want me to look/i);
     const sourced = await env.json(`/api/conversations/${conversationId}/messages`, {
       method: "POST",
       cookie: maya,
@@ -678,6 +691,64 @@ describe("talent flow through chat", () => {
     expect(pitchesBefore.body.data).toEqual([]);
     const drafted = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "write my cover letter" } });
     expect(drafted.body.data.messages.at(-1).metadata.cards[0].type).toBe("pitch");
+  });
+
+  it("understands natural job requests and a plain yes to an offered matching search", async () => {
+    modelServer = await startModelServer("Want me to run the matching search on that now?");
+    env = await createTestEnv({
+      config: {
+        model: { provider: "openai-compatible", apiKey: "test-key", baseUrl: modelServer.url, name: "test-model", timeoutMs: 3000 },
+      },
+    });
+    registerTalentKey(env);
+    const maya = await env.login("maya@talent.xeera.dev");
+    await connectTalentVaultio(env);
+    const conversationId = await completeIntake(env, maya);
+
+    // Natural phrasings all mean "find me jobs" — ask the source question with chips.
+    for (const phrase of ["find matching jobs", "find companies matching my skills"]) {
+      const response = await env.json(`/api/conversations/${conversationId}/messages`, {
+        method: "POST",
+        cookie: maya,
+        body: { content: phrase },
+      });
+      expect(response.status).toBe(200);
+      const message = response.body.data.messages.at(-1);
+      expect(message.metadata.job_scope_prompt).toBe(true);
+      expect(message.metadata.actions).toEqual([
+        expect.objectContaining({ kind: "source_jobs", job_scope: "vaultio" }),
+        expect.objectContaining({ kind: "source_jobs", job_scope: "web" }),
+      ]);
+    }
+
+    // "alright just find tho" skips the source question and scans right away.
+    const impatient = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "alright just find tho" },
+    });
+    expect(impatient.status).toBe(200);
+    const impatientCard = impatient.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
+    expect(impatientCard).toBeTruthy();
+    expect(impatientCard.run.scope).toBe("vaultio");
+
+    // If Xeera's own prose offered to run the matching search, a plain "yessir"
+    // runs the search instead of producing a refusal.
+    const offer = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "software engineering in San Francisco, hybrid, open to relocating" },
+    });
+    expect(offer.body.data.messages.at(-1).content).toBe("Want me to run the matching search on that now?");
+    const yes = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "yessir" },
+    });
+    expect(yes.status).toBe(200);
+    const yesCard = yes.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
+    expect(yesCard).toBeTruthy();
+    expect(yesCard.run.scope).toBe("vaultio");
   });
 
   it("asks for a job source before scanning and honours typed, chipped and API choices", async () => {
@@ -952,14 +1023,19 @@ describe("schedules", () => {
     expect(Date.parse(created.body.data.next_run_at)).toBeGreaterThan(Date.now());
 
     const listed = await env.json("/api/schedules", { cookie: maya });
-    expect(listed.body.data).toHaveLength(1);
+    // The auto-on morning brief schedule is always present alongside the new one.
+    expect(listed.body.data).toHaveLength(2);
+    expect(listed.body.data.map((item: any) => item.kind)).toEqual(expect.arrayContaining(["job_scan", "morning_brief"]));
+    const briefSchedule = listed.body.data.find((item: any) => item.kind === "morning_brief");
+    expect(briefSchedule).toMatchObject({ cadence: "daily", time_of_day: "08:00", status: "active" });
 
     const paused = await env.json(`/api/schedules/${scheduleId}`, { method: "PATCH", cookie: maya, body: { status: "paused" } });
     expect(paused.body.data.status).toBe("paused");
     // Paused schedules are not picked up as due.
     await env.services.db.run(`UPDATE schedules SET next_run_at = ? WHERE id = ?`, new Date(Date.now() - 60_000).toISOString(), scheduleId);
     expect(await env.services.worker.tickSchedules(new Date())).toBe(0);
-    expect((await env.json("/api/schedules", { cookie: maya })).body.data[0].last_run_at).toBeNull();
+    const pausedList = (await env.json("/api/schedules", { cookie: maya })).body.data;
+    expect(pausedList.find((item: any) => item.id === scheduleId).last_run_at).toBeNull();
 
     const resumed = await env.json(`/api/schedules/${scheduleId}`, { method: "PATCH", cookie: maya, body: { status: "active" } });
     expect(resumed.body.data.status).toBe("active");
@@ -968,7 +1044,7 @@ describe("schedules", () => {
 
     const processed = await env.services.worker.tickSchedules(new Date());
     expect(processed).toBe(1);
-    const afterRun = (await env.json("/api/schedules", { cookie: maya })).body.data[0];
+    const afterRun = (await env.json("/api/schedules", { cookie: maya })).body.data.find((item: any) => item.id === scheduleId);
     expect(afterRun.last_status).toBe("ok");
     expect(afterRun.last_run_at).toBeTruthy();
     expect(afterRun.last_result).toMatch(/I hand-picked \*\*2\*\* roles/i);
@@ -997,15 +1073,20 @@ describe("schedules", () => {
     expect(ranOnce.body.data.status).toBe("paused");
     expect(ranOnce.body.data.last_status).toBe("ok");
 
-    // Other users cannot see or modify Maya's schedule.
+    // Other users cannot see or modify Maya's schedule (they only have their own morning brief).
     const owner = await env.login("owner@acme.xeera.dev");
-    expect((await env.json("/api/schedules", { cookie: owner })).body.data).toEqual([]);
+    const ownerSchedules = (await env.json("/api/schedules", { cookie: owner })).body.data;
+    expect(ownerSchedules.map((item: any) => item.id)).not.toContain(scheduleId);
+    expect(ownerSchedules.every((item: any) => item.kind === "morning_brief")).toBe(true);
     expect((await env.json(`/api/schedules/${scheduleId}`, { method: "PATCH", cookie: owner, body: { status: "paused" } })).status).toBe(404);
     expect((await env.json(`/api/schedules/${scheduleId}/run`, { method: "POST", cookie: owner })).status).toBe(404);
 
     const deleted = await env.json(`/api/schedules/${scheduleId}`, { method: "DELETE", cookie: maya });
     expect(deleted.body.data).toEqual({ deleted: true, id: scheduleId });
-    expect((await env.json("/api/schedules", { cookie: maya })).body.data).toHaveLength(1);
+    const remaining = (await env.json("/api/schedules", { cookie: maya })).body.data;
+    expect(remaining.map((item: any) => item.id)).not.toContain(scheduleId);
+    expect(remaining.map((item: any) => item.id)).toContain(once.body.data.id);
+    expect(remaining.some((item: any) => item.kind === "morning_brief")).toBe(true);
   });
 
   it("creates schedules from natural language in chat", async () => {
@@ -1047,7 +1128,7 @@ describe("schedules", () => {
     });
 
     const schedules = await env.json("/api/schedules", { cookie: maya });
-    expect(schedules.body.data).toHaveLength(2);
+    expect(schedules.body.data).toHaveLength(3); // two created + the auto morning brief
 
     const listing = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "show my schedules" } });
     expect(listing.body.data.messages.at(-1).content).toMatch(/Schedules\*\* tab/i);

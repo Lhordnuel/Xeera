@@ -210,7 +210,7 @@ Chat behaviour (talent, `talent` workspaces) — `mission` is always `null`:
 | `GET /api/talent/research` / `GET /api/talent/research/:id` | Stored company research reports. |
 | `POST /api/talent/research` | Body `{ sourced_job_id }` (or `job_id`). Fetches the listing page for web leads, runs the configured search provider with separate overview/role/employee-review/customer-review/LinkedIn/X-Reddit/news queries, fetches up to eight pages balanced across categories (direct fetch, then optional Firecrawl/Monid fallbacks) and builds a cited report + solution angle. Fetched review and social pages get their own quoted sections; when none were fetched the report lists that as an unknown and makes no rating or sentiment claim. When enrichment providers are configured (Sprout Data, Hunter, Monid.ai), the report also carries `enrichment`: `{ company (firmographics + sources), contacts[] (suggested public contacts with email status/confidence + caveat), decision_makers[] (up to 3 public contacts whose roles suggest hiring authority), providers_configured, providers_used, notices, disclosure }`. Suggested contacts and decision-makers are never consent and are never contacted automatically. 201. |
 | `GET /api/talent/pitches` / `GET /api/talent/pitches/:id` | Pitch drafts. |
-| `POST /api/talent/pitches` | Body `{ research_report_id?, sourced_job_id? }`; drafts a pitch from Vaultio-labelled evidence + cited research, plus `recipients[]` and personalised `recipient_drafts[]` (same evidence-backed body with each decision-maker's greeting) when decision-makers exist. 201. |
+| `POST /api/talent/pitches` | Body `{ research_report_id?, sourced_job_id?, timezone_offset_minutes? }`; drafts a pitch from Vaultio-labelled evidence + cited research, plus `recipients[]` and personalised `recipient_drafts[]` (same evidence-backed body with each decision-maker's greeting) when decision-makers exist. One pitch per company per week (repeat returns the existing draft); hard cap 10 per week (`429 weekly_pitch_limit`); adds `focus_company`, `weekly_pitch_count`, `weekly_pitch_cap` and `focus_warning` when outside the week's 3 focus companies. 201. |
 | `PATCH /api/talent/pitches/:id` | Body `{ subject?, body? }`; the talent edits their draft (draft / changes_requested only; approved drafts are locked with `409 pitch_already_approved`). |
 | `POST /api/talent/pitches/:id/approve` | Human approval gate. Marks the draft approved; delivery stays `draft_ready_not_sent`. |
 | `POST /api/talent/pitches/:id/request-changes` | Body `{ feedback }`; records requested changes. |
@@ -227,7 +227,16 @@ Company research report fields: `id`, `organization_id`, `generated_at`, `job`,
 
 | Method & path | Purpose |
 | --- | --- |
-| `GET /api/schedules` | Caller's schedules in the active workspace. |
+| `GET /api/talent/opportunities` | Public opportunities shared/matched to this talent from other talent searches (listing data + fit reasons from this talent's own brief/evidence only). |
+| `POST /api/talent/opportunities/:id/research` | Materialises the shared opportunity as a local sourced job and runs cited company research. 201. |
+| `GET /api/talent/focus` | This week's 3-company focus (`?generate=1` proposes it if missing). Returns items with solution plans, pitch counts and the hard cap (10). |
+| `POST /api/talent/focus/propose` | Proposes this week's focus (up to 3 researched companies with grounded solution plans) for the talent to confirm. |
+| `POST /api/talent/focus/confirm` | Confirms/locks in the proposed focus. |
+| `POST /api/talent/focus/replace` | Body `{ position (1-3), sourced_job_id? \| job_id? \| opportunity_id?, timezone_offset_minutes? }`; swaps one focus company (auto-picks the next best candidate when no target is given). |
+| `GET /api/briefs` | Caller's recent morning briefs (in-app content + email status). |
+| `POST /api/briefs/run` | Generates today's brief now (idempotent per local day). |
+| `PUT /api/preferences/timezone` | Body `{ timezone_offset_minutes }`; stores the browser's UTC offset and moves the auto morning brief schedule to 08:00 local. |
+| `GET /api/schedules` | Caller's schedules in the active workspace (includes the auto-on `morning_brief` schedule). |
 | `POST /api/schedules` | Body `{ title?, prompt, kind: "job_scan" \| "evidence_check" \| "reminder", cadence: "daily" \| "weekly" \| "monthly" \| "once", time_of_day: "HH:MM", day_of_week? (0–6, weekly), day_of_month? (1–28, monthly), timezone_offset_minutes? (-840–840) }`. 201. |
 | `PATCH /api/schedules/:id` | Update fields and/or `status: "active" \| "paused"`. |
 | `DELETE /api/schedules/:id` | Delete a schedule. |

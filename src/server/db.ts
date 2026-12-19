@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS users (
   email TEXT NOT NULL UNIQUE,
   display_name TEXT,
   password_hash TEXT NOT NULL,
+  timezone_offset_minutes INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 
@@ -356,7 +357,7 @@ CREATE TABLE IF NOT EXISTS schedules (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   title TEXT NOT NULL,
   prompt TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('job_scan','evidence_check','reminder')),
+  kind TEXT NOT NULL CHECK (kind IN ('job_scan','evidence_check','reminder','morning_brief')),
   cadence TEXT NOT NULL CHECK (cadence IN ('daily','weekly','monthly','once')),
   time_of_day TEXT NOT NULL DEFAULT '09:00',
   day_of_week INTEGER,
@@ -481,6 +482,102 @@ CREATE TABLE IF NOT EXISTS user_memories (
   UNIQUE (organization_id, user_id, normalized)
 );
 CREATE INDEX IF NOT EXISTS user_memories_user_idx ON user_memories(organization_id, user_id, updated_at DESC);
+
+-- Shared public job opportunity pool. Contains ONLY public listing data —
+-- no tenant, user, evidence, pitch or conversation fields — so a job found in
+-- one talent's search can be matched to another talent without moving private
+-- data between workspaces.
+CREATE TABLE IF NOT EXISTS opportunity_pool (
+  id TEXT PRIMARY KEY,
+  fingerprint TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  company TEXT,
+  location TEXT,
+  url TEXT,
+  snippet TEXT,
+  description TEXT,
+  salary TEXT,
+  job_type TEXT,
+  required_skills TEXT NOT NULL DEFAULT '[]',
+  source_label TEXT NOT NULL,
+  board TEXT,
+  source_kind TEXT NOT NULL,
+  confidence TEXT NOT NULL,
+  posted_at TEXT,
+  retrieved_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+-- Per-talent inbox of matched public opportunities. match_reasons are computed
+-- from the recipient's own brief/evidence only.
+CREATE TABLE IF NOT EXISTS talent_opportunities (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  opportunity_id TEXT NOT NULL REFERENCES opportunity_pool(id) ON DELETE CASCADE,
+  match_score INTEGER NOT NULL DEFAULT 0,
+  match_reasons TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new','saved','dismissed','researched')),
+  shared_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (organization_id, opportunity_id)
+);
+CREATE INDEX IF NOT EXISTS talent_opportunities_org_idx ON talent_opportunities(organization_id, status, match_score DESC, created_at DESC);
+
+-- Weekly focus: Xeera proposes 3 companies each week; the talent confirms them.
+CREATE TABLE IF NOT EXISTS talent_weekly_focus (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  week_start TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'proposed' CHECK (status IN ('proposed','confirmed')),
+  confirmed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (organization_id, week_start)
+);
+
+CREATE TABLE IF NOT EXISTS talent_focus_companies (
+  id TEXT PRIMARY KEY,
+  focus_id TEXT NOT NULL REFERENCES talent_weekly_focus(id) ON DELETE CASCADE,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'proposed' CHECK (status IN ('proposed','confirmed','replaced')),
+  sourced_job_id TEXT,
+  research_report_id TEXT,
+  opportunity_id TEXT,
+  company TEXT,
+  role_title TEXT NOT NULL,
+  location TEXT,
+  job_url TEXT,
+  solution_plan TEXT,
+  pitch_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (focus_id, position)
+);
+CREATE INDEX IF NOT EXISTS talent_focus_companies_focus_idx ON talent_focus_companies(focus_id, position);
+
+-- Daily in-app + emailed morning brief, one per user per local day.
+CREATE TABLE IF NOT EXISTS morning_briefs (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  account_type TEXT NOT NULL CHECK (account_type IN ('company','talent')),
+  brief_date TEXT NOT NULL,
+  timezone_offset_minutes INTEGER NOT NULL DEFAULT 0,
+  content TEXT NOT NULL,
+  data TEXT NOT NULL DEFAULT '{}',
+  conversation_id TEXT,
+  message_id TEXT,
+  email_to TEXT,
+  email_status TEXT NOT NULL DEFAULT 'not_configured' CHECK (email_status IN ('sent','failed','skipped','not_configured')),
+  email_reason TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (organization_id, user_id, brief_date)
+);
+CREATE INDEX IF NOT EXISTS morning_briefs_user_idx ON morning_briefs(organization_id, user_id, created_at DESC);
 `;
 
 export interface RunResult {
@@ -530,6 +627,45 @@ export class SqliteXeeraDb implements XeeraDb {
     // account types existed. CREATE TABLE IF NOT EXISTS does not add columns.
     this.ensureColumn("organizations", "account_type", "TEXT NOT NULL DEFAULT 'company'");
     this.ensureColumn("integrations", "account_type", "TEXT NOT NULL DEFAULT 'company'");
+    this.ensureColumn("users", "timezone_offset_minutes", "INTEGER NOT NULL DEFAULT 0");
+    // Local databases created before morning briefs have a CHECK constraint on
+    // schedules.kind that rejects 'morning_brief'. Rebuild the table once.
+    const scheduleSql = (this.sqlite.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'schedules'").get() as { sql?: string } | undefined)?.sql ?? "";
+    if (scheduleSql && !scheduleSql.includes("morning_brief")) {
+      this.sqlite.exec(`
+        PRAGMA foreign_keys = OFF;
+        BEGIN;
+        ALTER TABLE schedules RENAME TO schedules_legacy;
+        CREATE TABLE schedules (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          title TEXT NOT NULL,
+          prompt TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK (kind IN ('job_scan','evidence_check','reminder','morning_brief')),
+          cadence TEXT NOT NULL CHECK (cadence IN ('daily','weekly','monthly','once')),
+          time_of_day TEXT NOT NULL DEFAULT '09:00',
+          day_of_week INTEGER,
+          day_of_month INTEGER,
+          timezone_offset_minutes INTEGER NOT NULL DEFAULT 0,
+          next_run_at TEXT NOT NULL,
+          last_run_at TEXT,
+          last_status TEXT,
+          last_result TEXT,
+          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','paused')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO schedules (id, organization_id, user_id, title, prompt, kind, cadence, time_of_day, day_of_week, day_of_month,
+          timezone_offset_minutes, next_run_at, last_run_at, last_status, last_result, status, created_at, updated_at)
+          SELECT id, organization_id, user_id, title, prompt, kind, cadence, time_of_day, day_of_week, day_of_month,
+            timezone_offset_minutes, next_run_at, last_run_at, last_status, last_result, status, created_at, updated_at FROM schedules_legacy;
+        DROP TABLE schedules_legacy;
+        CREATE INDEX IF NOT EXISTS schedules_due_idx ON schedules(status, next_run_at);
+        COMMIT;
+        PRAGMA foreign_keys = ON;
+      `);
+    }
   }
 
   private ensureColumn(table: string, column: string, ddl: string): void {

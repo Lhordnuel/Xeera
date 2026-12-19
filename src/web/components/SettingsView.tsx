@@ -11,6 +11,7 @@ const KIND_LABEL: Record<ScheduleKind, string> = {
   job_scan: "Job scan",
   evidence_check: "Evidence check",
   reminder: "Reminder",
+  morning_brief: "Morning brief",
 };
 
 const MEMORY_KIND_LABEL: Record<UserMemoryKind, string> = {

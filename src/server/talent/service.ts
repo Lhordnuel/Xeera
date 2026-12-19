@@ -2,6 +2,7 @@ import type {
   AccountType,
   CompanyResearchReport,
   ComputerSnapshot,
+  FocusSolutionPlan,
   JobScope,
   JobSourcingRun,
   PitchDraft,
@@ -10,11 +11,14 @@ import type {
   TalentIntake,
   TalentIntakeField,
   TalentIntakeView,
+  TalentOpportunityView,
   TalentStep,
   TalentVerificationReport,
   VaultioTalentEvidence,
   VaultioTalentMatches,
   VaultioTalentProfile,
+  WeeklyFocusItemView,
+  WeeklyFocusView,
 } from "../../shared/domain";
 import { TALENT_INTAKE_FIELDS, TALENT_INTAKE_QUESTIONS } from "../../shared/domain";
 import type { ActivityLog } from "../activity";
@@ -45,6 +49,22 @@ import {
   parseBoardListing,
   PRIMARY_JOB_BOARDS,
 } from "./jobBoards";
+import {
+  buildSolutionPlan,
+  FOCUS_PHILOSOPHY,
+  focusWarningForPitch,
+  weekEndFor,
+  weekRangeUtc,
+  weekStartFor,
+  WEEKLY_FOCUS_SIZE,
+  WEEKLY_PITCH_CAP,
+} from "./focus";
+import {
+  matchOpportunityForTalent,
+  opportunityFingerprint,
+  publicOpportunityFromJob,
+  type PublicOpportunity,
+} from "./opportunities";
 import { buildPitchDraft, PITCH_DELIVERY_NOTE, renderPitchExport } from "./pitch";
 import { buildTalentVerificationReport } from "./report";
 import { budgetText, buildCompanyResearch } from "./research";
@@ -133,6 +153,78 @@ interface RunMeta {
   vaultio_match_count: number;
   vaultio_external_count: number;
   web_count: number;
+}
+
+interface OpportunityPoolRow {
+  id: string;
+  fingerprint: string;
+  title: string;
+  company: string | null;
+  location: string | null;
+  url: string | null;
+  snippet: string | null;
+  description: string | null;
+  salary: string | null;
+  job_type: string | null;
+  required_skills: string | string[];
+  source_label: string;
+  board: string | null;
+  source_kind: string;
+  confidence: string;
+  posted_at: string | null;
+  retrieved_at: string;
+  created_at: string;
+}
+
+interface TalentOpportunityJoinRow extends OpportunityPoolRow {
+  inbox_id: string;
+  opportunity_id: string;
+  match_score: number;
+  match_reasons: string | string[];
+  inbox_status: "new" | "saved" | "dismissed" | "researched";
+  shared_at: string;
+}
+
+interface WeeklyFocusRow {
+  id: string;
+  organization_id: string;
+  user_id: string;
+  week_start: string;
+  status: "proposed" | "confirmed";
+  confirmed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface FocusCompanyRow {
+  id: string;
+  focus_id: string;
+  organization_id: string;
+  position: number;
+  status: "proposed" | "confirmed" | "replaced";
+  sourced_job_id: string | null;
+  research_report_id: string | null;
+  opportunity_id: string | null;
+  company: string | null;
+  role_title: string;
+  location: string | null;
+  job_url: string | null;
+  solution_plan: string | FocusSolutionPlan | null;
+  pitch_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface FocusCandidate {
+  key: string;
+  sourced_job_id: string | null;
+  opportunity_id: string | null;
+  title: string;
+  company: string | null;
+  location: string | null;
+  url: string | null;
+  research: CompanyResearchReport | null;
+  score: number;
 }
 
 export class TalentService {
@@ -666,6 +758,10 @@ export class TalentService {
       refs: { run_id: runId },
     });
     await this.refreshStep(organizationId, userId);
+    // Autonomous sharing: public listing data only (title, company, location,
+    // url, listing text). Never the finder's identity, evidence, pitch or
+    // conversation. Recipients are matched against their own brief/evidence.
+    await this.sharePublicJobs(organizationId, shortlist);
     return {
       id: runId,
       organization_id: organizationId,
@@ -801,7 +897,16 @@ export class TalentService {
     }
 
     let talentReport = await this.latestReport(organizationId);
-    if (!talentReport) talentReport = await this.generateVerificationReport(organizationId, userId);
+    if (!talentReport) {
+      try {
+        talentReport = await this.generateVerificationReport(organizationId, userId);
+      } catch (error) {
+        // A talent can research a job (or a shared opportunity) before Vaultio
+        // is connected; the research degrades honestly with no evidence basis.
+        console.warn("[xeera] research continuing without a verified report", error);
+        talentReport = null;
+      }
+    }
 
     const research = await buildCompanyResearch({
       organizationId,
@@ -841,6 +946,790 @@ export class TalentService {
     });
     await this.refreshStep(organizationId, userId);
     return research;
+  }
+
+  // -------------------------------------------------------------------------
+  // Autonomous sharing of public job opportunities across talent workspaces
+  // -------------------------------------------------------------------------
+  private async sharePublicJobs(sourceOrganizationId: string, jobs: SourcedJob[]): Promise<void> {
+    if (!jobs.length) return;
+    try {
+      const now = nowIso();
+      const entries: Array<{ poolId: string; opportunity: PublicOpportunity }> = [];
+      for (const job of jobs) {
+        const opportunity = publicOpportunityFromJob(job);
+        if (!opportunity.title) continue;
+        const existing = await this.db.get<{ id: string }>(`SELECT id FROM opportunity_pool WHERE fingerprint = ?`, opportunity.fingerprint);
+        let poolId: string;
+        if (existing) {
+          poolId = existing.id;
+          await this.db.run(
+            `UPDATE opportunity_pool SET title = ?, company = ?, location = ?, url = ?, snippet = ?, description = ?, salary = ?, job_type = ?,
+               required_skills = ?, source_label = ?, board = ?, source_kind = ?, confidence = ?, posted_at = ?, retrieved_at = ? WHERE id = ?`,
+            opportunity.title,
+            opportunity.company,
+            opportunity.location,
+            opportunity.url,
+            opportunity.snippet,
+            opportunity.description,
+            opportunity.salary,
+            opportunity.job_type,
+            JSON.stringify(opportunity.required_skills),
+            opportunity.source_label,
+            opportunity.board,
+            opportunity.source_kind,
+            opportunity.confidence,
+            opportunity.posted_at,
+            opportunity.retrieved_at,
+            poolId,
+          );
+        } else {
+          poolId = newId();
+          await this.db.run(
+            `INSERT INTO opportunity_pool (id, fingerprint, title, company, location, url, snippet, description, salary, job_type,
+               required_skills, source_label, board, source_kind, confidence, posted_at, retrieved_at, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            poolId,
+            opportunity.fingerprint,
+            opportunity.title,
+            opportunity.company,
+            opportunity.location,
+            opportunity.url,
+            opportunity.snippet,
+            opportunity.description,
+            opportunity.salary,
+            opportunity.job_type,
+            JSON.stringify(opportunity.required_skills),
+            opportunity.source_label,
+            opportunity.board,
+            opportunity.source_kind,
+            opportunity.confidence,
+            opportunity.posted_at,
+            opportunity.retrieved_at,
+            now,
+          );
+        }
+        entries.push({ poolId, opportunity });
+      }
+      if (!entries.length) return;
+
+      // Other talent workspaces only — never the workspace that sourced the job.
+      const talents = await this.db.all<{ organization_id: string; user_id: string; intake: string }>(
+        `SELECT tp.organization_id, tp.user_id, tp.intake
+         FROM talent_profiles tp JOIN organizations o ON o.id = tp.organization_id
+         WHERE o.account_type = 'talent' AND tp.organization_id <> ?`,
+        sourceOrganizationId,
+      );
+      const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      for (const talent of talents) {
+        const intake = normalizeIntake(parseJson(talent.intake, {}));
+        if (!intake.desired_role && !intake.skills) continue;
+        const sharedRecently = (await this.db.get<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM talent_opportunities WHERE organization_id = ? AND shared_at >= ?`,
+          talent.organization_id,
+          since,
+        ))?.count ?? 0;
+        let allowance = 5 - sharedRecently;
+        if (allowance <= 0) continue;
+        const report = await this.latestReport(talent.organization_id);
+        const skills = (report?.verified_skills ?? []).map((skill) => ({ skill: skill.skill, status: skill.status }));
+        const ownJobRows = await this.db.all<{ job: string }>(
+          `SELECT job FROM sourced_jobs WHERE organization_id = ? ORDER BY created_at DESC LIMIT 120`,
+          talent.organization_id,
+        );
+        const ownFingerprints = new Set<string>();
+        for (const row of ownJobRows) {
+          const job = parseJson<SourcedJob | null>(row.job, null);
+          if (job) ownFingerprints.add(opportunityFingerprint(job));
+        }
+        const matches: Array<{ poolId: string; score: number; reasons: string[] }> = [];
+        for (const entry of entries) {
+          if (ownFingerprints.has(entry.opportunity.fingerprint)) continue;
+          const already = await this.db.get<{ id: string }>(
+            `SELECT id FROM talent_opportunities WHERE organization_id = ? AND opportunity_id = ?`,
+            talent.organization_id,
+            entry.poolId,
+          );
+          if (already) continue;
+          const match = matchOpportunityForTalent(entry.opportunity, { intake, skills });
+          if (!match) continue;
+          matches.push({ poolId: entry.poolId, score: match.score, reasons: match.reasons });
+        }
+        matches.sort((a, b) => b.score - a.score);
+        for (const match of matches.slice(0, allowance)) {
+          await this.db.run(
+            `INSERT INTO talent_opportunities (id, organization_id, user_id, opportunity_id, match_score, match_reasons, status, shared_at, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'new', ?, ?)
+             ON CONFLICT(organization_id, opportunity_id) DO NOTHING`,
+            newId(),
+            talent.organization_id,
+            talent.user_id,
+            match.poolId,
+            match.score,
+            JSON.stringify(match.reasons),
+            now,
+            now,
+          );
+        }
+      }
+    } catch (error) {
+      console.warn("[xeera] could not share public opportunities", error);
+    }
+  }
+
+  private opportunityView(row: TalentOpportunityJoinRow): TalentOpportunityView {
+    return {
+      id: row.inbox_id,
+      opportunity_id: row.opportunity_id,
+      title: row.title,
+      company: row.company,
+      location: row.location,
+      url: row.url,
+      snippet: row.snippet,
+      salary: row.salary,
+      job_type: row.job_type,
+      required_skills: parseJson<string[]>(row.required_skills, []),
+      source_label: row.source_label,
+      board: row.board,
+      match_score: Number(row.match_score ?? 0),
+      match_reasons: parseJson<string[]>(row.match_reasons, []),
+      status: row.inbox_status,
+      shared_at: row.shared_at,
+      shared: true,
+    };
+  }
+
+  private static readonly OPPORTUNITY_SELECT = `SELECT o.id AS inbox_id, o.opportunity_id AS opportunity_id, o.match_score AS match_score,
+       o.match_reasons AS match_reasons, o.status AS inbox_status, o.shared_at AS shared_at,
+       p.id AS id, p.fingerprint AS fingerprint, p.title AS title, p.company AS company, p.location AS location,
+       p.url AS url, p.snippet AS snippet, p.description AS description, p.salary AS salary, p.job_type AS job_type,
+       p.required_skills AS required_skills, p.source_label AS source_label, p.board AS board, p.source_kind AS source_kind,
+       p.confidence AS confidence, p.posted_at AS posted_at, p.retrieved_at AS retrieved_at, p.created_at AS created_at
+     FROM talent_opportunities o JOIN opportunity_pool p ON p.id = o.opportunity_id`;
+
+  async listOpportunities(organizationId: string, limit = 20): Promise<TalentOpportunityView[]> {
+    const rows = await this.db.all<TalentOpportunityJoinRow>(
+      `${TalentService.OPPORTUNITY_SELECT}
+       WHERE o.organization_id = ? AND o.status <> 'dismissed'
+       ORDER BY CASE o.status WHEN 'new' THEN 0 ELSE 1 END, o.match_score DESC, o.shared_at DESC
+       LIMIT ?`,
+      organizationId,
+      limit,
+    );
+    return rows.map((row) => this.opportunityView(row));
+  }
+
+  private async getSharedOpportunityRow(organizationId: string, opportunityId: string): Promise<TalentOpportunityJoinRow | null> {
+    if (!UUID_RE.test(opportunityId)) return null;
+    const row = await this.db.get<TalentOpportunityJoinRow>(
+      `${TalentService.OPPORTUNITY_SELECT} WHERE o.organization_id = ? AND o.opportunity_id = ?`,
+      organizationId,
+      opportunityId,
+    );
+    return row ?? null;
+  }
+
+  async researchOpportunity(organizationId: string, userId: string, opportunityId: string): Promise<CompanyResearchReport> {
+    await this.ensureProfile(organizationId, userId);
+    const row = await this.getSharedOpportunityRow(organizationId, opportunityId);
+    if (!row) throw new TalentError("not_found", "Shared opportunity not found.", 404);
+    if (row.inbox_status === "dismissed") throw new TalentError("not_found", "That shared opportunity was dismissed.", 404);
+
+    const job: SourcedJob = {
+      id: newId(),
+      organization_id: organizationId,
+      source: (["vaultio_match", "vaultio_external_cache", "web_search"].includes(row.source_kind)
+        ? row.source_kind
+        : "web_search") as SourcedJob["source"],
+      source_label: row.source_label,
+      board: row.board,
+      vaultio_job_id: null,
+      title: row.title,
+      company: row.company,
+      location: row.location,
+      url: row.url,
+      description: row.description,
+      snippet: row.snippet,
+      salary: row.salary,
+      job_type: row.job_type,
+      required_skills: parseJson<string[]>(row.required_skills, []),
+      match_score: null,
+      fit_score: Number(row.match_score ?? 0),
+      match_reasons: parseJson<string[]>(row.match_reasons, []),
+      confidence: (["vaultio_recommended", "vaultio_cache_keyword_ranked", "web_result_unverified"].includes(row.confidence)
+        ? row.confidence
+        : "web_result_unverified") as SourcedJob["confidence"],
+      caveat: "Shared opportunity matched from public listing data. Verify the listing on the source site before applying.",
+      posted_at: row.posted_at,
+      retrieved_at: row.retrieved_at,
+    };
+    const scope: JobScope = job.source === "web_search" ? "web" : "vaultio";
+    const meta: RunMeta = {
+      scope,
+      provider: "shared_opportunity",
+      searched_web: scope === "web",
+      web_status: scope === "web" ? "ok" : "skipped",
+      web_message: null,
+      vaultio_match_count: job.source === "vaultio_match" ? 1 : 0,
+      vaultio_external_count: job.source === "vaultio_external_cache" ? 1 : 0,
+      web_count: job.source === "web_search" ? 1 : 0,
+    };
+    const runId = newId();
+    const now = nowIso();
+    await this.db.transaction(async () => {
+      await this.db.run(
+        `INSERT INTO job_sourcing_runs (id, organization_id, user_id, provider, meta, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        runId,
+        organizationId,
+        userId,
+        meta.provider,
+        JSON.stringify(meta),
+        JSON.stringify(["Shared opportunity matched to your brief from public listing data — no one else's profile or evidence is included."]),
+        now,
+      );
+      await this.db.run(
+        `INSERT INTO sourced_jobs (id, run_id, organization_id, position, job, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+        job.id,
+        runId,
+        organizationId,
+        0,
+        JSON.stringify(job),
+        now,
+      );
+      await this.db.run(
+        `UPDATE talent_opportunities SET status = 'researched' WHERE organization_id = ? AND opportunity_id = ?`,
+        organizationId,
+        opportunityId,
+      );
+    });
+    await this.activity.record({
+      organizationId,
+      userId,
+      kind: "talent.opportunity_researched",
+      title: `Shared opportunity researched — ${job.title}${job.company ? ` at ${job.company}` : ""}`,
+      detail: "Matched to your own brief and evidence. Public listing data only.",
+      status: "ok",
+      refs: { opportunity_id: opportunityId, sourced_job_id: job.id },
+    });
+    return await this.researchJob(organizationId, userId, { sourced_job_id: job.id });
+  }
+
+  // -------------------------------------------------------------------------
+  // Weekly focus: 3 companies proposed each week, confirmed by the talent
+  // -------------------------------------------------------------------------
+  private async talentOffset(userId: string, explicit?: unknown): Promise<number> {
+    if (typeof explicit === "number" && Number.isFinite(explicit)) {
+      return Math.max(-840, Math.min(840, Math.trunc(explicit)));
+    }
+    const row = await this.db.get<{ timezone_offset_minutes: number | null }>(
+      `SELECT timezone_offset_minutes FROM users WHERE id = ?`,
+      userId,
+    );
+    const value = Number(row?.timezone_offset_minutes ?? 0);
+    return Number.isFinite(value) ? Math.max(-840, Math.min(840, Math.trunc(value))) : 0;
+  }
+
+  private async pitchesInRange(organizationId: string, startIso: string, endIso: string): Promise<PitchRow[]> {
+    return await this.db.all<PitchRow>(
+      `SELECT * FROM pitch_drafts WHERE organization_id = ? AND created_at >= ? AND created_at < ? ORDER BY created_at ASC, rowid ASC`,
+      organizationId,
+      startIso,
+      endIso,
+    );
+  }
+
+  private async pitchesThisWeek(organizationId: string, weekStart: string, offset: number): Promise<PitchRow[]> {
+    const { startIso, endIso } = weekRangeUtc(weekStart, offset);
+    return await this.pitchesInRange(organizationId, startIso, endIso);
+  }
+
+  private async focusRowFor(organizationId: string, weekStart: string): Promise<WeeklyFocusRow | null> {
+    return (await this.db.get<WeeklyFocusRow>(
+      `SELECT * FROM talent_weekly_focus WHERE organization_id = ? AND week_start = ?`,
+      organizationId,
+      weekStart,
+    )) ?? null;
+  }
+
+  private async focusItems(focusId: string): Promise<FocusCompanyRow[]> {
+    return await this.db.all<FocusCompanyRow>(
+      `SELECT * FROM talent_focus_companies WHERE focus_id = ? ORDER BY position ASC`,
+      focusId,
+    );
+  }
+
+  private async focusView(row: WeeklyFocusRow, offset: number): Promise<WeeklyFocusView> {
+    const items = await this.focusItems(row.id);
+    const pitchRows = await this.pitchesThisWeek(row.organization_id, row.week_start, offset);
+    const views: WeeklyFocusItemView[] = [];
+    for (const item of items.filter((entry) => entry.status !== "replaced")) {
+      let pitchStatus: PitchDraft["status"] | null = null;
+      if (item.pitch_id) {
+        const pitchRow = await this.db.get<{ status: PitchDraft["status"] }>(
+          `SELECT status FROM pitch_drafts WHERE id = ? AND organization_id = ?`,
+          item.pitch_id,
+          row.organization_id,
+        );
+        pitchStatus = pitchRow?.status ?? null;
+      }
+      views.push({
+        id: item.id,
+        position: item.position,
+        status: item.status,
+        company: item.company,
+        role_title: item.role_title,
+        location: item.location,
+        job_url: item.job_url,
+        sourced_job_id: item.sourced_job_id,
+        research_report_id: item.research_report_id,
+        opportunity_id: item.opportunity_id,
+        solution_plan: item.solution_plan ? parseJson<FocusSolutionPlan | null>(item.solution_plan, null) : null,
+        pitch_id: item.pitch_id,
+        pitch_status: pitchStatus,
+      });
+    }
+    const count = pitchRows.length;
+    return {
+      id: row.id,
+      week_start: row.week_start,
+      week_end: weekEndFor(row.week_start),
+      status: row.status,
+      confirmed_at: row.confirmed_at,
+      items: views,
+      focus_size: WEEKLY_FOCUS_SIZE,
+      pitches_this_week: count,
+      pitch_cap: WEEKLY_PITCH_CAP,
+      pitches_remaining: Math.max(0, WEEKLY_PITCH_CAP - count),
+      message: row.status === "confirmed"
+        ? `Locked in: these ${views.length} compan${views.length === 1 ? "y" : "ies"} are your focus this week. ${FOCUS_PHILOSOPHY}`
+        : `Xeera proposed ${views.length} compan${views.length === 1 ? "y" : "ies"} for this week. Confirm them to lock in the focus. ${FOCUS_PHILOSOPHY}`,
+    };
+  }
+
+  private async gatherFocusCandidates(organizationId: string, userId: string, offset: number, now: Date): Promise<FocusCandidate[]> {
+    const candidates: FocusCandidate[] = [];
+    const seenFingerprints = new Set<string>();
+    const seenCompanies = new Set<string>();
+    // Companies that already have a pitch draft are skipped so focus goes to
+    // fresh companies rather than re-proposing the same ones every week.
+    const pitchedCompanies = new Set<string>();
+    const allPitchRows = await this.db.all<PitchRow>(
+      `SELECT * FROM pitch_drafts WHERE organization_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 100`,
+      organizationId,
+    );
+    for (const pitchRow of allPitchRows) {
+      const draft = parseJson<PitchDraft | null>(pitchRow.draft, null);
+      const company = draft?.job.company?.trim().toLowerCase();
+      if (company) pitchedCompanies.add(company);
+    }
+    const addCandidate = (candidate: FocusCandidate) => {
+      const companyKey = (candidate.company ?? "").trim().toLowerCase();
+      if (companyKey && (seenCompanies.has(companyKey) || pitchedCompanies.has(companyKey))) return;
+      if (seenFingerprints.has(candidate.key)) return;
+      seenFingerprints.add(candidate.key);
+      if (companyKey) seenCompanies.add(companyKey);
+      candidates.push(candidate);
+    };
+
+    // Existing research reports (richest candidates — already cited).
+    const researchRows = await this.db.all<ResearchRow>(
+      `SELECT * FROM research_reports WHERE organization_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 20`,
+      organizationId,
+    );
+    for (const row of researchRows) {
+      const report = parseJson<CompanyResearchReport | null>(row.report, null);
+      if (!report) continue;
+      addCandidate({
+        key: opportunityFingerprint({ url: report.job.url, company: report.job.company, title: report.job.title, location: report.job.location }),
+        sourced_job_id: report.job.sourced_job_id ?? row.sourced_job_id,
+        opportunity_id: null,
+        title: report.job.title,
+        company: report.job.company,
+        location: report.job.location,
+        url: report.job.url,
+        research: report,
+        score: 100,
+      });
+    }
+
+    // Sourced jobs from recent runs.
+    const jobRows = await this.db.all<{ job: string }>(
+      `SELECT job FROM sourced_jobs WHERE organization_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 40`,
+      organizationId,
+    );
+    for (const row of jobRows) {
+      const job = parseJson<SourcedJob | null>(row.job, null);
+      if (!job) continue;
+      addCandidate({
+        key: opportunityFingerprint(job),
+        sourced_job_id: job.id,
+        opportunity_id: null,
+        title: job.title,
+        company: job.company,
+        location: job.location,
+        url: job.url,
+        research: null,
+        score: typeof job.fit_score === "number" ? job.fit_score : 20,
+      });
+    }
+
+    // Shared public opportunities matched to this talent.
+    const sharedRows = await this.db.all<TalentOpportunityJoinRow>(
+      `${TalentService.OPPORTUNITY_SELECT}
+       WHERE o.organization_id = ? AND o.status IN ('new', 'saved')
+       ORDER BY o.match_score DESC, o.shared_at DESC LIMIT 20`,
+      organizationId,
+    );
+    for (const row of sharedRows) {
+      addCandidate({
+        key: row.fingerprint,
+        sourced_job_id: null,
+        opportunity_id: row.opportunity_id,
+        title: row.title,
+        company: row.company,
+        location: row.location,
+        url: row.url,
+        research: null,
+        score: Number(row.match_score ?? 0),
+      });
+    }
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates;
+  }
+
+  private async researchFocusCandidate(organizationId: string, userId: string, candidate: FocusCandidate): Promise<CompanyResearchReport | null> {
+    if (candidate.research) return candidate.research;
+    try {
+      if (candidate.opportunity_id) return await this.researchOpportunity(organizationId, userId, candidate.opportunity_id);
+      if (candidate.sourced_job_id) return await this.researchJob(organizationId, userId, { sourced_job_id: candidate.sourced_job_id });
+    } catch (error) {
+      console.warn("[xeera] could not research weekly focus candidate", error);
+    }
+    return null;
+  }
+
+  /**
+   * Propose this week's 3 focus companies: pick up to 3 from existing research,
+   * sourced jobs and shared opportunities (scanning more when the shortlist is
+   * thin), research each with cited sources and build a grounded solution plan.
+   * The proposal waits for the talent to confirm it.
+   */
+  async ensureWeeklyFocus(
+    organizationId: string,
+    userId: string,
+    options: { now?: Date; timezone_offset_minutes?: unknown } = {},
+  ): Promise<WeeklyFocusView | null> {
+    await this.ensureProfile(organizationId, userId);
+    const offset = await this.talentOffset(userId, options.timezone_offset_minutes);
+    const now = options.now ?? new Date();
+    const weekStart = weekStartFor(now, offset);
+    const existing = await this.focusRowFor(organizationId, weekStart);
+    if (existing) return await this.focusView(existing, offset);
+
+    let candidates = await this.gatherFocusCandidates(organizationId, userId, offset, now);
+    if (candidates.length < WEEKLY_FOCUS_SIZE) {
+      const integration = await this.integrations.get(organizationId);
+      const talentConnected = Boolean(integration && integration.status === "active" && integration.account_type === "talent");
+      try {
+        if (talentConnected) {
+          await this.sourceJobs(organizationId, userId, "vaultio");
+          candidates = await this.gatherFocusCandidates(organizationId, userId, offset, now);
+        }
+      } catch (error) {
+        console.warn("[xeera] weekly focus Vaultio scan skipped", error);
+      }
+      if (candidates.length < WEEKLY_FOCUS_SIZE && this.searchProvider) {
+        try {
+          await this.sourceJobs(organizationId, userId, "web");
+          candidates = await this.gatherFocusCandidates(organizationId, userId, offset, now);
+        } catch (error) {
+          console.warn("[xeera] weekly focus web scan skipped", error);
+        }
+      }
+    }
+    if (!candidates.length) return null;
+
+    const picked = candidates.slice(0, WEEKLY_FOCUS_SIZE);
+    const prepared: Array<{ candidate: FocusCandidate; research: CompanyResearchReport | null }> = [];
+    for (const candidate of picked) {
+      const research = await this.researchFocusCandidate(organizationId, userId, candidate);
+      prepared.push({ candidate, research });
+    }
+    const talentReport = await this.latestReport(organizationId);
+    const focusId = newId();
+    const timestamp = nowIso();
+    const inserted = await this.db.run(
+      `INSERT INTO talent_weekly_focus (id, organization_id, user_id, week_start, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'proposed', ?, ?)
+       ON CONFLICT(organization_id, week_start) DO NOTHING`,
+      focusId,
+      organizationId,
+      userId,
+      weekStart,
+      timestamp,
+      timestamp,
+    );
+    if (!inserted.changes) {
+      const raced = await this.focusRowFor(organizationId, weekStart);
+      if (raced) return await this.focusView(raced, offset);
+    }
+    for (const [index, entry] of prepared.entries()) {
+      const research = entry.research;
+      const plan = research ? buildSolutionPlan(research, talentReport) : null;
+      await this.db.run(
+        `INSERT INTO talent_focus_companies (id, focus_id, organization_id, position, status, sourced_job_id, research_report_id, opportunity_id,
+           company, role_title, location, job_url, solution_plan, pitch_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+         ON CONFLICT(focus_id, position) DO NOTHING`,
+        newId(),
+        focusId,
+        organizationId,
+        index + 1,
+        research?.job.sourced_job_id ?? entry.candidate.sourced_job_id,
+        research?.id ?? null,
+        entry.candidate.opportunity_id,
+        research?.job.company ?? entry.candidate.company,
+        research?.job.title ?? entry.candidate.title,
+        research?.job.location ?? entry.candidate.location,
+        research?.job.url ?? entry.candidate.url,
+        plan ? JSON.stringify(plan) : null,
+        timestamp,
+        timestamp,
+      );
+    }
+    await this.activity.record({
+      organizationId,
+      userId,
+      kind: "talent.weekly_focus_proposed",
+      title: `This week's ${prepared.length} focus compan${prepared.length === 1 ? "y" : "ies"} proposed`,
+      detail: prepared
+        .map((entry, index) => `#${index + 1} ${entry.research?.job.company ?? entry.candidate.company ?? entry.candidate.title} — ${entry.research?.job.title ?? entry.candidate.title}`)
+        .join("; ")
+        .slice(0, 400),
+      status: "info",
+      refs: { focus_id: focusId, week_start: weekStart },
+    });
+    const row = await this.focusRowFor(organizationId, weekStart);
+    return row ? await this.focusView(row, offset) : null;
+  }
+
+  async getWeeklyFocus(
+    organizationId: string,
+    userId: string,
+    options: { generate?: boolean; now?: Date; timezone_offset_minutes?: unknown } = {},
+  ): Promise<WeeklyFocusView | null> {
+    await this.ensureProfile(organizationId, userId);
+    const offset = await this.talentOffset(userId, options.timezone_offset_minutes);
+    const now = options.now ?? new Date();
+    const weekStart = weekStartFor(now, offset);
+    const row = await this.focusRowFor(organizationId, weekStart);
+    if (row) return await this.focusView(row, offset);
+    if (!options.generate) return null;
+    return await this.ensureWeeklyFocus(organizationId, userId, { now, timezone_offset_minutes: offset });
+  }
+
+  async confirmWeeklyFocus(
+    organizationId: string,
+    userId: string,
+    options: { now?: Date; timezone_offset_minutes?: unknown } = {},
+  ): Promise<WeeklyFocusView> {
+    await this.ensureProfile(organizationId, userId);
+    const offset = await this.talentOffset(userId, options.timezone_offset_minutes);
+    const now = options.now ?? new Date();
+    const weekStart = weekStartFor(now, offset);
+    let row = await this.focusRowFor(organizationId, weekStart);
+    if (!row) {
+      const generated = await this.ensureWeeklyFocus(organizationId, userId, { now, timezone_offset_minutes: offset });
+      if (!generated) {
+        throw new TalentError("focus_candidates_required", "I need a few sourced jobs before I can pick your weekly 3. Say “find jobs” first, then I'll propose the 3 that fit best.", 409);
+      }
+      row = await this.focusRowFor(organizationId, weekStart);
+      if (!row) throw new TalentError("focus_candidates_required", "I couldn't put together this week's focus yet — try again after finding jobs.", 409);
+    }
+    if (row.status !== "confirmed") {
+      const timestamp = nowIso();
+      const focusId = row.id;
+      await this.db.transaction(async () => {
+        await this.db.run(`UPDATE talent_weekly_focus SET status = 'confirmed', confirmed_at = ?, updated_at = ? WHERE id = ?`, timestamp, timestamp, focusId);
+        await this.db.run(`UPDATE talent_focus_companies SET status = 'confirmed', updated_at = ? WHERE focus_id = ? AND status = 'proposed'`, timestamp, focusId);
+      });
+      await this.activity.record({
+        organizationId,
+        userId,
+        kind: "talent.weekly_focus_confirmed",
+        title: "Weekly focus confirmed",
+        detail: `Week of ${weekStart}: going deep on ${WEEKLY_FOCUS_SIZE} companies with a tailored solution each.`,
+        status: "ok",
+        refs: { focus_id: focusId, week_start: weekStart },
+      });
+      row = (await this.focusRowFor(organizationId, weekStart))!;
+    }
+    return await this.focusView(row, offset);
+  }
+
+  async replaceFocusCompany(
+    organizationId: string,
+    userId: string,
+    position: unknown,
+    input: { sourced_job_id?: unknown; job_id?: unknown; opportunity_id?: unknown } = {},
+    options: { now?: Date; timezone_offset_minutes?: unknown } = {},
+  ): Promise<WeeklyFocusView> {
+    const pos = Number(position);
+    if (!Number.isInteger(pos) || pos < 1 || pos > WEEKLY_FOCUS_SIZE) {
+      throw new TalentError("validation_error", `position must be between 1 and ${WEEKLY_FOCUS_SIZE}.`, 400);
+    }
+    await this.ensureProfile(organizationId, userId);
+    const offset = await this.talentOffset(userId, options.timezone_offset_minutes);
+    const now = options.now ?? new Date();
+    const weekStart = weekStartFor(now, offset);
+    const row = await this.focusRowFor(organizationId, weekStart);
+    if (!row) throw new TalentError("not_found", "No weekly focus yet for this week. Ask Xeera to propose this week's companies first.", 404);
+    const items = await this.focusItems(row.id);
+    const current = items.find((item) => item.position === pos);
+    if (!current) throw new TalentError("not_found", "That focus slot is empty.", 404);
+    const otherItems = items.filter((item) => item.position !== pos && item.status !== "replaced");
+    const otherCompanies = new Set(otherItems.map((item) => (item.company ?? "").trim().toLowerCase()).filter(Boolean));
+    const otherKeys = new Set(otherItems.map((item) => `${(item.company ?? "").trim().toLowerCase()}|${item.role_title.trim().toLowerCase()}`));
+
+    let candidate: FocusCandidate | null = null;
+    const requestedJobId = typeof input.sourced_job_id === "string" && input.sourced_job_id
+      ? input.sourced_job_id
+      : typeof input.job_id === "string" && input.job_id
+        ? input.job_id
+        : null;
+    if (requestedJobId) {
+      const job = await this.getJob(organizationId, requestedJobId);
+      candidate = {
+        key: opportunityFingerprint(job),
+        sourced_job_id: job.id,
+        opportunity_id: null,
+        title: job.title,
+        company: job.company,
+        location: job.location,
+        url: job.url,
+        research: null,
+        score: 0,
+      };
+    } else if (typeof input.opportunity_id === "string" && input.opportunity_id) {
+      const opp = await this.getSharedOpportunityRow(organizationId, input.opportunity_id);
+      if (opp) {
+        candidate = {
+          key: opp.fingerprint,
+          sourced_job_id: null,
+          opportunity_id: opp.opportunity_id,
+          title: opp.title,
+          company: opp.company,
+          location: opp.location,
+          url: opp.url,
+          research: null,
+          score: 0,
+        };
+      }
+    } else {
+      const pool = await this.gatherFocusCandidates(organizationId, userId, offset, now);
+      const currentCompany = (current.company ?? "").trim().toLowerCase();
+      const currentKey = `${currentCompany}|${current.role_title.trim().toLowerCase()}`;
+      candidate = pool.find((item) => {
+        const companyKey = (item.company ?? "").trim().toLowerCase();
+        const key = `${companyKey}|${item.title.trim().toLowerCase()}`;
+        if (key === currentKey || (companyKey && companyKey === currentCompany)) return false;
+        return !otherKeys.has(key) && !(companyKey && otherCompanies.has(companyKey));
+      }) ?? null;
+    }
+    if (!candidate) {
+      throw new TalentError("focus_candidate_required", "I don't have another good-fit company waiting in your shortlist yet. Find more jobs or research another one first, then swap again.", 409);
+    }
+    if (candidate.company && otherCompanies.has(candidate.company.trim().toLowerCase())) {
+      throw new TalentError("validation_error", "That company is already in this week's focus.", 400);
+    }
+    const research = await this.researchFocusCandidate(organizationId, userId, candidate);
+    const talentReport = await this.latestReport(organizationId);
+    const plan = research ? buildSolutionPlan(research, talentReport) : null;
+    const timestamp = nowIso();
+    const nextStatus = row.status === "confirmed" ? "confirmed" : "proposed";
+    await this.db.run(
+      `UPDATE talent_focus_companies SET status = ?, sourced_job_id = ?, research_report_id = ?, opportunity_id = ?, company = ?, role_title = ?,
+         location = ?, job_url = ?, solution_plan = ?, pitch_id = NULL, updated_at = ? WHERE id = ? AND organization_id = ?`,
+      nextStatus,
+      research?.job.sourced_job_id ?? candidate.sourced_job_id,
+      research?.id ?? null,
+      candidate.opportunity_id,
+      research?.job.company ?? candidate.company,
+      research?.job.title ?? candidate.title,
+      research?.job.location ?? candidate.location,
+      research?.job.url ?? candidate.url,
+      plan ? JSON.stringify(plan) : null,
+      timestamp,
+      current.id,
+      organizationId,
+    );
+    await this.db.run(`UPDATE talent_weekly_focus SET updated_at = ? WHERE id = ?`, timestamp, row.id);
+    await this.activity.record({
+      organizationId,
+      userId,
+      kind: "talent.weekly_focus_swapped",
+      title: `Focus company #${pos} swapped`,
+      detail: `Now focusing on ${research?.job.company ?? candidate.company ?? candidate.title} — ${research?.job.title ?? candidate.title}.`,
+      status: "info",
+      refs: { focus_id: row.id, week_start: weekStart },
+    });
+    return await this.focusView((await this.focusRowFor(organizationId, weekStart))!, offset);
+  }
+
+  /** Apply the talent's chat direction to a focus company's solution plan. */
+  async refineFocusSolution(
+    organizationId: string,
+    userId: string,
+    position: unknown,
+    feedback: unknown,
+    options: { now?: Date; timezone_offset_minutes?: unknown } = {},
+  ): Promise<{ focus: WeeklyFocusView; item: WeeklyFocusItemView }> {
+    const pos = Number(position);
+    if (!Number.isInteger(pos) || pos < 1 || pos > WEEKLY_FOCUS_SIZE) {
+      throw new TalentError("validation_error", `position must be between 1 and ${WEEKLY_FOCUS_SIZE}.`, 400);
+    }
+    const clean = typeof feedback === "string" ? feedback.trim().slice(0, 1200) : "";
+    if (clean.length < 3) throw new TalentError("validation_error", "Tell Xeera what to change about the solution.", 400);
+    await this.ensureProfile(organizationId, userId);
+    const offset = await this.talentOffset(userId, options.timezone_offset_minutes);
+    const now = options.now ?? new Date();
+    const weekStart = weekStartFor(now, offset);
+    const row = await this.focusRowFor(organizationId, weekStart);
+    if (!row) throw new TalentError("not_found", "No weekly focus yet for this week. Ask Xeera to propose this week's companies first.", 404);
+    const item = (await this.focusItems(row.id)).find((entry) => entry.position === pos);
+    if (!item) throw new TalentError("not_found", "That focus slot is empty.", 404);
+    let plan = item.solution_plan ? parseJson<FocusSolutionPlan | null>(item.solution_plan, null) : null;
+    if (!plan && item.research_report_id) {
+      try {
+        const research = await this.getResearch(organizationId, item.research_report_id);
+        plan = buildSolutionPlan(research, await this.latestReport(organizationId));
+      } catch {
+        plan = null;
+      }
+    }
+    const updatedPlan: FocusSolutionPlan | null = plan
+      ? { ...plan, refinements: [...(plan.refinements ?? []), clean].slice(-6) }
+      : null;
+    const timestamp = nowIso();
+    await this.db.run(
+      `UPDATE talent_focus_companies SET solution_plan = ?, updated_at = ? WHERE id = ? AND organization_id = ?`,
+      updatedPlan ? JSON.stringify(updatedPlan) : null,
+      timestamp,
+      item.id,
+      organizationId,
+    );
+    await this.activity.record({
+      organizationId,
+      userId,
+      kind: "talent.focus_solution_refined",
+      title: `Solution refined for focus #${pos}`,
+      detail: clean.slice(0, 300),
+      status: "info",
+      refs: { focus_id: row.id },
+    });
+    const focus = await this.focusView((await this.focusRowFor(organizationId, weekStart))!, offset);
+    const updatedItem = focus.items.find((entry) => entry.position === pos) ?? focus.items[0];
+    return { focus, item: updatedItem };
   }
 
   // -------------------------------------------------------------------------
@@ -896,7 +1785,7 @@ export class TalentService {
     return rows.map((row) => this.pitchView(row));
   }
 
-  async draftPitch(organizationId: string, userId: string, input: { research_report_id?: unknown; sourced_job_id?: unknown } = {}): Promise<PitchDraft> {
+  async draftPitch(organizationId: string, userId: string, input: { research_report_id?: unknown; sourced_job_id?: unknown; timezone_offset_minutes?: unknown } = {}): Promise<PitchDraft> {
     await this.ensureProfile(organizationId, userId);
     let intake = await this.getIntake(organizationId, userId);
     let research: CompanyResearchReport | null = null;
@@ -924,14 +1813,71 @@ export class TalentService {
     let talentReport = await this.latestReport(organizationId);
     if (!talentReport) talentReport = await this.generateVerificationReport(organizationId, userId);
 
-    const pitch = buildPitchDraft({
-      organizationId,
-      userId,
-      research,
-      talentReport,
-      intake,
-      talentName: talentReport.talent.full_name ?? "there",
+    // Strict weekly rules: one pitch per company per week, hard cap of 10
+    // pitch drafts per week, and a plain-language warning when going beyond
+    // the week's 3 focus companies.
+    const offset = await this.talentOffset(userId, input.timezone_offset_minutes);
+    const now = new Date();
+    const weekStart = weekStartFor(now, offset);
+    const weeklyRows = await this.pitchesThisWeek(organizationId, weekStart, offset);
+    const targetCompany = research.job.company?.trim().toLowerCase() ?? null;
+    const targetTitle = research.job.title.trim().toLowerCase();
+    const existingPitch = weeklyRows.find((row) => {
+      const draft = parseJson<PitchDraft | null>(row.draft, null);
+      if (!draft) return false;
+      if (research.job.sourced_job_id && row.sourced_job_id === research.job.sourced_job_id) return true;
+      if (targetCompany && draft.job.company && draft.job.company.trim().toLowerCase() === targetCompany) return true;
+      return !targetCompany && draft.job.title.trim().toLowerCase() === targetTitle;
     });
+    if (existingPitch) {
+      // One pitch per company per week: hand back the existing draft instead
+      // of creating a duplicate.
+      return await this.getPitch(organizationId, existingPitch.id);
+    }
+    const pitchCount = weeklyRows.length;
+    if (pitchCount >= WEEKLY_PITCH_CAP) {
+      throw new TalentError(
+        "weekly_pitch_limit",
+        `You've hit this week's hard cap of ${WEEKLY_PITCH_CAP} pitch drafts. Xeera caps it at ${WEEKLY_PITCH_CAP} so every pitch stays researched and tailored — the cap resets Monday. ${FOCUS_PHILOSOPHY}`,
+        429,
+      );
+    }
+    const focusRow = await this.focusRowFor(organizationId, weekStart);
+    const focusItems = focusRow ? (await this.focusItems(focusRow.id)).filter((item) => item.status !== "replaced") : [];
+    const focusCompanies = focusItems.map((item) => ({ company: item.company, roleTitle: item.role_title }));
+    const focusMatch = focusItems.find((item) => {
+      if (research.job.sourced_job_id && item.sourced_job_id === research.job.sourced_job_id) return true;
+      if (targetCompany && item.company && item.company.trim().toLowerCase() === targetCompany) return true;
+      return !targetCompany && item.role_title.trim().toLowerCase() === targetTitle;
+    }) ?? null;
+    const nextCount = pitchCount + 1;
+    const focusWarning = focusRow || nextCount > WEEKLY_FOCUS_SIZE
+      ? focusWarningForPitch({
+          company: research.job.company,
+          roleTitle: research.job.title,
+          focusCompanies,
+          pitchCountThisWeek: nextCount,
+          focusStatus: focusRow ? focusRow.status : "none",
+        })
+      : null;
+
+    const focusPlan = focusMatch?.solution_plan ? parseJson<FocusSolutionPlan | null>(focusMatch.solution_plan, null) : null;
+    const talentDirection = focusPlan?.refinements?.length ? focusPlan.refinements.join("; ") : null;
+    const pitch: PitchDraft = {
+      ...buildPitchDraft({
+        organizationId,
+        userId,
+        research,
+        talentReport,
+        intake,
+        talentName: talentReport.talent.full_name ?? "there",
+        talentDirection,
+      }),
+      focus_company: Boolean(focusMatch),
+      weekly_pitch_count: nextCount,
+      weekly_pitch_cap: WEEKLY_PITCH_CAP,
+      focus_warning: focusWarning,
+    };
     const timestamp = nowIso();
     await this.db.run(
       `INSERT INTO pitch_drafts (id, organization_id, user_id, research_report_id, sourced_job_id, status, draft, created_at, updated_at)
@@ -945,6 +1891,15 @@ export class TalentService {
       timestamp,
       timestamp,
     );
+    if (focusMatch) {
+      await this.db.run(
+        `UPDATE talent_focus_companies SET pitch_id = ?, updated_at = ? WHERE id = ? AND organization_id = ?`,
+        pitch.id,
+        timestamp,
+        focusMatch.id,
+        organizationId,
+      );
+    }
     await this.writeIntake(organizationId, {
       ...intake,
       selected_research_id: research.id,
