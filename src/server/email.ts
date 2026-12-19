@@ -30,7 +30,18 @@ export async function sendEmail(
       }),
       signal: AbortSignal.timeout(10_000),
     });
-    if (!response.ok) return { sent: false, reason: `resend_http_${response.status}` };
+    if (!response.ok) {
+      // Keep the Resend error message (bounded) so failures are diagnosable in
+      // the morning brief's email_reason and activity detail — never a secret.
+      let detail = "";
+      try {
+        const raw = await response.text();
+        const parsed = raw ? JSON.parse(raw) : null;
+        const message = parsed && typeof parsed === "object" ? (parsed as { message?: unknown }).message : null;
+        if (typeof message === "string" && message.trim()) detail = `: ${message.trim().slice(0, 160)}`;
+      } catch { /* ignore body parse failures */ }
+      return { sent: false, reason: `resend_http_${response.status}${detail}` };
+    }
     return { sent: true, reason: null };
   } catch (error) {
     return { sent: false, reason: error instanceof Error ? error.name : "email_request_failed" };
