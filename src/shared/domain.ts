@@ -49,7 +49,7 @@ export const MISSION_STATUS_LABEL: Record<MissionStatus, string> = {
 };
 
 export const READ_SCOPES = ["roles:read", "applicants:read", "candidates:read", "evidence:read"] as const;
-export const ALL_SCOPES = [...READ_SCOPES, "assessment:invite"] as const;
+export const ALL_SCOPES = [...READ_SCOPES, "assessment:invite", "roles:write"] as const;
 export type Scope = (typeof ALL_SCOPES)[number];
 export type ReadScope = (typeof READ_SCOPES)[number];
 
@@ -66,6 +66,7 @@ export const SCOPE_LABEL: Record<Scope, string> = {
   "candidates:read": "Candidate profiles",
   "evidence:read": "Verified evidence",
   "assessment:invite": "Assessment invitations (separate, optional)",
+  "roles:write": "Role posting & updates (separate, optional)",
 };
 
 export type ApproachLabel = "proven" | "partial" | "not_shown" | "not_assessed";
@@ -443,14 +444,35 @@ export interface ApprovalFollowUpOutcome {
   failed: Array<{ candidate_id: string; candidate_name: string; reason: string }>;
 }
 
+export interface ApprovalRoleChanges {
+  /** `previous_known` is false for fields Vaultio's role read does not return. */
+  [field: string]: { from: unknown; to: unknown; previous_known?: boolean };
+}
+
+export interface ApprovalRolePayload {
+  title?: string;
+  description?: string;
+  required_skills?: string[];
+  location?: string | null;
+  is_remote?: boolean;
+  job_type?: string | null;
+  experience_level?: string | null;
+  role_domain?: string | null;
+  budget?: number;
+  deadline?: string | null;
+  benefits?: string[];
+  application_instructions?: string | null;
+  status?: string;
+}
+
 export interface ApprovalView {
   id: string;
   mission_id: string;
   organization_id: string;
   action_type: string;
   action_payload: {
-    role_id: string;
-    role_title: string;
+    role_id?: string;
+    role_title?: string;
     candidate_id?: string;
     candidate_name?: string;
     custom_message?: string | null;
@@ -459,10 +481,14 @@ export interface ApprovalView {
     consent_text?: string;
     invite_url_preview?: string;
     delivery_note?: string;
-    /** Present on assessment_follow_up approvals. */
+    /** assessment_follow_up, assessment_invitation, role_post or role_update. */
     kind?: string;
     candidates?: ApprovalFollowUpCandidate[];
     consent_note?: string;
+    /** Present on role_post / role_update approvals: the exact normalized mutation. */
+    role?: ApprovalRolePayload;
+    changes?: ApprovalRoleChanges;
+    payload_hash?: string;
   };
   status: "pending" | "approved" | "rejected" | "expired" | "executed";
   execution_status: "not_started" | "queued" | "started" | "retrying" | "succeeded" | "failed" | "blocked";
@@ -495,6 +521,16 @@ export interface ApprovalView {
     failed_count?: number;
     follow_ups?: ApprovalFollowUpOutcome;
     completed_at?: string;
+    /** Present on role_post / role_update execution results. */
+    operation?: "created" | "updated";
+    status?: string;
+    role_domain?: string | null;
+    experience_level?: string | null;
+    location?: string | null;
+    is_remote?: boolean | null;
+    job_type?: string | null;
+    required_skills?: string[];
+    changes?: string[];
   } | null;
   last_error: { code?: string; message?: string; recovery?: string } | null;
 }

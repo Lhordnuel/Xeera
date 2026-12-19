@@ -8,7 +8,7 @@ export type XeeraMood = "idle" | "thinking" | "happy" | "listening";
  * blue with soft 3D-style shading.
  *
  * - `XeeraFace` is the head-only mark used for avatars and chat bubbles.
- * - `XeeraCharacter` is the full waving character used on the landing page.
+ * - `XeeraCharacter` is the full waving character for larger brand moments.
  */
 function useSvgIds() {
   const raw = useId().replace(/[^a-zA-Z0-9]/g, "");

@@ -27,7 +27,7 @@ import { formatTime, formatWhen } from "../oauth";
 
 export interface CardActions {
   busy: boolean;
-  send: (payload: { content: string; action?: string; role_id?: string; job_id?: string; job_scope?: JobScope }) => Promise<void>;
+  send: (payload: { content: string; action?: string; role_id?: string; job_id?: string; job_scope?: JobScope }) => Promise<unknown>;
   connect: () => Promise<void>;
   openSettings: () => void;
   toast: (tone: "good" | "bad" | "info", message: string) => void;
@@ -913,9 +913,11 @@ export function ReportPanelView({ mission, report, approvals, actions }: { missi
 
 function approvalExecutionLabel(approval: ApprovalView): string {
   const followUp = approval.action_type === "assessment_follow_up";
-  if (approval.status === "rejected") return followUp ? "Rejected - nothing was sent" : "Rejected - not executed";
+  const role = approval.action_type === "role_post" || approval.action_type === "role_update";
+  if (approval.status === "rejected") return followUp ? "Rejected - nothing was sent" : role ? "Rejected - the role was not changed" : "Rejected - not executed";
   if (approval.status === "pending") return "Awaiting your decision";
   if (approval.status === "executed" && approval.execution_status === "succeeded") {
+    if (role) return approval.result?.operation === "created" ? "Role posted and verified" : "Role updated and verified";
     if (followUp) {
       const count = approval.result?.sent_count ?? 0;
       return count > 0 ? `Follow-up${count === 1 ? "" : "s"} sent to ${count} candidate${count === 1 ? "" : "s"}` : "Nothing was sent";
@@ -924,9 +926,36 @@ function approvalExecutionLabel(approval: ApprovalView): string {
     if (approval.result?.email_sent === false) return "Link created and verified - email not sent";
     return "Link created and verified";
   }
-  if (approval.execution_status === "failed") return approval.result?.invite_url ? "Link verified - email not sent" : "Execution failed - unverified";
+  if (approval.execution_status === "failed") return role ? "Execution failed - unverified" : approval.result?.invite_url ? "Link verified - email not sent" : "Execution failed - unverified";
   if (approval.execution_status === "blocked") return "Execution blocked";
   return approval.execution_status.replace(/_/g, " ");
+}
+
+function formatRoleValue(value: unknown): string {
+  if (value === null || value === undefined || value === "") return "none";
+  if (Array.isArray(value)) return value.length ? value.join(", ") : "none";
+  if (typeof value === "boolean") return value ? "yes" : "no";
+  return String(value);
+}
+
+function roleFieldLines(role: ApprovalView["action_payload"]["role"]): string[] {
+  const source = (role ?? {}) as Record<string, unknown>;
+  const fields: Array<[string, string]> = [
+    ["title", "Title"],
+    ["description", "Description"],
+    ["required_skills", "Skills"],
+    ["location", "Location"],
+    ["is_remote", "Remote"],
+    ["job_type", "Job type"],
+    ["experience_level", "Experience"],
+    ["role_domain", "Domain"],
+    ["budget", "Budget"],
+    ["deadline", "Deadline"],
+    ["benefits", "Benefits"],
+    ["application_instructions", "Application instructions"],
+    ["status", "Status"],
+  ];
+  return fields.filter(([key]) => source[key] !== undefined).map(([key, label]) => `${label}: ${formatRoleValue(source[key])}`);
 }
 
 const FOLLOW_UP_SKIP_LABELS: Record<string, string> = {
@@ -979,18 +1008,53 @@ export function ApprovalCardView({ approval: initial, actions, onUpdated }: { ap
   }
 
   const isFollowUp = approval.action_type === "assessment_follow_up";
+  const isRole = approval.action_type === "role_post" || approval.action_type === "role_update";
   const payload = approval.action_payload;
   const candidates = Array.isArray(payload.candidates) ? payload.candidates : [];
   const followUps = approval.result?.follow_ups;
+  const roleLines = roleFieldLines(payload.role);
+  const roleChanges = payload.changes ? Object.entries(payload.changes) : [];
 
   return (
     <section className="card card-compact">
       <header className="card-head">
-        <span className="card-kicker">{isFollowUp ? "Assessment follow-ups" : "Assessment invitation"} · {payload.role_title}</span>
+        <span className="card-kicker">
+          {isRole ? (approval.action_type === "role_post" ? "New role posting" : "Role update") : isFollowUp ? "Assessment follow-ups" : "Assessment invitation"} · {payload.role_title}
+        </span>
         <StatusPill status={approval.status} />
       </header>
 
-      {isFollowUp ? (
+      {isRole ? (
+        <>
+          <div className="skill-name">{payload.role_title ?? "Role"}</div>
+          <p className="muted small">
+            {approval.status === "pending"
+              ? approval.action_type === "role_post"
+                ? "After you approve, Vaultio posts this role as open. Nothing is posted until you approve."
+                : "After you approve, Vaultio applies this exact change. Nothing is changed until you approve."
+              : approvalExecutionLabel(approval)}
+          </p>
+          {approval.action_type === "role_update" && roleChanges.length > 0 ? (
+            <ul className="plain-list small">
+              {roleChanges.map(([field, change]) => (
+                <li key={field}>
+                  <strong>{field.replace(/_/g, " ")}</strong>: {change.previous_known === false ? "not shown" : formatRoleValue(change.from)} → {formatRoleValue(change.to)}
+                </li>
+              ))}
+            </ul>
+          ) : roleLines.length > 0 ? (
+            <ul className="plain-list small">
+              {roleLines.map((line) => <li key={line}>{line}</li>)}
+            </ul>
+          ) : null}
+          {approval.result?.role_id ? (
+            <p className="muted small">
+              Role {approval.result.operation === "created" ? "posted" : "updated"} · status {approval.result.status ?? "open"} · id {approval.result.role_id}
+              {approval.result.verified ? " · verified in Vaultio" : ""}
+            </p>
+          ) : null}
+        </>
+      ) : isFollowUp ? (
         <>
           <div className="skill-name">{candidates.length} candidate{candidates.length === 1 ? "" : "s"} without a completed assessment</div>
           <p className="muted small">{approvalExecutionLabel(approval)}</p>
@@ -1012,7 +1076,38 @@ export function ApprovalCardView({ approval: initial, actions, onUpdated }: { ap
         </>
       )}
 
-      {approval.status === "pending" && !isFollowUp ? (
+      {approval.status === "pending" && isRole ? (
+        <>
+          <input
+            className="input"
+            placeholder="Optional note for the audit ledger"
+            value={note}
+            disabled={busy}
+            onChange={(event) => setNote(event.target.value)}
+          />
+          {error ? <div className="inline-error">{error}</div> : null}
+          <div className="pitch-actions">
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={busy}
+              onClick={() => void act(() => api.post<ApprovalView>(`/api/approvals/${approval.id}/approve`, { note: note.trim() || undefined }))}
+            >
+              {approval.action_type === "role_post" ? "Approve & post role" : "Approve & update role"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={busy}
+              onClick={() => void act(() => api.post<ApprovalView>(`/api/approvals/${approval.id}/reject`, {}))}
+            >
+              Reject
+            </button>
+          </div>
+        </>
+      ) : null}
+
+      {approval.status === "pending" && !isFollowUp && !isRole ? (
         <>
           <label className="consent-check">
             <input type="checkbox" checked={consent} disabled={busy} onChange={(event) => setConsent(event.target.checked)} />
@@ -1136,8 +1231,8 @@ export function ApprovalCardView({ approval: initial, actions, onUpdated }: { ap
         </div>
       ) : null}
 
-      {approval.status === "rejected" ? <p className="muted small">{isFollowUp ? "No follow-ups were sent." : "Nothing was created or sent."}</p> : null}
-      {approval.consent ? <p className="muted small">{isFollowUp ? "Approval note" : "Consent recorded"}: “{approval.consent.basis}” · {formatWhen(approval.consent.confirmed_at)}</p> : null}
+      {approval.status === "rejected" ? <p className="muted small">{isFollowUp ? "No follow-ups were sent." : isRole ? "Nothing was created or changed." : "Nothing was created or sent."}</p> : null}
+      {approval.consent ? <p className="muted small">{isFollowUp || isRole ? "Approval note" : "Consent recorded"}: “{approval.consent.basis}” · {formatWhen(approval.consent.confirmed_at)}</p> : null}
     </section>
   );
 }

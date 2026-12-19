@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { AnyScope } from "../../shared/domain";
+import { hashJson } from "../crypto";
 import type { VaultioClient } from "../vaultio/client";
 
 /**
@@ -17,7 +18,9 @@ export interface ApprovalContext {
   candidateId: string;
   roleId: string;
   /** Follow-up reminders reuse the consent recorded with the original invitation. */
-  kind?: "assessment_invitation" | "assessment_follow_up";
+  kind?: "assessment_invitation" | "assessment_follow_up" | "role_post" | "role_update";
+  /** Role writes are bound to the exact approved mutation by its hash. */
+  payloadHash?: string;
 }
 
 export interface PolicyContext {
@@ -111,31 +114,63 @@ export function validateToolCall(
         reason: "This action changes data outside Xeera and needs explicit human approval first.",
       };
     }
-    const followUp = context.approval.kind === "assessment_follow_up";
-    if (!followUp && (!context.approval.consentConfirmed || !context.approval.consentBasis.trim())) {
-      return {
-        decision: "deny",
-        code: "consent_required",
-        reason: "Candidate consent must be confirmed before an assessment invitation is created or emailed.",
-      };
-    }
+    const approval = context.approval;
+    const kind = approval.kind ?? "assessment_invitation";
+    const roleKind = kind === "role_post" || kind === "role_update";
+    const isRoleTool = tool.name === "vaultio.create_role" || tool.name === "vaultio.update_role";
     const payload = parsed.data as Record<string, unknown>;
-    if (payload.candidate_id !== context.approval.candidateId || payload.role_id !== context.approval.roleId) {
-      return {
-        decision: "deny",
-        code: "approval_mismatch",
-        reason: "The approval does not match the candidate and role in this action.",
-      };
+    if (isRoleTool || roleKind) {
+      // Role writes do not involve candidate consent. They are allowed only when
+      // the approval is for the matching role action and the normalised payload
+      // is byte-for-byte the mutation a human approved.
+      const expectedKind = tool.name === "vaultio.create_role"
+        ? "role_post"
+        : tool.name === "vaultio.update_role"
+          ? "role_update"
+          : null;
+      if (!expectedKind || expectedKind !== kind || !approval.payloadHash) {
+        return {
+          decision: "deny",
+          code: "approval_mismatch",
+          reason: "The approval does not match this role action.",
+        };
+      }
+      if (hashJson(payload) !== approval.payloadHash) {
+        return {
+          decision: "deny",
+          code: "approval_mismatch",
+          reason: "The role change does not match the exact payload that was approved.",
+        };
+      }
+    } else {
+      const followUp = kind === "assessment_follow_up";
+      if (!followUp && (!approval.consentConfirmed || !approval.consentBasis.trim())) {
+        return {
+          decision: "deny",
+          code: "consent_required",
+          reason: "Candidate consent must be confirmed before an assessment invitation is created or emailed.",
+        };
+      }
+      if (payload.candidate_id !== approval.candidateId || payload.role_id !== approval.roleId) {
+        return {
+          decision: "deny",
+          code: "approval_mismatch",
+          reason: "The approval does not match the candidate and role in this action.",
+        };
+      }
     }
   }
 
+  const allowedKind = context.approval?.kind;
   return {
     decision: "allow",
     code: "allowed",
     reason: tool.risk === "write"
-      ? context.approval?.kind === "assessment_follow_up"
-        ? "Approved by a human; the original invitation recorded candidate consent."
-        : "Approved by a human with recorded candidate consent."
+      ? allowedKind === "role_post" || allowedKind === "role_update"
+        ? "Approved by a human; the role change matches the approved payload."
+        : allowedKind === "assessment_follow_up"
+          ? "Approved by a human; the original invitation recorded candidate consent."
+          : "Approved by a human with recorded candidate consent."
       : "Allowed by the connection's read scope.",
   };
 }

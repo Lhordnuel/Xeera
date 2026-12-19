@@ -614,6 +614,15 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     return c.json({ data: approval }, 201);
   });
 
+  // Role management approvals: nothing is written to Vaultio until a recruiter
+  // approves the exact payload prepared here.
+  app.post("/api/roles/approvals", async (c) => {
+    const auth = requireCompany(c);
+    const body = await readJson(c);
+    const approval = await services.approvals.prepareRoleApproval(auth.organization.id, auth.user.id, body);
+    return c.json({ data: approval }, 201);
+  });
+
   app.get("/api/missions/:id/tool-executions", async (c) => {
     const auth = c.get("auth");
     const orgId = auth.organization.id;

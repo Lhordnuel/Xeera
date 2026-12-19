@@ -37,6 +37,19 @@ function initialLoggedOutView(): LoggedOutView {
   return "landing";
 }
 
+/**
+ * Signed-in users also start on the landing page so every visit opens the same
+ * way. The one exception is a Vaultio OAuth redirect, which finishes the flow
+ * in the app (for example, back on Settings).
+ */
+function initialSignedInLanding(): boolean {
+  try {
+    return !new URLSearchParams(window.location.search).get("vaultio");
+  } catch {
+    return true;
+  }
+}
+
 export default function App() {
   const [session, setSession] = useState<SessionInfo | null | undefined>(undefined);
   const [view, setView] = useState<View>("chat");
@@ -48,10 +61,13 @@ export default function App() {
   const [authReturn, setAuthReturn] = useState<"landing" | "discovery">("landing");
   const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
   const [resetToken, setResetToken] = useState<string | null>(null);
+  const [showLanding, setShowLanding] = useState(initialSignedInLanding);
 
   const showToast = useCallback((tone: Toast["tone"], message: string) => {
     setToast({ id: Date.now(), tone, message });
   }, []);
+
+  const clearPendingPrompt = useCallback(() => setPendingPrompt(null), []);
 
   useEffect(() => {
     if (!toast) return;
@@ -67,6 +83,7 @@ export default function App() {
       setAuthNotice("Your session ended. Sign in again to pick up where you left off.");
       setLoggedOutView("auth");
       setView("chat");
+      setShowLanding(true);
       setOauthNotice(null);
       setSession(null);
     };
@@ -152,6 +169,7 @@ export default function App() {
     setOauthErrorReason(null);
     setAuthNotice(null);
     setLoggedOutView("landing");
+    setShowLanding(true);
     setPendingPrompt(null);
     setResetToken(null);
   }
@@ -160,6 +178,7 @@ export default function App() {
     setSession(next);
     setView("chat");
     setLoggedOutView("landing");
+    setShowLanding(false);
     setPendingPrompt(null);
     setResetToken(null);
     setOauthErrorReason(null);
@@ -221,6 +240,23 @@ export default function App() {
     );
   }
 
+  if (showLanding) {
+    return (
+      <LandingPage
+        onOpen={() => {
+          setPendingPrompt(null);
+          setView("chat");
+          setShowLanding(false);
+        }}
+        onStart={(prompt) => {
+          setPendingPrompt(prompt ?? null);
+          setView("chat");
+          setShowLanding(false);
+        }}
+      />
+    );
+  }
+
   return (
     <div className="app">
       <header className="topbar">
@@ -236,6 +272,19 @@ export default function App() {
         </nav>
       </header>
 
+      {view === "settings" ? (
+        <div className="m-settings-bar">
+          <button type="button" className="m-circle-btn" onClick={() => setView("chat")} aria-label="Back to chat" title="Back to chat">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M19 12H5" />
+              <path d="m11 6-6 6 6 6" />
+            </svg>
+          </button>
+          <span className="m-settings-bar-title">Settings</span>
+          <span className="m-settings-bar-spacer" aria-hidden="true" />
+        </div>
+      ) : null}
+
       {oauthNotice ? (
         <div className={`global-notice ${oauthNotice.tone === "good" ? "global-notice-good" : "global-notice-bad"}`} role="status">
           <span>{oauthNotice.message}</span>
@@ -245,7 +294,15 @@ export default function App() {
 
       <main className="main">
         {view === "chat" ? (
-          <ChatView key={session.organization.id} session={session} onOpenSettings={() => setView("settings")} onToast={showToast} oauthNotice={oauthNotice?.message ?? null} />
+          <ChatView
+            key={session.organization.id}
+            session={session}
+            onOpenSettings={() => setView("settings")}
+            onToast={showToast}
+            oauthNotice={oauthNotice?.message ?? null}
+            initialPrompt={pendingPrompt}
+            onInitialPromptHandled={clearPendingPrompt}
+          />
         ) : (
           <SettingsView key={session.organization.id} session={session} onLogout={() => void logout()} onToast={showToast} onSessionUpdated={setSession} />
         )}

@@ -402,7 +402,7 @@ export class VaultioClient {
   }
 
   private async rawRequest<T>(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "PATCH",
     path: string,
     // Input is `any` because some schemas normalise API values (string → number),
     // so input and output types differ; T must be inferred from the output only.
@@ -601,6 +601,28 @@ export class VaultioClient {
       idempotencyKey,
       maxRetries: 0,
     })).data as VaultioFollowUpEmailResult;
+  }
+
+  // -------------------------------------------------------------------------
+  // Role management (roles:write). Callers send a stable Idempotency-Key and
+  // the workflow outbox owns retries, mirroring the invitation writes.
+  // -------------------------------------------------------------------------
+  async createRole(input: Record<string, unknown>, idempotencyKey: string): Promise<VaultioRole> {
+    if (!idempotencyKey) throw new Error("Idempotency key is required for role creation");
+    return (await this.rawRequest("POST", "/roles", roleSchema, {
+      body: input,
+      idempotencyKey,
+      maxRetries: 0,
+    })).data as VaultioRole;
+  }
+
+  async updateRole(roleId: string, input: Record<string, unknown>, idempotencyKey: string): Promise<VaultioRole> {
+    if (!idempotencyKey) throw new Error("Idempotency key is required for role updates");
+    return (await this.rawRequest("PATCH", `/roles/${encodeURIComponent(roleId)}`, roleSchema, {
+      body: input,
+      idempotencyKey,
+      maxRetries: 0,
+    })).data as VaultioRole;
   }
 }
 

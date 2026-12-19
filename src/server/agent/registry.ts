@@ -29,6 +29,87 @@ const paginationInput = {
   cursor: z.string().max(500).nullable().optional(),
 };
 
+// Role write inputs mirror the Vaultio roles:write contract exactly. The same
+// schemas are reused when preparing an approval so the payload hash that the
+// policy layer compares is computed over the identical normalised mutation.
+export const ROLE_DOMAINS = [
+  "engineering", "design", "marketing", "sales", "product",
+  "data", "operations", "finance", "hr", "customer_success", "general",
+] as const;
+export const ROLE_STATUSES = ["open", "in_progress", "completed", "cancelled"] as const;
+export const ROLE_JOB_TYPES = ["full_time", "part_time", "contract", "freelance"] as const;
+export const ROLE_EXPERIENCE_LEVELS = ["entry", "junior", "mid", "senior", "any"] as const;
+
+const roleTitle = z.string().trim().min(3).max(200);
+const roleDescription = z.string().trim().min(20).max(5000);
+const roleStringList = (maxItems: number, maxLength: number) =>
+  z
+    .array(z.string().trim().min(1).max(maxLength))
+    .max(maxItems)
+    .transform((items) => {
+      // Vaultio trims and de-duplicates (case-insensitively) list items, so the
+      // approved payload normalises the same way before its hash is computed.
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const item of items) {
+        const key = item.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(item);
+      }
+      return out;
+    });
+const roleDeadline = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, "deadline must be a YYYY-MM-DD date")
+  .nullable();
+const roleBudget = z
+  .number()
+  .min(0)
+  .max(1_000_000)
+  .refine((value) => Math.abs(value * 100 - Math.round(value * 100)) < 1e-6, "budget must have at most 2 decimal places");
+
+const roleCreateFields = {
+  title: roleTitle,
+  description: roleDescription,
+  required_skills: roleStringList(30, 80).optional(),
+  location: z.string().trim().max(120).nullable().optional(),
+  is_remote: z.boolean().optional(),
+  job_type: z.enum(ROLE_JOB_TYPES).nullable().optional(),
+  experience_level: z.enum(ROLE_EXPERIENCE_LEVELS).nullable().optional(),
+  role_domain: z.enum(ROLE_DOMAINS).nullable().optional(),
+  budget: roleBudget.optional(),
+  deadline: roleDeadline.optional(),
+  benefits: roleStringList(20, 160).nullable().optional(),
+  application_instructions: z.string().trim().max(3000).nullable().optional(),
+};
+
+export const roleCreateInputSchema = z.object(roleCreateFields).strict();
+export type RoleCreateInput = z.infer<typeof roleCreateInputSchema>;
+
+export const roleUpdateInputSchema = z
+  .object({
+    role_id: roleId,
+    title: roleTitle.optional(),
+    description: roleDescription.optional(),
+    required_skills: roleStringList(30, 80).optional(),
+    location: z.string().trim().max(120).nullable().optional(),
+    is_remote: z.boolean().optional(),
+    job_type: z.enum(ROLE_JOB_TYPES).nullable().optional(),
+    experience_level: z.enum(ROLE_EXPERIENCE_LEVELS).nullable().optional(),
+    role_domain: z.enum(ROLE_DOMAINS).nullable().optional(),
+    budget: roleBudget.optional(),
+    deadline: roleDeadline.optional(),
+    benefits: roleStringList(20, 160).nullable().optional(),
+    application_instructions: z.string().trim().max(3000).nullable().optional(),
+    status: z.enum(ROLE_STATUSES).optional(),
+  })
+  .strict()
+  .refine((value) => Object.keys(value).some((key) => key !== "role_id"), {
+    message: "Provide at least one role field to update.",
+  });
+export type RoleUpdateInput = z.infer<typeof roleUpdateInputSchema>;
+
 export const tools = {
   "vaultio.me": defineTool({
     name: "vaultio.me",
@@ -179,6 +260,36 @@ export const tools = {
         { candidate_id: input.candidate_id, custom_message: input.custom_message ?? null },
         `${key}:followup:${input.candidate_id}`,
       );
+    },
+  }),
+
+  "vaultio.create_role": defineTool({
+    name: "vaultio.create_role",
+    description:
+      "Create a new role (job posting) in the connected Vaultio organisation. Requires human approval of the exact role payload.",
+    scopes: ["roles:write"],
+    risk: "write",
+    inputSchema: roleCreateInputSchema,
+    outputSchema: z.unknown(),
+    execute: (input, context) => {
+      const key = context.approvalIdempotencyKey;
+      if (!key) throw new Error("Missing approval idempotency key");
+      return context.client.createRole(roleCreateInputSchema.parse(input), key);
+    },
+  }),
+  "vaultio.update_role": defineTool({
+    name: "vaultio.update_role",
+    description:
+      "Update, close, cancel or reopen an existing role in the connected Vaultio organisation. Requires human approval of the exact role payload.",
+    scopes: ["roles:write"],
+    risk: "write",
+    inputSchema: roleUpdateInputSchema,
+    outputSchema: z.unknown(),
+    execute: (input, context) => {
+      const key = context.approvalIdempotencyKey;
+      if (!key) throw new Error("Missing approval idempotency key");
+      const { role_id, ...patch } = roleUpdateInputSchema.parse(input);
+      return context.client.updateRole(role_id, patch, key);
     },
   }),
 

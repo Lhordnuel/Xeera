@@ -26,7 +26,7 @@ import type {
 } from "../../shared/domain";
 import { TALENT_INTAKE_FIELDS } from "../../shared/domain";
 import type { ActivityLog } from "../activity";
-import type { ApprovalService } from "../approvals/service";
+import { ApprovalError, type ApprovalService } from "../approvals/service";
 import { ToolExecutor } from "../agent/executor";
 import { PolicyError } from "../agent/policy";
 import type { XeeraConfig } from "../config";
@@ -122,6 +122,400 @@ export function matchRoles(content: string, roles: VaultioRole[]): VaultioRole[]
 
 const SCREENING_INTENT = /\b(screen|screening|shortlist|review (?:the )?applicants|assess (?:the )?applicants|evaluate (?:the )?applicants|review candidates)\b/i;
 const INVITE_INTENT = /\b(invite|invitation|assessment link|send (?:an? )?assessment)\b/i;
+
+// ---------------------------------------------------------------------------
+// Role posting / update intents (deterministic, always land in approvals)
+// ---------------------------------------------------------------------------
+const ROLE_NOUN_PATTERN = "(?:role|job posting|position|opening|job)";
+const ROLE_POST_INTENT = new RegExp([
+  `\\b(?:post|create|publish|add|upload|make)\\s+(?:a\\s+|an\\s+|the\\s+|new\\s+|another\\s+)?(?:new\\s+)?${ROLE_NOUN_PATTERN}\\b`,
+  `\\b(?:post|create|publish|add|upload|make)\\s+(?:a\\s+|an\\s+|the\\s+|new\\s+|another\\s+)?(?:new\\s+)?(?!\\s*(?:candidate|applicant|person|someone|them|to|from|into|for)\\b)[^.!?\\n]{2,90}?\\s+${ROLE_NOUN_PATTERN}\\b`,
+  `\\bopen\\s+(?:up\\s+)?(?:a\\s+|an\\s+|the\\s+|new\\s+)(?:new\\s+)?${ROLE_NOUN_PATTERN}\\b`,
+  `^\\s*(?:new|another)\\s+${ROLE_NOUN_PATTERN}\\b`,
+].join("|"), "i");
+const ROLE_UPDATE_INTENT = new RegExp([
+  // Role titles can contain dots ("Senior Sales Closer. UK Dental SaaS."), so
+  // only newlines bound the optional title between the verb and the noun.
+  `\\b(?:update|edit|change|modify)\\s+(?!me\\b|on\\b|about\\b|for\\b|regarding\\b)(?:the\\s+|a\\s+|an\\s+|this\\s+)?(?:[^\\n]{0,60}?\\s+)?${ROLE_NOUN_PATTERN}\\b`,
+  `\\b(?:rename|retitle|close|cancel|archive|republish|reopen|re-open|pause)\\s+(?:the\\s+|a\\s+|an\\s+|this\\s+)?(?:[^\\n]{0,60}?\\s+)?${ROLE_NOUN_PATTERN}\\b`,
+].join("|"), "i");
+
+const ROLE_FIELD_ALIASES: Record<string, string> = {
+  title: "title",
+  "role title": "title",
+  "job title": "title",
+  role: "title",
+  position: "title",
+  name: "title",
+  description: "description",
+  "role description": "description",
+  "job description": "description",
+  summary: "description",
+  about: "description",
+  skills: "required_skills",
+  "required skills": "required_skills",
+  requirements: "required_skills",
+  "tech stack": "required_skills",
+  stack: "required_skills",
+  technologies: "required_skills",
+  location: "location",
+  "work location": "location",
+  remote: "is_remote",
+  is_remote: "is_remote",
+  "is remote": "is_remote",
+  "job type": "job_type",
+  job_type: "job_type",
+  "employment type": "job_type",
+  employment: "job_type",
+  type: "job_type",
+  experience: "experience_level",
+  "experience level": "experience_level",
+  experience_level: "experience_level",
+  seniority: "experience_level",
+  level: "experience_level",
+  domain: "role_domain",
+  role_domain: "role_domain",
+  "role domain": "role_domain",
+  category: "role_domain",
+  budget: "budget",
+  salary: "budget",
+  pay: "budget",
+  compensation: "budget",
+  deadline: "deadline",
+  "closing date": "deadline",
+  closes: "deadline",
+  "apply by": "deadline",
+  benefits: "benefits",
+  perks: "benefits",
+  instructions: "application_instructions",
+  "application instructions": "application_instructions",
+  "how to apply": "application_instructions",
+  status: "status",
+};
+
+const ROLE_DOMAIN_ALIASES: Record<string, string> = {
+  engineering: "engineering", software: "engineering", tech: "engineering", technology: "engineering",
+  developer: "engineering", backend: "engineering", frontend: "engineering", devops: "engineering",
+  "software engineering": "engineering", "software development": "engineering",
+  design: "design", designer: "design", ux: "design", ui: "design", "product design": "design",
+  marketing: "marketing", growth: "marketing",
+  sales: "sales", "business development": "sales",
+  product: "product", "product management": "product",
+  data: "data", analytics: "data", "data science": "data", ml: "data", "machine learning": "data",
+  operations: "operations", ops: "operations",
+  finance: "finance", accounting: "finance",
+  hr: "hr", people: "hr", recruiting: "hr", "human resources": "hr",
+  customer_success: "customer_success", "customer success": "customer_success", support: "customer_success",
+  general: "general",
+};
+
+const ROLE_KV_RE = /^([a-zA-Z][a-zA-Z0-9 _-]{1,30})\s*[:=]\s*(.*)$/;
+
+function splitRoleList(value: string): string[] {
+  return value
+    .split(/[,;|]+|\s+(?:and|&)\s+/i)
+    .map((item) => item.trim().replace(/^[-*•]\s*/, "").replace(/[.!?]+$/g, "").trim())
+    .filter(Boolean);
+}
+
+function parseRoleBudget(value: string): number | null {
+  const matches = Array.from(value.matchAll(/(\d[\d,]*(?:\.\d+)?)\s*(k\b|thousand\b)?/gi));
+  if (!matches.length) return null;
+  const numbers = matches
+    .map((match) => {
+      const base = Number(match[1].replace(/,/g, ""));
+      if (!Number.isFinite(base)) return NaN;
+      return match[2] ? base * 1000 : base;
+    })
+    .filter((num) => Number.isFinite(num) && num >= 0);
+  if (!numbers.length) return null;
+  const hasRange = numbers.length > 1 && /\b(?:to|between)\b|[-–—]/.test(value);
+  const chosen = hasRange ? Math.max(...numbers) : numbers[0];
+  if (chosen > 1_000_000) return null;
+  return Math.round(chosen * 100) / 100;
+}
+
+function parseRoleDate(value: string): string | null {
+  const iso = /\b(\d{4}-\d{2}-\d{2})\b/.exec(value);
+  if (iso) {
+    const date = new Date(`${iso[1]}T00:00:00Z`);
+    return Number.isNaN(date.getTime()) ? null : iso[1];
+  }
+  const cleaned = value.trim().replace(/\b(\d{1,2})(?:st|nd|rd|th)\b/gi, "$1").replace(/\bby\b/gi, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  const parsed = Date.parse(cleaned);
+  if (Number.isNaN(parsed)) return null;
+  const date = new Date(parsed);
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}`;
+}
+
+function parseRoleRemote(value: string): boolean | null {
+  const v = value.toLowerCase().trim();
+  if (/\b(?:no|false|on-?site|in[- ]office|in[- ]person|office|hybrid)\b/.test(v)) return false;
+  if (/\b(?:yes|true|remote|fully remote|anywhere|wfh|work from home)\b/.test(v)) return true;
+  return null;
+}
+
+function parseRoleJobType(value: string): string | null {
+  const v = value.toLowerCase().replace(/[_-]+/g, " ").trim();
+  if (/\bfreelance\b|\bfreelancer\b/.test(v)) return "freelance";
+  if (/\bfull[\s-]?time\b/.test(v)) return "full_time";
+  if (/\bpart[\s-]?time\b/.test(v)) return "part_time";
+  if (/\bcontract(?:or)?\b/.test(v)) return "contract";
+  return null;
+}
+
+function parseRoleExperience(value: string): string | null {
+  const v = value.toLowerCase().trim();
+  if (/\b(?:any|any level|all levels?)\b/.test(v)) return "any";
+  if (/\b(?:entry|intern|internship|graduate)\b/.test(v)) return "entry";
+  if (/\b(?:junior|jr)\b/.test(v)) return "junior";
+  if (/\b(?:mid|middle|intermediate|medior)\b/.test(v)) return "mid";
+  if (/\b(?:senior|sr|lead|staff|principal|head)\b/.test(v)) return "senior";
+  return null;
+}
+
+function parseRoleStatus(value: string): string | null {
+  const v = value.toLowerCase().replace(/[_-]+/g, " ").trim();
+  if (/\bcancel(?:led|ed)?\b/.test(v)) return "cancelled";
+  if (/\b(?:complete[ds]?|close[ds]?|filled|archive[ds]?)\b/.test(v)) return "completed";
+  if (/\b(?:in progress|pause[ds]?|paused)\b/.test(v)) return "in_progress";
+  if (/\b(?:open|reopen|re open|republish|live|published|active|activate|reactivate)\b/.test(v)) return "open";
+  return null;
+}
+
+function resolveRoleDomain(value: string): string | null {
+  const key = value.toLowerCase().trim().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+  return ROLE_DOMAIN_ALIASES[key] ?? null;
+}
+
+function cleanRoleTitle(value: string): string {
+  return value
+    .replace(/^[\s"'“”`]+|[\s"'“”`.]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+}
+
+function parseRoleDraft(content: string, mode: "create" | "update"): { fields: Record<string, unknown>; roleHint: string } {
+  const fields: Record<string, unknown> = {};
+  const roleHints: string[] = [];
+  const has = (key: string) => fields[key] !== undefined;
+  const unquote = (value: string) => value.trim().replace(/^["“']([\s\S]*)["”']$/, "$1").trim();
+
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    const match = ROLE_KV_RE.exec(line);
+    if (!match) continue;
+    const rawKey = match[1].trim().toLowerCase();
+    const key = ROLE_FIELD_ALIASES[rawKey];
+    if (!key) continue;
+    if (mode === "update" && (rawKey === "role" || rawKey === "position" || rawKey === "name")) {
+      if (match[2].trim()) roleHints.push(unquote(match[2]));
+      continue;
+    }
+    if (mode === "update" && key === "title" && !["title", "role title", "job title"].includes(rawKey)) continue;
+    if (mode === "create" && key === "status") continue;
+    let value = match[2].trim();
+    if (key === "description" && !value) {
+      const collected: string[] = [];
+      let j = i + 1;
+      for (; j < lines.length; j++) {
+        const next = lines[j].trim();
+        const nextKv = ROLE_KV_RE.exec(next);
+        if (nextKv && ROLE_FIELD_ALIASES[nextKv[1].trim().toLowerCase()]) break;
+        collected.push(lines[j].trim());
+      }
+      value = collected.join("\n").trim();
+      i = j - 1;
+    }
+    value = unquote(value);
+    switch (key) {
+      case "title": {
+        const title = cleanRoleTitle(value);
+        if (title) fields.title = title;
+        break;
+      }
+      case "description":
+        if (value) fields.description = value.slice(0, 5000);
+        break;
+      case "required_skills": {
+        const list = splitRoleList(value);
+        if (list.length) fields.required_skills = list;
+        break;
+      }
+      case "benefits":
+        fields.benefits = /^(?:none|no|nothing)$/i.test(value) || !value ? [] : splitRoleList(value);
+        break;
+      case "location":
+        fields.location = value && !/^(?:none|no)$/i.test(value) ? value.slice(0, 120) : null;
+        break;
+      case "is_remote": {
+        const remote = parseRoleRemote(value);
+        if (remote !== null) fields.is_remote = remote;
+        break;
+      }
+      case "job_type": {
+        const type = parseRoleJobType(value);
+        if (type) fields.job_type = type;
+        break;
+      }
+      case "experience_level": {
+        const level = parseRoleExperience(value);
+        if (level) fields.experience_level = level;
+        break;
+      }
+      case "role_domain": {
+        const domain = resolveRoleDomain(value);
+        if (domain) fields.role_domain = domain;
+        break;
+      }
+      case "budget": {
+        const budget = parseRoleBudget(value);
+        if (budget !== null) fields.budget = budget;
+        break;
+      }
+      case "deadline": {
+        if (/^(?:none|no|no deadline|null)$/i.test(value)) fields.deadline = null;
+        else {
+          const deadline = parseRoleDate(value);
+          if (deadline) fields.deadline = deadline;
+        }
+        break;
+      }
+      case "application_instructions":
+        fields.application_instructions = value && !/^(?:none|no)$/i.test(value) ? value.slice(0, 3000) : null;
+        break;
+      case "status": {
+        const status = parseRoleStatus(value);
+        if (status) fields.status = status;
+        break;
+      }
+    }
+  }
+
+  if (!has("title")) {
+    const patterns: RegExp[] = mode === "create"
+      ? [
+          /\b(?:called|named|titled)\s+["“']([^"”'\n]{2,200})["”']/i,
+          /\b(?:called|named|titled)\s+([^.\n;]{2,200}?)(?=\s*(?:[.\n;]|$|\bwith\b|\bdescription\b|\bskills?\b|\blocation\b|\bbudget\b|\bremote\b|\bfull[- ]?time\b|\bpart[- ]?time\b|\bcontract\b))/i,
+          /\b(?:post|create|publish|open|add|upload|make)\s+(?:a\s+|an\s+|the\s+|new\s+|another\s+)?(?:new\s+)?(?:role|job posting|position|opening|job)\s+(?:for|as)\s+["“']?([^.\n;]+?)["”']?(?=\s*(?:[.\n;]|$))/i,
+          /\b(?:post|create|publish|open|add|upload|make)\s+(?:a\s+|an\s+|the\s+|new\s+|another\s+)?(?:new\s+)?([^.\n;,]{2,80}?)\s+(?:role|job posting|position|opening|job)\b/i,
+          /\b(?:role|position|opening)\s*[:=]\s*["“']?([^.\n;]+?)["”']?(?=\s*(?:[.\n;]|$))/i,
+        ]
+      : [
+          /\b(?:rename|retitle)\b[^.\n;]*?\bto\s+["“']?([^.\n;]+?)["”']?(?=\s*(?:[.\n;]|$))/i,
+          /\b(?:change|update|set)\s+(?:the\s+)?(?:role\s+|job\s+)?title\s+(?:to|as)\s+["“']?([^.\n;]+?)["”']?(?=\s*(?:[.\n;]|$))/i,
+        ];
+    for (const pattern of patterns) {
+      const match = pattern.exec(content);
+      if (!match) continue;
+      const title = cleanRoleTitle(match[1]);
+      if (title) {
+        fields.title = title;
+        break;
+      }
+    }
+  }
+
+  if (!has("description")) {
+    const quoted = /\bwith description\s*[:\-]?\s*["“']([\s\S]{20,5000}?)["”']/i.exec(content);
+    if (quoted) {
+      fields.description = quoted[1].trim();
+    } else if (!/\b(?:skills?|location|budget|deadline|job type|benefits?)\s*[:=]/i.test(content) || content.includes("\n")) {
+      const inline = /\bdescription\s*[:=]\s*([^\n]{20,5000})$/im.exec(content);
+      if (inline) fields.description = inline[1].trim();
+      else if (mode === "update") {
+        const phrase = /\bdescription\s*(?:to|is|should be|becomes?)\s+["“']?([^\n]{20,5000}?)["”']?\s*$/im.exec(content);
+        if (phrase) fields.description = phrase[1].trim();
+      }
+    }
+  }
+
+  if (!has("required_skills") && mode === "create") {
+    const match = /\b(?:required\s+)?skills?\s*(?:are|include|includes|including|:|-)\s*([^\n]+)$/im.exec(content);
+    if (match) {
+      const list = splitRoleList(match[1].split(/\s+(?:location|budget|deadline|benefits?|description|remote|status)\b/i)[0]);
+      if (list.length) fields.required_skills = list;
+    }
+  }
+
+  if (!has("location")) {
+    const match = /\blocation\s*(?:(?:is|to|at|of)\s+|[:=]\s*)?["“']?([A-Za-z][A-Za-z0-9 .,'()/+-]{1,80})/i.exec(content);
+    if (match) {
+      const value = match[1]
+        .split(/\s+(?:skills?|budget|deadline|remote|benefits?|description|job type|experience|status|domain)\b/i)[0]
+        .replace(/[.;"“”']+$/g, "")
+        .trim();
+      if (value) fields.location = value;
+    }
+  }
+
+  if (!has("is_remote")) {
+    if (mode === "create") {
+      if (/\b(?:hybrid|on-?site|in[- ]office|in[- ]person)\b/i.test(content)) fields.is_remote = false;
+      else if (/\b(?:remote|work from home|wfh|anywhere)\b/i.test(content)) fields.is_remote = true;
+    } else {
+      const match = /\b(?:make|set|mark|switch|turn|change|move)\b[^.\n]{0,30}\b(remote|hybrid|on-?site|in[- ]office)\b/i.exec(content);
+      if (match) fields.is_remote = /remote/i.test(match[1]);
+    }
+  }
+
+  if (!has("job_type")) {
+    const inline = /\b(?:job\s*type|employment\s*type)\s*(?:to|is|as|:|=)?\s*(full[- ]?time|part[- ]?time|freelance|contract(?:or)?)\b/i.exec(content)
+      ?? (mode === "create" ? /\b(full[- ]?time|part[- ]?time|freelance|contract(?:or)?)\b/i.exec(content) : null);
+    if (inline) {
+      const type = parseRoleJobType(inline[1]);
+      if (type) fields.job_type = type;
+    }
+  }
+
+  if (!has("experience_level")) {
+    const inline = /\b(?:experience(?:\s+level)?|seniority|level)\s*(?:to|is|as|:|=)?\s*(entry[- ]?level|junior|mid[- ]?level|mid|senior|lead|staff|principal|any(?:\s+level)?)\b/i.exec(content)
+      ?? (mode === "create" ? /\b(entry[- ]level|junior|mid[- ]level|senior|lead|principal)\b/i.exec(content) : null);
+    if (inline) {
+      const level = parseRoleExperience(inline[1]);
+      if (level) fields.experience_level = level;
+    }
+  }
+
+  if (!has("budget")) {
+    const match = /\b(?:budget|salary|pay|compensation)\s*(?:of|to|is|at|around|:|=)?\s*\$?([\d][\d,]*(?:\.\d+)?\s*k?(?:\s*(?:-|–|—|to)\s*\$?[\d][\d,]*(?:\.\d+)?\s*k?)?)/i.exec(content);
+    if (match) {
+      const budget = parseRoleBudget(match[1]);
+      if (budget !== null) fields.budget = budget;
+    }
+  }
+
+  if (!has("deadline")) {
+    const match = /\b(?:deadline|closes(?:\s+on)?|closing\s+date|apply\s+by)\s*(?:is|on|by|:|=)?\s*([A-Za-z0-9 ,/-]{4,30})/i.exec(content);
+    if (match) {
+      const raw = match[1].split(/\s+(?:skills?|budget|location|benefits?|description|remote|status|job type)\b/i)[0].replace(/[.;]+$/g, "").trim();
+      const deadline = parseRoleDate(raw);
+      if (deadline) fields.deadline = deadline;
+    }
+  }
+
+  if (mode === "update" && !has("status")) {
+    const explicit = /\b(?:status|mark(?:\s+(?:it|the\s+role))?\s+(?:as)?|set\s+(?:the\s+)?(?:role\s+)?status\s+(?:to|as)?)\s*[:=]?\s*(open|in[ _-]?progress|completed?|closed?|cancelled|canceled|archived?|paused?|active|live)\b/i.exec(content);
+    if (explicit) {
+      const status = parseRoleStatus(explicit[1]);
+      if (status) fields.status = status;
+    } else if (/\b(?:reopen|re-open|republish|reactivate)\b/i.test(content)) {
+      fields.status = "open";
+    } else if (/\bcancel\b/i.test(content)) {
+      fields.status = "cancelled";
+    } else if (/\b(?:close|archive)\b/i.test(content)) {
+      fields.status = "completed";
+    } else if (/\bpause\b/i.test(content)) {
+      fields.status = "in_progress";
+    }
+  }
+
+  return { fields, roleHint: roleHints.join(" ") };
+}
+
 const FOLLOW_UP_RE = /\b(follow[- ]?up|nudge|remind|chase|ping)\b/i;
 const FOLLOW_UP_WORDS_RE = /\b(assessment|assessments?|invite[sd]?|invitation[s]?|candidate[s]?|applicant[s]?|pending|them|yet to|haven'?t|hasn'?t|has not|not (?:yet )?(?:taken|started|completed))\b/i;
 const STATUS_WORDS_RE = /\b(who|which|status|progress|pending|yet to|hasn'?t|has not|haven'?t|have not|not (?:yet )?(?:taken|started|completed))\b/i;
@@ -710,6 +1104,18 @@ export class ChatService {
       return null;
     }
 
+    // Posting or updating a role never writes to Vaultio directly: it always
+    // prepares an approval for the exact payload. Checked before screening /
+    // invite because a role description can mention those words.
+    if (!input.action && !meta && ROLE_POST_INTENT.test(content)) {
+      await this.respondRoleWrite(organizationId, userId, conversation.id, userMessageId, content, "create", integration);
+      return null;
+    }
+    if (!input.action && !meta && ROLE_UPDATE_INTENT.test(content)) {
+      await this.respondRoleWrite(organizationId, userId, conversation.id, userMessageId, content, "update", integration);
+      return null;
+    }
+
     const wantsScreening = input.action === "screen_role" || Boolean(input.role_id) || (!meta && SCREENING_INTENT.test(content));
 
     if (wantsScreening) {
@@ -865,6 +1271,133 @@ export class ChatService {
         : [{ label: "Choose a role to screen", kind: "screen_role", prompt: "Screen the applicants" }, { label: "Open approvals", kind: "open_approvals" }],
     );
     return null;
+  }
+
+  /**
+   * Deterministic role posting / update flow. Parses the message into the exact
+   * Vaultio role fields, resolves the target role for updates, and asks for
+   * anything required that is missing. Always ends in prepareRoleApproval.
+   */
+  private async respondRoleWrite(
+    organizationId: string,
+    userId: string,
+    conversationId: string,
+    userMessageId: string,
+    content: string,
+    mode: "create" | "update",
+    integration: IntegrationView | null,
+  ): Promise<void> {
+    const parsed = parseRoleDraft(content, mode);
+    const fields = parsed.fields;
+
+    if (mode === "create") {
+      if (typeof fields.title !== "string" || !fields.title.trim()) {
+        await this.assistant(
+          conversationId,
+          "I can prepare a new role posting for your approval. What should the role be called?\n\nSend it in one message, for example:\nTitle: Senior Backend Engineer\nDescription: Build and maintain our backend services and APIs.\nSkills: TypeScript, Node.js, SQL\nLocation: Remote\nJob type: full_time\nExperience: senior\nBudget: 120000",
+          [],
+        );
+        return;
+      }
+      if (typeof fields.description !== "string" || fields.description.trim().length < 20) {
+        await this.assistant(
+          conversationId,
+          `Got it - **${fields.title}**. Add a short description for the role (at least 20 characters) so I can prepare the posting for your approval. You can include other details too (Skills:, Location:, Job type:, Experience:, Budget:, Deadline:).`,
+          [],
+        );
+        return;
+      }
+      await this.submitRoleApproval(organizationId, userId, conversationId, {
+        kind: "role_post",
+        conversation_id: conversationId,
+        ...fields,
+      }, integration);
+      return;
+    }
+
+    let roles: VaultioRole[];
+    try {
+      roles = await this.listRoles(organizationId, userId, conversationId, userMessageId);
+    } catch (error) {
+      await this.assistant(conversationId, this.describeProviderFailure(error), this.failureActions(error));
+      return;
+    }
+    if (!roles.length) {
+      await this.assistant(conversationId, "The connected Vaultio organisation has no roles visible to this key, so there is nothing to update yet.", [
+        { label: "Open settings", kind: "open_profile" },
+      ]);
+      return;
+    }
+    const matches = matchRoles(`${content} ${parsed.roleHint}`, roles);
+    const role = matches.length === 1 ? matches[0] : matches.length === 0 && roles.length === 1 ? roles[0] : null;
+    if (!role) {
+      const options = (matches.length > 1 ? matches : roles).slice(0, 10);
+      await this.assistant(
+        conversationId,
+        `${matches.length > 1 ? "More than one role matches. Which role should I update?" : "Which role should I update?"}\n${options.map((item) => `- **${item.title}** (${item.status})`).join("\n")}\n\nReply with the role name and the change, for example: "Close the ${options[0].title} role".`,
+        [],
+      );
+      return;
+    }
+
+    const nextFields: Record<string, unknown> = { ...fields };
+    if (typeof nextFields.title === "string" && nextFields.title.trim() === role.title) delete nextFields.title;
+    if (Object.keys(nextFields).length === 0) {
+      await this.assistant(
+        conversationId,
+        `What would you like to change on **${role.title}** (${role.status})? For example:\n- status: completed (closes the role)\n- budget: 120000\n- location: Berlin\n- title: Staff Backend Engineer\n- skills: TypeScript, Node.js, SQL\n- description: Updated role description (at least 20 characters)`,
+        [],
+      );
+      return;
+    }
+    await this.submitRoleApproval(organizationId, userId, conversationId, {
+      kind: "role_update",
+      conversation_id: conversationId,
+      role_id: role.id,
+      ...nextFields,
+    }, integration);
+  }
+
+  private async submitRoleApproval(
+    organizationId: string,
+    userId: string,
+    conversationId: string,
+    input: Record<string, unknown>,
+    integration: IntegrationView | null,
+  ): Promise<void> {
+    try {
+      const approval = await this.approvals.prepareRoleApproval(organizationId, userId, input);
+      const title = approval.action_payload.role_title ?? "the role";
+      await this.assistant(
+        conversationId,
+        approval.action_type === "role_post"
+          ? `I've prepared the role posting for **${title}** and added it to your approvals. Nothing is posted to Vaultio until you approve the exact details there.`
+          : `I've prepared the update to **${title}** and added it to your approvals. Nothing changes in Vaultio until you approve the exact change there.`,
+        [{ label: "Review approval", kind: "open_approvals" }],
+      );
+    } catch (error) {
+      if (error instanceof ApprovalError) {
+        if (error.code === "missing_scope") {
+          await this.assistant(conversationId, error.message, [{ label: "Reconnect Vaultio", kind: "connect" }], {
+            cards: [this.connectCard("company", integration)],
+          });
+          return;
+        }
+        await this.assistant(conversationId, error.code === "role_not_found" ? error.message : `I couldn't prepare that role change: ${error.message}`, []);
+        return;
+      }
+      if (error instanceof IntegrationError) {
+        await this.assistant(conversationId, error.message, [{ label: "Reconnect Vaultio", kind: "connect" }], {
+          cards: [this.connectCard("company", integration)],
+        });
+        return;
+      }
+      if (error instanceof VaultioApiError) {
+        await this.assistant(conversationId, this.describeProviderFailure(error), this.failureActions(error));
+        return;
+      }
+      throw error;
+    }
   }
 
   /** Most recent completed screening mission, preferring one whose role title is mentioned. */

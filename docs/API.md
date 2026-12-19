@@ -110,8 +110,12 @@ the requested workspace), `403 no_organization`, `409 email_taken`.
 | `GET /api/integrations/vaultio/roles` | Company workspaces only. Lists Vaultio roles through the typed registry (audited). |
 
 Required scopes: company keys need `roles:read`, `applicants:read`,
-`candidates:read`, `evidence:read` (optional `assessment:invite`); talent keys
-need `talent:profile:read`, `talent:evidence:read`, `talent:jobs:read`.
+`candidates:read`, `evidence:read` (optional `assessment:invite` for
+invitations and follow-ups, optional `roles:write` for posting and updating
+roles); talent keys need `talent:profile:read`, `talent:evidence:read`,
+`talent:jobs:read`. Optional scopes are requested during OAuth but do not
+block connecting with a key that lacks them; the related actions fail with
+`409 missing_scope` and reconnect guidance instead.
 Connect errors: `400 invalid_api_key`, `400 invalid_base_url`, `422
 account_type_mismatch`, `422 organization_required`, `422
 talent_profile_required`, `422 invalid_credentials`, `422 insufficient_scopes`
@@ -260,6 +264,7 @@ the activity feed.
 | `POST /api/missions/:id/cancel` | Cancels a queued mission. `409 mission_not_cancellable` otherwise. |
 | `GET /api/missions/:id/tool-executions` | Tool-call log for the mission (`tool_name`, `idempotency_key`, `status`, `attempt_count`, `input`, `result`, `error`, timings), max 500. |
 | `POST /api/missions/:id/approvals` | Prepare an assessment invitation approval. See below. 201. |
+| `POST /api/roles/approvals` | Company only. Prepare a role posting (`role_post` / `create`) or role update (`role_update` / `update`) approval bound to the exact normalised payload hash. 201. |
 
 Mission view fields: `id`, `organization_id`, `mission_type` (`screening`),
 `objective`, `status` (`queued | running | awaiting_approval | completed |
@@ -327,12 +332,30 @@ Prepare-approval body: `{ candidate_id, custom_message? (≤2000), deadline_at?
 missing_scope` (no `assessment:invite`). Repeated requests for the same
 candidate return the existing approval.
 
+Prepare-role body (company accounts): `{ kind: "role_post" | "create", conversation_id?, ...role fields }`
+or `{ kind: "role_update" | "update", role_id, conversation_id?, ...fields }`.
+Role fields mirror Vaultio: `title` (3–200, required on create), `description`
+(20–5000, required on create), `required_skills?` (≤30, deduped),
+`location?` (≤120 or null), `is_remote?`, `job_type?` (`full_time | part_time
+| contract | freelance | null`), `experience_level?` (`entry | junior | mid |
+senior | any | null`), `role_domain?` (fixed enum or null), `budget?` (0–1,000,000,
+≤2 decimals), `deadline?` (`YYYY-MM-DD | null`), `benefits?` (≤20 or null),
+`application_instructions?` (≤3000 or null), and on update `status?` (`open |
+in_progress | completed | cancelled`). Unknown fields are rejected with `400
+validation_error`. Errors: `400 validation_error`, `404 role_not_found`,
+`409 missing_scope` (key lacks `roles:write`). Preparing writes nothing to
+Vaultio: Xeera stores the normalised mutation, its hash, and (for updates) a
+field-by-field `changes` summary on a completed `role_management` mission.
+Repeating the same normalised payload (same role for updates) returns the
+existing pending/approved/executed approval; a different payload creates a new
+one. For updates Xeera first reads the current role via `GET /roles/:id`.
+
 ### Approvals
 
 | Method & path | Purpose |
 | --- | --- |
 | `GET /api/approvals?status=` | Organisation-scoped approvals (newest first), optionally filtered by `status`. |
-| `POST /api/approvals/:id/approve` | Invitation approvals: body `{ consent_confirmed: true, consent_basis: "3-500 chars" }`. Follow-up approvals (`action_type: "assessment_follow_up"`): body `{}` or `{ note? }` (the original invitation consent is reused). Records decision + attestation, queues execution. |
+| `POST /api/approvals/:id/approve` | Invitation approvals: body `{ consent_confirmed: true, consent_basis: "3-500 chars" }`. Follow-up approvals (`action_type: "assessment_follow_up"`): body `{}` or `{ note? }` (the original invitation consent is reused). Role approvals (`action_type: "role_post" | "role_update"`): body `{}` or `{ note? }` — candidate consent is not required; the optional note is stored as the approval basis. Records decision + attestation, queues execution. |
 | `POST /api/approvals/:id/reject` | Body `{ reason? }`; records rejection, no external call. |
 | `POST /api/approvals/:id/retry` | Re-queues an approved approval whose execution is `failed` or `blocked` (and the connection is usable). |
 
@@ -344,13 +367,17 @@ organisations. Retry errors: `409 approval_not_retryable`, `409
 reauthorization_required`, `409 missing_scope`, `409 integration_revoked`.
 
 Approval view: `id`, `organization_id`, `mission_id`, `requested_from`,
-`action_type` (`assessment_invitation` | `assessment_follow_up`),
-`action_payload` (role, candidate(s), custom message, deadline, consent text,
-delivery note; follow-up approvals list `candidates: [{ candidate_id,
-candidate_name, delivery_id }]`), `status` (`pending | approved | rejected |
-expired | executed`), `execution_status` (`not_started | queued | started |
-retrying | succeeded | failed | blocked`), `consent`, `result`, `last_error: {
-code, message, recovery? } | null`, `decided_by`, `decided_at`, timestamps.
+`action_type` (`assessment_invitation` | `assessment_follow_up` | `role_post` |
+`role_update`), `action_payload` (role, candidate(s), custom message, deadline,
+consent text, delivery note; follow-up approvals list `candidates: [{ candidate_id,
+candidate_name, delivery_id }]`; role approvals carry `kind`, `payload_hash`,
+`role_title`, the normalised `role` mutation, `role_id` on updates, optional
+`changes: { field: { from, to, previous_known? } }`, and `consent_required:
+false`), `status` (`pending | approved | rejected | expired | executed`),
+`execution_status` (`not_started | queued | started | retrying | succeeded |
+failed | blocked`), `consent` (on role approvals this is the recruiter's
+approval note), `result`, `last_error: { code, message, recovery? } | null`,
+`decided_by`, `decided_at`, timestamps.
 
 Invitation execution result: `invitation_id`, `invite_url`, `role_id`,
 `role_title`, `verified: true`, `verified_at`, `delivery` (`email_sent` or
@@ -360,6 +387,20 @@ emails the invitation through its existing transactional email service; if the
 email fails the verified link stays available on the approval and execution can
 be retried. Follow-up execution result: `sent_count`, `skipped_count`,
 `failed_count`, `follow_ups: { sent[], skipped[], failed[] }`, `completed_at`.
+Role execution result: `operation` (`created | updated`), `role_id`,
+`role_title`, `status`, `role_domain`, `experience_level`, `location`,
+`is_remote`, `job_type`, `required_skills`, `verified: true`, `verified_at`,
+plus `changes` (changed field names) on updates. Execution posts/patches
+Vaultio with the approval's stable `Idempotency-Key`, independently reads the
+saved role back with `GET /roles/:id`, checks every approved field (including
+status `open` and defaulted location/remote on create), and only then marks the
+approval executed with ledger action `role.created_and_verified` /
+`role.updated_and_verified`. Policy re-checks the approval kind and payload
+hash at execution time; a tampered payload fails permanently with
+`invalid_payload`. Transient failures retry with the same key
+(`role.execution_retrying`), permanent failures mark `failed`
+(`role.execution_failed`), and a revoked key or missing `roles:write` scope
+blocks (`role.execution_blocked`) until reconnect + explicit retry.
 
 ### Assessment invitation emails + follow-ups (Vaultio API)
 
@@ -428,6 +469,8 @@ talent accounts.
 | `GET /me` | any valid key | Organisation / talent profile, `account_type`, key name, credential type, scopes, API version. Used on connect, verify and OAuth completion. |
 | `GET /roles?limit=&cursor=&status=` | `roles:read` | Roles owned by the key's organisation. |
 | `GET /roles/:id` | `roles:read` | Role detail including `required_skills`. Cross-org → 404. |
+| `POST /roles` | `roles:write` | Requires `Idempotency-Key`. Body uses the role fields above (no `status`; new roles start `open`); Vaultio applies defaults (`budget 0`, `deadline null`, `job_type contract`, `experience_level mid`, `required_skills []`, `location "Remote"`, `is_remote true`, `benefits []`) and classifies `role_domain` by rules when omitted. Returns `201` with `{ data: roleDto, meta: { question_pool_started }, request_id }`. Replays return the same role with `Idempotent-Replayed: true`; reuse with a different body → 409. |
+| `PATCH /roles/:id` | `roles:write` | Requires `Idempotency-Key`. Partial update of the role fields plus `status`; `null`/`""` for `location` becomes `"Remote"`, for `job_type`/`experience_level` clears them. Unknown fields or an empty patch → `400 validation_error`; cross-org or missing role → `404`. Returns `200` with the updated role DTO and `meta.question_pool_started`. Replays with the same key + body return the cached response. |
 | `GET /roles/:id/applicants?limit=&cursor=&status=&stage=` | `applicants:read` | Paginated applicants for the role. Xeera requests `limit=50` and follows `next_cursor`. |
 | `GET /candidates/:id` | `candidates:read` | Profile + applications (including the role-specific cover letter and `has_cv`). Cross-org candidate → 404. |
 | `GET /candidates/:id/evidence?role_id=` | `evidence:read` | Evidence items normalised by Vaultio (see below), evidence graph, assessment attempts. Cross-org → 404. |

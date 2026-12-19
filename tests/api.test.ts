@@ -349,6 +349,42 @@ describe("tenant isolation", () => {
     expect(seenByRecruiter.body.data.mission.requested_by).toBeUndefined();
   });
 
+  it("lets a user clear a chat and delete a conversation, but not someone else's", async () => {
+    const owner = await env.login("owner@acme.xeera.dev");
+    const recruiter = await env.login("recruiter@acme.xeera.dev");
+    const created = await env.json("/api/conversations", { method: "POST", cookie: owner, body: {} });
+    const id = created.body.data.id;
+    const sent = await env.json(`/api/conversations/${id}/messages`, {
+      method: "POST",
+      cookie: owner,
+      body: { content: "Hello there" },
+    });
+    expect(sent.status).toBe(200);
+    const listed = await env.json("/api/conversations", { cookie: owner });
+    expect(listed.body.data[0].title).toBe("Hello there");
+    expect(listed.body.data[0].last_message).toBeTruthy();
+
+    // Another user can neither clear nor delete it.
+    expect((await env.json(`/api/conversations/${id}/messages`, { method: "DELETE", cookie: recruiter })).status).toBe(404);
+    expect((await env.json(`/api/conversations/${id}`, { method: "DELETE", cookie: recruiter })).status).toBe(404);
+
+    // Clearing wipes the transcript but keeps the conversation, fresh and untitled.
+    const cleared = await env.json(`/api/conversations/${id}/messages`, { method: "DELETE", cookie: owner });
+    expect(cleared.status).toBe(200);
+    expect(cleared.body.data.messages).toEqual([]);
+    expect(cleared.body.data.conversation.title).toBeNull();
+    const afterClear = await env.json("/api/conversations", { cookie: owner });
+    expect(afterClear.body.data).toHaveLength(1);
+    expect(afterClear.body.data[0]).toMatchObject({ id, title: null, last_message: null });
+
+    // Deleting removes the conversation itself.
+    const deleted = await env.json(`/api/conversations/${id}`, { method: "DELETE", cookie: owner });
+    expect(deleted.status).toBe(200);
+    expect(deleted.body.data).toEqual({ id });
+    expect((await env.json("/api/conversations", { cookie: owner })).body.data).toEqual([]);
+    expect((await env.json(`/api/conversations/${id}`, { cookie: owner })).status).toBe(404);
+  });
+
   it("scopes missions by organisation with the authenticated user as requester", async () => {
     await connectVaultio(env);
     const owner = await env.login("owner@acme.xeera.dev");

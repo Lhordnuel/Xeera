@@ -43,8 +43,8 @@ covered by tests, and what still depends on deployment configuration.
 - In-process rate limits: auth endpoints 50 requests / 5 min per client IP,
   chat message posts 90 / min per user, OAuth starts 40 / 5 min per user
   (`429 rate_limited` with `Retry-After`). Every response carries
-  `X-Content-Type-Options: nosniff`, `Referrer-Policy`,
-  `X-Frame-Options: DENY` and a strict Content-Security-Policy.
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `X-Frame-Options: DENY`
+  and a strict Content-Security-Policy.
 - No public account list is exposed. Local development seed accounts exist only
   when `XEERA_SEED_ACCOUNTS=true` on an empty database (the test harness sets
   it); they are invented `.xeera.dev` identities, never real Vaultio users.
@@ -94,8 +94,10 @@ added, treat every member of an organisation as a trusted recruiter.
   of the account type the workspace expects, and carry every required scope for
   that type (company: `roles:read`, `applicants:read`, `candidates:read`,
   `evidence:read`; talent: `talent:profile:read`, `talent:evidence:read`,
-  `talent:jobs:read`); otherwise nothing is stored. `assessment:invite` is
-  optional at connect time and only required to prepare/execute invitations.
+  `talent:jobs:read`); otherwise nothing is stored. `assessment:invite` and
+  `roles:write` are optional at connect time and only required to
+  prepare/execute invitations/follow-ups and role postings/updates
+  respectively.
 - **Connect Vaultio via OAuth (PKCE S256):** `POST
   /api/integrations/vaultio/oauth/start` creates a one-time, 10-minute state row
   holding the SHA-256 hash of `state`, the workspace/user/account type, and the
@@ -131,13 +133,25 @@ The typed registry declares required scopes per tool and the executor checks
 them before every call. If the connected key lacks a scope, the tool fails with
 `missing_scope` before any request is sent. Missing `assessment:invite` blocks
 preparing an approval (409) and blocks execution again at run time, even if the
-scope was present when the approval was created.
+scope was present when the approval was created. Missing `roles:write` works the
+same way for `POST /api/roles/approvals` and for role approval execution; the
+chat and API return an explicit reconnect action.
 
 Recommended Vaultio keys: company workspaces use the four read scopes for
-screening plus `assessment:invite` only if they will invite candidates; talent
+screening plus `assessment:invite` only if they will invite candidates and
+`roles:write` only if they will post/update roles through Xeera; talent
 workspaces use a personal talent key with `talent:profile:read`,
 `talent:evidence:read`, `talent:jobs:read`. Keys are revocable and rate-limited
-in Vaultio's `vaultio_api_clients` table.
+in Vaultio's `vaultio_api_clients` table. Xeera's OAuth consent requests the
+optional scopes alongside the required ones, and a key without them still
+connects so read-only and invitation-only workflows keep working.
+
+Role writes are strictly limited to hiring operations: create and update roles
+(title, description, skills, location, remote flag, job type, experience,
+domain, budget, deadline, benefits, application instructions, status). There
+are no tools or endpoints for billing, team/user management, profile admin,
+candidate rejection, hiring, or contacting candidates, and the generic
+`PROHIBITED_TOOL_NAMES` list is unchanged.
 
 ## Web research, citations and the talent side
 
@@ -228,25 +242,51 @@ summaries) is treated as untrusted data.
 
 ## Human approval and candidate consent
 
-- No tool classified as `write` runs without an approval context:
-  `approvalId`, `candidateId`, `roleId`, `consentConfirmed === true` and a
-  non-empty `consentBasis`. The policy engine enforces this independently of
-  route handlers.
-- Approving requires `{ consent_confirmed: true, consent_basis: 3–500 chars }`
-  from an authenticated member of the owning organisation; anything else is 422
-  `consent_required` or 400. The approver, timestamp and basis are stored on
-  the approval and in the ledger.
+- No tool classified as `write` runs without an approval context. Invitation
+  tools require `approvalId`, `candidateId`, `roleId`, `consentConfirmed ===
+  true` and a non-empty `consentBasis`. The policy engine enforces this
+  independently of route handlers.
+- **Role writes (`vaultio.create_role`, `vaultio.update_role`)** are bound to
+  the exact approved normalised payload. `POST /api/roles/approvals` validates
+  the input with the same Zod schema the policy uses (including trimming and
+  case-insensitive list dedupe), hashes the parsed mutation with `hashJson`, and
+  stores that hash as `action_payload.payload_hash`. Policy allows the tool only
+  when the approval kind matches (`role_post` for create, `role_update` for
+  update) and re-hashing the parsed tool input equals the approved hash;
+  otherwise it denies with `approval_mismatch` before any provider call. At
+  execution time the executor re-checks the payload hash and fails permanently
+  with `invalid_payload` if the stored payload was tampered with. Role approvals
+  do not require candidate consent because no candidate is contacted.
+- Approving an invitation requires `{ consent_confirmed: true, consent_basis:
+  3–500 chars }` from an authenticated member of the owning organisation;
+  anything else is 422 `consent_required` or 400. Approving a role approval
+  accepts `{}` or `{ note? }`; the optional note becomes the recorded approval
+  basis. The approver, timestamp and basis are stored on the approval and in
+  the ledger.
 - Approvals are single-use decisions: only `pending` can be approved or
   rejected; repeating either is 409.
+- Role approvals are deduplicated per organisation by action type, payload
+  hash and role id, and preparing one writes nothing to Vaultio: the approval
+  is attached to a completed `role_management` mission row (ignored by the
+  screening worker). Updates first read the current role; `role_not_found` is
+  returned for unknown roles and the stored `changes` summary shows `from → to`
+  for each differing field (fields Vaultio does not return on `roleDto` are
+  shown with `previous_known: false`). A `conversation_id` is attached only if
+  it belongs to the same organisation and user.
 - An approval is persisted as `approved` / `queued` **before** the outbox event
   is enqueued in the same transaction. The external POST happens only when the
   worker later processes the event.
 - Execution is not reported as complete until an independent `GET
   /assessment-invitations/:id` confirms the invitation exists, belongs to the
-  role, is active and has an http(s) URL. Until then the approval stays
-  `approved` with `execution_status` `queued`, `started`, `retrying` or
-  `blocked`; on permanent failure `failed`. Only verification success produces
-  `executed` / `succeeded`.
+  role, is active and has an http(s) URL. Role writes are verified the same way:
+  after `POST /roles` or `PATCH /roles/:id` (with the approval's stored
+  `Idempotency-Key`), Xeera performs `GET /roles/:id` and checks the saved role
+  matches every approved field (and `status: open` plus defaulted
+  location/remote on create). Until then the approval stays `approved` with
+  `execution_status` `queued`, `started`, `retrying` or `blocked`; on permanent
+  failure `failed`. Only verification success produces `executed` /
+  `succeeded` and the ledger action `role.created_and_verified` /
+  `role.updated_and_verified`.
 - The POST carries the same `Idempotency-Key` (`xeera-approval-<id>`) on every
   attempt and retry, and Vaultio records the consent attestation. A replay
   returns the original invitation instead of creating another.
@@ -266,8 +306,8 @@ summaries) is treated as untrusted data.
   the API key before storage.
 - The `action_ledger` is append-only in the application: there are no update or
   delete paths for it. It records mission lifecycle, tool calls/results,
-  approvals, retries, blocks and verified invitations, with organisation,
-  mission, actor and status.
+  approvals, retries, blocks, verified invitations and verified role
+  postings/updates, with organisation, mission, actor and status.
 
 ## Data minimisation
 

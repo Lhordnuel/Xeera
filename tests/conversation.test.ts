@@ -141,6 +141,7 @@ describe("workspace chat answers with the model (no scripted fallback)", () => {
     expect(last.role).toBe("assistant");
     expect(last.content).toBe("Honestly? I'm not a normal ATS — I read Vaultio-verified evidence and show what's actually proven.");
     expect(last.content).not.toMatch(/Choose a role to screen/);
+    expect(last.metadata.actions ?? []).toEqual([]);
     expect(modelServer.calls).toHaveLength(1);
     expect(modelServer.calls[0].body.messages[0].role).toBe("system");
     expect(modelServer.calls[0].body.messages[0].content).toMatch(/never invent Vaultio data/i);
@@ -173,6 +174,7 @@ describe("workspace chat answers with the model (no scripted fallback)", () => {
     const system: string = modelServer.calls[0].body.messages[0].content;
     expect(system).toMatch(/not a yes-man/i);
     expect(system).toMatch(/hold your position/i);
+    expect(system).toMatch(/magnetic in a healthy way/i);
     expect(system).toMatch(/never invent Vaultio data/i);
     expect(system).toMatch(/What you remember about this user/i);
     expect(system).toContain("Prefers short, direct answers");

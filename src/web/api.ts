@@ -21,6 +21,19 @@ const SESSIONLESS_PATHS = new Set([
   "/api/auth/reset-password",
 ]);
 
+async function throwApiError(response: Response, path: string, json: any): Promise<never> {
+  if (response.status === 401 && !SESSIONLESS_PATHS.has(path) && typeof window !== "undefined") {
+    window.dispatchEvent(new Event("xeera:unauthorized"));
+  }
+  const error = json?.error ?? {};
+  throw new ApiError(
+    response.status,
+    typeof error.code === "string" ? error.code : `http_${response.status}`,
+    typeof error.message === "string" ? error.message : `The request failed (${response.status}).`,
+    error.details,
+  );
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json", ...(init.headers as Record<string, string> | undefined) };
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
@@ -36,18 +49,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   } catch {
     json = null;
   }
-  if (!response.ok) {
-    if (response.status === 401 && !SESSIONLESS_PATHS.has(path) && typeof window !== "undefined") {
-      window.dispatchEvent(new Event("xeera:unauthorized"));
-    }
-    const error = json?.error ?? {};
-    throw new ApiError(
-      response.status,
-      typeof error.code === "string" ? error.code : `http_${response.status}`,
-      typeof error.message === "string" ? error.message : `The request failed (${response.status}).`,
-      error.details,
-    );
-  }
+  if (!response.ok) await throwApiError(response, path, json);
   return (json && "data" in json ? json.data : json) as T;
 }
 
@@ -66,7 +68,7 @@ export const api = {
   },
   delete<T>(path: string): Promise<T> {
     return request<T>(path, { method: "DELETE" });
-  },
+  }
 };
 
 export function errorMessage(error: unknown): string {

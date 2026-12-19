@@ -238,6 +238,15 @@ export function detectModelProvider(env: NodeJS.ProcessEnv): {
   return { provider, apiKey, baseUrl, name };
 }
 
+function envTrim(env: NodeJS.ProcessEnv, name: string): string | null {
+  const value = env[name]?.trim();
+  return value ? value : null;
+}
+
+function stripTrailingSlash(url: string): string {
+  return url.replace(/\/+$/, "");
+}
+
 export function loadConfig(overrides: Partial<XeeraConfig> = {}): XeeraConfig {
   const nodeEnv = overrides.nodeEnv ?? process.env.NODE_ENV ?? "development";
   const dataDir = overrides.dataDir ?? resolveFromCwd(process.env.XEERA_DATA_DIR ?? "data");

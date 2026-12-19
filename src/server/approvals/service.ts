@@ -1,23 +1,80 @@
 import type {
   ApprovalFollowUpCandidate,
   ApprovalFollowUpOutcome,
+  ApprovalRoleChanges,
   ApprovalView,
   VaultioFollowUpEmailResult,
   VaultioInvitation,
   VaultioInvitationEmailResult,
+  VaultioRole,
 } from "../../shared/domain";
 import { z } from "zod";
 import type { XeeraConfig } from "../config";
-import { newId, nowIso } from "../crypto";
+import { hashJson, newId, nowIso } from "../crypto";
 import type { XeeraDb } from "../db";
 import { parseJson } from "../db";
 import { IntegrationError, IntegrationStore } from "../integrations/store";
 import { ToolExecutor } from "../agent/executor";
 import { approvalIdempotencyKey, PolicyError } from "../agent/policy";
+import { roleCreateInputSchema, roleUpdateInputSchema } from "../agent/registry";
 import { VaultioApiError } from "../vaultio/client";
 import { enqueueEvent } from "../worker/outbox";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const ROLE_CREATE_FIELDS = [
+  "title", "description", "required_skills", "location", "is_remote", "job_type",
+  "experience_level", "role_domain", "budget", "deadline", "benefits", "application_instructions",
+] as const;
+const ROLE_POST_INPUT_KEYS = new Set<string>(["kind", "operation", "conversation_id", ...ROLE_CREATE_FIELDS]);
+const ROLE_UPDATE_INPUT_KEYS = new Set<string>(["kind", "operation", "conversation_id", "role_id", "status", ...ROLE_CREATE_FIELDS]);
+
+function isRoleActionType(actionType: string): actionType is "role_post" | "role_update" {
+  return actionType === "role_post" || actionType === "role_update";
+}
+
+function zodIssueMessage(error: z.ZodError): string {
+  return error.issues.map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`).join("; ");
+}
+
+/**
+ * Verified role state must match every field of the approved mutation that the
+ * Vaultio role read exposes. Fields Vaultio does not return on roleDto
+ * (deadline, benefits, application_instructions) are not asserted here.
+ */
+function roleMatchesApprovedMutation(role: VaultioRole, mutation: Record<string, unknown>, isCreate: boolean): boolean {
+  if (!role.id) return false;
+  if ("title" in mutation && role.title !== mutation.title) return false;
+  if ("description" in mutation && role.description !== mutation.description) return false;
+  if ("required_skills" in mutation && hashJson(role.required_skills ?? []) !== hashJson(mutation.required_skills ?? [])) return false;
+  if ("status" in mutation && role.status !== mutation.status) return false;
+  if ("job_type" in mutation && (role.job_type ?? null) !== ((mutation.job_type ?? null) as string | null)) return false;
+  if ("experience_level" in mutation && (role.experience_level ?? null) !== ((mutation.experience_level ?? null) as string | null)) return false;
+  if ("is_remote" in mutation && role.is_remote !== mutation.is_remote) return false;
+  if ("location" in mutation) {
+    const expected = mutation.location === null || mutation.location === "" || mutation.location === undefined ? "Remote" : mutation.location;
+    if ((role.location ?? null) !== expected) return false;
+  }
+  if ("role_domain" in mutation) {
+    const expected = (mutation.role_domain ?? null) as string | null;
+    if (isCreate && !expected) {
+      // Vaultio classifies by rules when the domain is omitted or empty.
+      if (!role.role_domain) return false;
+    } else if ((role.role_domain ?? null) !== expected) {
+      return false;
+    }
+  }
+  if ("budget" in mutation) {
+    if (role.budget === null || role.budget === undefined) return false;
+    if (Number(role.budget) !== Number(mutation.budget)) return false;
+  }
+  if (isCreate) {
+    if (!("location" in mutation) && role.location !== "Remote") return false;
+    if (!("is_remote" in mutation) && role.is_remote !== true) return false;
+    if (role.status !== "open") return false;
+  }
+  return true;
+}
 
 export const CONSENT_TEXT =
   "The candidate has been informed about this assessment invitation and consents to receiving it by email. Confirming records this attestation in the audit ledger.";
@@ -183,6 +240,232 @@ export class ApprovalService {
     return (await this.get(organizationId, id))!;
   }
 
+  /**
+   * Prepares a human-approved role posting or update. Nothing is written to
+   * Vaultio here: the exact normalised mutation is stored with its hash and
+   * only executed after a recruiter approves this specific approval.
+   */
+  async prepareRoleApproval(
+    organizationId: string,
+    userId: string,
+    input: Record<string, unknown>,
+  ): Promise<ApprovalView> {
+    const rawKind = input.kind ?? input.operation;
+    const actionType: "role_post" | "role_update" | null =
+      rawKind === "role_post" || rawKind === "create"
+        ? "role_post"
+        : rawKind === "role_update" || rawKind === "update"
+          ? "role_update"
+          : null;
+    if (!actionType) {
+      throw new ApprovalError("validation_error", "kind must be role_post (create) or role_update.", 400);
+    }
+    const allowedKeys = actionType === "role_post" ? ROLE_POST_INPUT_KEYS : ROLE_UPDATE_INPUT_KEYS;
+    const body: Record<string, unknown> = {};
+    for (const key of Object.keys(input)) {
+      if (!allowedKeys.has(key)) {
+        throw new ApprovalError("validation_error", `Unknown field: ${key}`, 400);
+      }
+      if (key === "kind" || key === "operation" || key === "conversation_id") continue;
+      if (input[key] !== undefined) body[key] = input[key];
+    }
+
+    // Only keys carrying the separate roles:write scope can propose role writes.
+    const { client, scopes } = await this.integrations.clientFor(organizationId);
+    if (!scopes.includes("roles:write")) {
+      throw new ApprovalError(
+        "missing_scope",
+        "The connected Vaultio key does not include the optional roles:write scope. Reconnect with a key that grants it to post or update roles.",
+        409,
+      );
+    }
+
+    // Never post into a conversation owned by another organisation.
+    let conversationId: string | null = null;
+    if (typeof input.conversation_id === "string" && UUID_RE.test(input.conversation_id)) {
+      const conversation = await this.db.get<{ id: string }>(
+        `SELECT id FROM conversations WHERE id = ? AND organization_id = ? AND user_id = ?`,
+        input.conversation_id,
+        organizationId,
+        userId,
+      );
+      conversationId = conversation?.id ?? null;
+    }
+
+    let mutation: Record<string, unknown>;
+    let payloadHash: string;
+    let roleId: string | null = null;
+    let roleTitle: string;
+    let current: VaultioRole | null = null;
+    let proposedRole: Record<string, unknown>;
+    let changes: ApprovalRoleChanges | null = null;
+
+    if (actionType === "role_post") {
+      const parsed = roleCreateInputSchema.safeParse(body);
+      if (!parsed.success) {
+        throw new ApprovalError("validation_error", zodIssueMessage(parsed.error), 400);
+      }
+      mutation = parsed.data as Record<string, unknown>;
+      payloadHash = hashJson(mutation);
+      roleTitle = parsed.data.title;
+      proposedRole = mutation;
+    } else {
+      const parsed = roleUpdateInputSchema.safeParse(body);
+      if (!parsed.success) {
+        throw new ApprovalError("validation_error", zodIssueMessage(parsed.error), 400);
+      }
+      const { role_id, ...patch } = parsed.data;
+      mutation = parsed.data as Record<string, unknown>;
+      payloadHash = hashJson(mutation);
+      roleId = role_id;
+      proposedRole = patch as Record<string, unknown>;
+
+      const reader = new ToolExecutor(this.db, { organizationId, missionId: null, userId, scopes, client });
+      try {
+        current = await reader.run<VaultioRole>(
+          "vaultio.get_role",
+          { role_id: roleId },
+          { idempotencyKey: `role-approval-read:${newId()}`, input: { role_id: roleId } },
+        );
+      } catch (error) {
+        if (error instanceof VaultioApiError && error.status === 404) {
+          throw new ApprovalError("role_not_found", "That role was not found in the connected Vaultio organisation.", 404);
+        }
+        throw error;
+      }
+      roleTitle = typeof patch.title === "string" ? patch.title : current.title;
+      changes = this.roleChanges(current, patch);
+    }
+
+    const existing = await this.db.get<ApprovalRow>(
+      `SELECT * FROM approvals WHERE organization_id = ? AND action_type = ? AND status IN ('pending','approved','executed')
+         AND json_extract(action_payload, '$.payload_hash') = ?
+         AND COALESCE(json_extract(action_payload, '$.role_id'), '') = ?
+       ORDER BY created_at DESC LIMIT 1`,
+      organizationId,
+      actionType,
+      payloadHash,
+      roleId ?? "",
+    );
+    if (existing) return this.view(existing);
+
+    const id = newId();
+    const missionId = newId();
+    const timestamp = nowIso();
+    const payload = {
+      kind: actionType,
+      payload_hash: payloadHash,
+      ...(roleId ? { role_id: roleId } : {}),
+      role_title: roleTitle,
+      role: proposedRole,
+      ...(changes ? { changes } : {}),
+      consent_required: false,
+      consent_note:
+        actionType === "role_post"
+          ? "Posting a role does not contact candidates. A human must approve this exact role payload."
+          : "Updating a role does not contact candidates. A human must approve this exact role change.",
+    };
+    const objective = actionType === "role_post" ? `Post role: ${roleTitle}` : `Update role: ${roleTitle}`;
+    const cardSummary = changes && Object.keys(changes).length
+      ? this.describeRoleChanges(changes)
+      : "updated role details";
+
+    await this.db.transaction(async () => {
+      await this.db.run(
+        `INSERT INTO missions (id, organization_id, requested_by, conversation_id, mission_type, objective, status,
+           external_role_id, role_title, input, progress, checkpoint, started_at, finished_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'role_management', ?, 'completed', ?, ?, ?, ?, '{}', ?, ?, ?, ?)`,
+        missionId,
+        organizationId,
+        userId,
+        conversationId,
+        objective,
+        roleId,
+        roleTitle,
+        JSON.stringify({ operation: actionType === "role_post" ? "create" : "update", role_id: roleId }),
+        JSON.stringify({ stage: "completed", message: "Awaiting human approval of the exact role change" }),
+        timestamp,
+        timestamp,
+        timestamp,
+        timestamp,
+      );
+      await this.db.run(
+        `INSERT INTO approvals (id, organization_id, mission_id, requested_from, action_type, action_payload, status, execution_status, idempotency_key, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', 'not_started', ?, ?, ?)`,
+        id,
+        organizationId,
+        missionId,
+        userId,
+        actionType,
+        JSON.stringify(payload),
+        approvalIdempotencyKey(id),
+        timestamp,
+        timestamp,
+      );
+      await this.ledger(organizationId, missionId, "user", userId, "approval.requested", "approval", id, "pending", {
+        kind: actionType,
+        role_id: roleId,
+        role_title: roleTitle,
+        payload_hash: payloadHash,
+      });
+      if (conversationId) {
+        await this.postMessage(
+          conversationId,
+          actionType === "role_post"
+            ? `I prepared a new role posting for **${roleTitle}**. Review the exact details and approve when you're ready - Vaultio will only post it after you approve, and I'll verify the saved role afterwards.`
+            : `I prepared an update to **${roleTitle}** (${cardSummary}). Review the exact change and approve when you're ready - Vaultio will only update the role after you approve, and I'll verify the change afterwards.`,
+          { mission_id: missionId, actions: [{ label: "Review approval", kind: "open_approvals" }] },
+          `approval:${id}:requested`,
+        );
+      }
+    });
+    return (await this.get(organizationId, id))!;
+  }
+
+  private roleChanges(current: VaultioRole, patch: Record<string, unknown>): ApprovalRoleChanges {
+    const changes: ApprovalRoleChanges = {};
+    const has = (key: string) => Object.prototype.hasOwnProperty.call(patch, key);
+    for (const key of ["title", "description", "required_skills", "location", "is_remote", "job_type", "experience_level", "role_domain", "budget", "status"]) {
+      if (!has(key)) continue;
+      const from = (current as any)[key] ?? null;
+      let to = (patch as any)[key] ?? null;
+      let differs: boolean;
+      if (key === "required_skills") {
+        differs = hashJson(current.required_skills ?? []) !== hashJson(to ?? []);
+      } else if (key === "budget") {
+        differs = current.budget === null || current.budget === undefined || Number(current.budget) !== Number(to);
+      } else if (key === "location") {
+        if (to === null || to === "") to = "Remote";
+        differs = (current.location ?? null) !== to;
+      } else {
+        differs = from !== to;
+      }
+      if (differs) changes[key] = { from, to };
+    }
+    // Vaultio's role read does not return these fields, so the previous value
+    // is unknown; show them as additions the approver is accepting.
+    for (const key of ["deadline", "benefits", "application_instructions"]) {
+      if (!has(key)) continue;
+      changes[key] = { from: null, to: (patch as any)[key] ?? null, previous_known: false };
+    }
+    return changes;
+  }
+
+  private describeRoleChanges(changes: ApprovalRoleChanges): string {
+    const show = (value: unknown) => {
+      if (value === null || value === undefined) return "none";
+      if (Array.isArray(value)) return value.length ? value.join(", ") : "none";
+      const text = String(value);
+      return text.length > 80 ? `${text.slice(0, 77)}...` : text;
+    };
+    return Object.entries(changes)
+      .slice(0, 8)
+      .map(([field, change]) => change.previous_known === false
+        ? `${field.replace(/_/g, " ")} -> ${show(change.to)}`
+        : `${field.replace(/_/g, " ")}: ${show(change.from)} -> ${show(change.to)}`)
+      .join("; ");
+  }
+
   async list(organizationId: string, status?: string | null): Promise<ApprovalView[]> {
     const base = `SELECT a.*, COALESCE(req.display_name, req.email) AS requested_by_name, COALESCE(dec.display_name, dec.email) AS decided_by_name
       FROM approvals a
@@ -220,10 +503,25 @@ export class ApprovalService {
     }
     const payload = parseJson<Record<string, any>>(row.action_payload, {});
     const isFollowUp = row.action_type === "assessment_follow_up";
+    const isRole = isRoleActionType(row.action_type);
     const timestamp = nowIso();
 
     let consent: { confirmed: boolean; basis: string; confirmed_by: string; confirmed_at: string; text: string };
-    if (isFollowUp) {
+    if (isRole) {
+      // Role writes never involve candidate consent: approving records the
+      // recruiter's decision on the exact role posting/update shown to them.
+      const note = typeof input?.note === "string" ? input.note.trim() : "";
+      const basis = (note || (typeof input?.consent_basis === "string" ? input.consent_basis.trim() : "") || "Role change approved by a recruiter in Xeera").slice(0, 500);
+      consent = {
+        confirmed: true,
+        basis,
+        confirmed_by: userId,
+        confirmed_at: timestamp,
+        text: row.action_type === "role_post"
+          ? "This approves posting the exact role shown in Xeera. No candidate is contacted by this action."
+          : "This approves the exact role update shown in Xeera. No candidate is contacted by this action.",
+      };
+    } else if (isFollowUp) {
       // Follow-up reminders reuse the consent recorded with the original
       // invitation; the recruiter still explicitly approves this batch.
       const note = typeof input?.note === "string" ? input.note.trim().slice(0, 500) : "";
@@ -274,7 +572,12 @@ export class ApprovalService {
       await this.ledger(organizationId, row.mission_id, "user", userId, "approval.approved", "approval", id, "approved", {
         candidate_id: payload.candidate_id ?? null,
         candidate_ids: Array.isArray(payload.candidates) ? payload.candidates.map((c: any) => c.candidate_id) : undefined,
-        kind: isFollowUp ? "assessment_follow_up" : "assessment_invitation",
+        kind: isRole ? row.action_type : isFollowUp ? "assessment_follow_up" : "assessment_invitation",
+        ...(isRole ? {
+          role_id: payload.role_id ?? null,
+          role_title: payload.role_title ?? null,
+          payload_hash: payload.payload_hash ?? null,
+        } : {}),
         consent_basis: consent.basis,
         consent_confirmed: true,
       });
@@ -371,6 +674,10 @@ export class ApprovalService {
     if (["succeeded", "blocked", "failed"].includes(row.execution_status)) return;
     if (row.action_type === "assessment_follow_up") {
       await this.executeFollowUps(row);
+      return;
+    }
+    if (isRoleActionType(row.action_type)) {
+      await this.executeRoleChange(row);
       return;
     }
     await this.executeInvitation(row);
@@ -670,6 +977,203 @@ export class ApprovalService {
         return;
       }
       await this.failPermanent(row, "execution_error", error instanceof Error ? error.message : "The invitation action failed.", payload);
+    }
+  }
+
+  /**
+   * Creates or updates a role with the stored Idempotency-Key, independently
+   * GETs the role to verify it, and only then marks the approval executed.
+   */
+  private async executeRoleChange(row: ApprovalRow): Promise<void> {
+    const id = row.id;
+    const payload = parseJson<{
+      kind?: string;
+      payload_hash?: string;
+      role_id?: string;
+      role_title?: string;
+      role?: Record<string, unknown>;
+      changes?: ApprovalRoleChanges;
+    }>(row.action_payload, {});
+    const consent = parseJson<{ confirmed: boolean; basis: string }>(row.consent, { confirmed: false, basis: "" });
+    const isCreate = row.action_type === "role_post";
+    const mutation = payload.role && typeof payload.role === "object" && !Array.isArray(payload.role) ? payload.role : null;
+    const roleId = typeof payload.role_id === "string" ? payload.role_id : "";
+    const payloadHash = typeof payload.payload_hash === "string" ? payload.payload_hash : "";
+    const toolInput = isCreate
+      ? mutation
+      : mutation && UUID_RE.test(roleId)
+        ? { role_id: roleId, ...mutation }
+        : null;
+    if (payload.kind !== row.action_type || !mutation || !payloadHash || !toolInput || hashJson(toolInput) !== payloadHash) {
+      await this.failPermanent(row, "invalid_payload", "This role approval payload is incomplete or does not match its approved hash.", payload as any);
+      return;
+    }
+
+    await this.db.run(`UPDATE approvals SET execution_status = 'started', updated_at = ? WHERE id = ?`, nowIso(), id);
+
+    let clientBundle;
+    try {
+      clientBundle = await this.integrations.clientFor(row.organization_id);
+    } catch (error) {
+      if (error instanceof IntegrationError) {
+        await this.block(row, error.code, error.message, "Reconnect Vaultio, then retry execution from the approvals queue.");
+        return;
+      }
+      throw error;
+    }
+    const { client, scopes } = clientBundle;
+    if (!scopes.includes("roles:write")) {
+      await this.block(
+        row,
+        "missing_scope",
+        "The connected Vaultio key does not include the roles:write scope.",
+        "Reconnect with a key that grants roles:write, then retry execution.",
+      );
+      return;
+    }
+
+    const executor = new ToolExecutor(this.db, {
+      organizationId: row.organization_id,
+      missionId: row.mission_id,
+      userId: row.decided_by,
+      scopes,
+      client,
+      approval: {
+        approvalId: row.id,
+        consentConfirmed: consent.confirmed === true,
+        consentBasis: consent.basis ?? "",
+        candidateId: "",
+        roleId,
+        kind: isCreate ? "role_post" : "role_update",
+        payloadHash,
+      },
+    });
+
+    try {
+      const written = await executor.run<VaultioRole>(
+        isCreate ? "vaultio.create_role" : "vaultio.update_role",
+        toolInput,
+        {
+          idempotencyKey: row.idempotency_key ?? approvalIdempotencyKey(row.id),
+          input: toolInput,
+        },
+      );
+      const writtenRoleId = written?.id;
+      if (!writtenRoleId || (roleId && writtenRoleId !== roleId)) {
+        throw new VerificationError("Vaultio returned a role that did not match the approved action.");
+      }
+      const verified = await executor.run<VaultioRole>(
+        "vaultio.get_role",
+        { role_id: writtenRoleId },
+        {
+          idempotencyKey: `approval:${row.id}:verify:${writtenRoleId}`,
+          input: { role_id: writtenRoleId },
+        },
+      );
+      if (verified.id !== writtenRoleId || !roleMatchesApprovedMutation(verified, mutation, isCreate)) {
+        throw new VerificationError("Vaultio returned a role that did not match the approved action.");
+      }
+
+      const timestamp = nowIso();
+      const title = verified.title || (typeof mutation.title === "string" ? mutation.title : payload.role_title ?? "the role");
+      const changedFields = Object.keys(payload.changes ?? {});
+      const result = {
+        role_id: verified.id,
+        role_title: title,
+        operation: isCreate ? "created" as const : "updated" as const,
+        status: verified.status,
+        role_domain: verified.role_domain ?? null,
+        experience_level: verified.experience_level ?? null,
+        location: verified.location ?? null,
+        is_remote: verified.is_remote ?? null,
+        job_type: verified.job_type ?? null,
+        required_skills: verified.required_skills ?? [],
+        verified: true,
+        verified_at: timestamp,
+        ...(isCreate ? {} : { changes: changedFields }),
+      };
+      await this.db.transaction(async () => {
+        await this.db.run(
+          `UPDATE approvals SET status = 'executed', execution_status = 'succeeded', result = ?, last_error = NULL, updated_at = ? WHERE id = ?`,
+          JSON.stringify(result),
+          timestamp,
+          id,
+        );
+        await this.ledger(
+          row.organization_id,
+          row.mission_id,
+          "integration",
+          null,
+          isCreate ? "role.created_and_verified" : "role.updated_and_verified",
+          "role",
+          verified.id,
+          "succeeded",
+          {
+            approval_id: id,
+            role_id: verified.id,
+            role_title: title,
+            payload_hash: payloadHash,
+            verified: true,
+            status: verified.status,
+            ...(isCreate ? {} : { changes: changedFields }),
+          },
+        );
+        const mission = await this.db.get<{ conversation_id: string | null }>(`SELECT conversation_id FROM missions WHERE id = ?`, row.mission_id);
+        if (mission?.conversation_id) {
+          await this.postMessage(
+            mission.conversation_id,
+            isCreate
+              ? `Role posted - **${title}** is **${verified.status}** in Vaultio (role ${verified.id}). I verified the saved role matches what you approved.`
+              : `Role updated - **${title}** is **${verified.status}** in Vaultio (role ${verified.id}). I verified the saved role matches the change you approved.`,
+            {
+              mission_id: row.mission_id,
+              approval_id: id,
+              actions: [{ label: "View approval", kind: "open_approvals" }],
+            },
+            `approval:${id}:executed`,
+          );
+        }
+      });
+    } catch (error) {
+      if (error instanceof IntegrationError) {
+        await this.block(row, error.code, error.message, "Reconnect Vaultio, then retry execution.");
+        return;
+      }
+      if (error instanceof PolicyError) {
+        await this.failPermanent(row, error.code, error.message, payload as any);
+        return;
+      }
+      if (error instanceof VerificationError) {
+        // Safe to retry: the same Idempotency-Key returns the same role write
+        // and the verification read is repeated.
+        await this.retryLater(row, error.code, error.message);
+        throw error;
+      }
+      if (error instanceof VaultioApiError) {
+        if (error.status === 401) {
+          const integration = await this.integrations.row(row.organization_id);
+          if (integration) {
+            await this.integrations.markReauthorizationRequired(integration.id, "invalid_credentials", error.message);
+          }
+          await this.block(row, "reauthorization_required", "Vaultio rejected the connected key while saving the role.", "Reconnect Vaultio, then retry execution. The role change was not confirmed.");
+          return;
+        }
+        if (error.status === 403) {
+          await this.block(row, "missing_scope", error.message, "Reconnect with a key that grants roles:write, then retry execution.");
+          return;
+        }
+        if (error.status === 409) {
+          await this.failPermanent(row, error.code, error.message, payload as any);
+          return;
+        }
+        if (error.status === 0 || error.status === 408 || error.status === 429 || error.status >= 500) {
+          await this.retryLater(row, error.code, error.message);
+          throw error;
+        }
+        await this.failPermanent(row, error.code, error.message, payload as any);
+        return;
+      }
+      await this.failPermanent(row, "execution_error", error instanceof Error ? error.message : "The role action failed.", payload as any);
     }
   }
 
@@ -1049,9 +1553,12 @@ export class ApprovalService {
     const message = error instanceof Error ? error.message : "Vaultio did not respond.";
     const timestamp = nowIso();
     const followUp = row.action_type === "assessment_follow_up";
-    const detail = followUp
-      ? `Vaultio did not confirm the follow-up emails after several attempts. Some candidates may not have been reminded - retry to finish. ${message}`
-      : `Vaultio did not confirm the invitation after several attempts. The outcome is unverified - do not assume a link exists. ${message}`;
+    const role = isRoleActionType(row.action_type);
+    const detail = role
+      ? `Vaultio did not confirm the role change after several attempts. The outcome is unverified - check Vaultio before trying again. ${message}`
+      : followUp
+        ? `Vaultio did not confirm the follow-up emails after several attempts. Some candidates may not have been reminded - retry to finish. ${message}`
+        : `Vaultio did not confirm the invitation after several attempts. The outcome is unverified - do not assume a link exists. ${message}`;
     await this.db.run(
       `UPDATE approvals SET execution_status = 'failed', last_error = ?, updated_at = ? WHERE id = ?`,
       JSON.stringify({ code: "retry_exhausted", message: detail }),
@@ -1059,46 +1566,51 @@ export class ApprovalService {
       approvalId,
     );
     const payload = parseJson<Record<string, unknown>>(row.action_payload, {});
-    await this.ledger(row.organization_id, row.mission_id, "system", null, "invitation.execution_failed", "approval", approvalId, "failed", {
+    await this.ledger(row.organization_id, row.mission_id, "system", null, role ? "role.execution_failed" : "invitation.execution_failed", "approval", approvalId, "failed", {
       code: "retry_exhausted",
       candidate_id: payload.candidate_id ?? null,
+      ...(role ? { kind: payload.kind ?? row.action_type, role_id: payload.role_id ?? null, role_title: payload.role_title ?? null } : {}),
     });
   }
 
   private async retryLater(row: ApprovalRow, code: string, message: string): Promise<void> {
+    const role = isRoleActionType(row.action_type);
     await this.db.run(
       `UPDATE approvals SET execution_status = 'retrying', last_error = ?, updated_at = ? WHERE id = ?`,
       JSON.stringify({ code, message }),
       nowIso(),
       row.id,
     );
-    await this.ledger(row.organization_id, row.mission_id, "system", null, "invitation.execution_retrying", "approval", row.id, "retrying", {
+    await this.ledger(row.organization_id, row.mission_id, "system", null, role ? "role.execution_retrying" : "invitation.execution_retrying", "approval", row.id, "retrying", {
       code,
     });
   }
 
   private async block(row: ApprovalRow, code: string, message: string, recovery: string): Promise<void> {
+    const role = isRoleActionType(row.action_type);
     await this.db.run(
       `UPDATE approvals SET execution_status = 'blocked', last_error = ?, updated_at = ? WHERE id = ?`,
       JSON.stringify({ code, message, recovery }),
       nowIso(),
       row.id,
     );
-    await this.ledger(row.organization_id, row.mission_id, "system", null, "invitation.execution_blocked", "approval", row.id, "blocked", {
+    await this.ledger(row.organization_id, row.mission_id, "system", null, role ? "role.execution_blocked" : "invitation.execution_blocked", "approval", row.id, "blocked", {
       code,
     });
   }
 
   private async failPermanent(row: ApprovalRow, code: string, message: string, payload: Record<string, unknown>): Promise<void> {
+    const role = isRoleActionType(row.action_type);
     await this.db.run(
       `UPDATE approvals SET execution_status = 'failed', last_error = ?, updated_at = ? WHERE id = ?`,
       JSON.stringify({ code, message, recovery: `Vaultio reported: ${message}` }),
       nowIso(),
       row.id,
     );
-    await this.ledger(row.organization_id, row.mission_id, "system", null, "invitation.execution_failed", "approval", row.id, "failed", {
+    await this.ledger(row.organization_id, row.mission_id, "system", null, role ? "role.execution_failed" : "invitation.execution_failed", "approval", row.id, "failed", {
       code,
       candidate_id: payload.candidate_id ?? null,
+      ...(role ? { kind: payload.kind ?? row.action_type, role_id: payload.role_id ?? null, role_title: payload.role_title ?? null } : {}),
     });
   }
 

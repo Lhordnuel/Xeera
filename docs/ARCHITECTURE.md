@@ -47,7 +47,7 @@ surface.
 | --- | --- |
 | `IntegrationStore` | connect / verify / revoke Vaultio (company or talent keys), OAuth PKCE state + token exchange, encrypt/decrypt the API key |
 | `MissionService` | create, cancel, resume and run screening missions; checkpointed orchestration; report persistence |
-| `ApprovalService` | prepare, approve, reject, retry and execute consent-gated invitations; verify the external outcome |
+| `ApprovalService` | prepare, approve, reject, retry and execute consent-gated invitations, follow-ups and approval-gated role postings/updates; verify the external outcome |
 | `ChatService` | interpret recruiter and talent messages, create missions, run the talent flow, dedupe client message IDs, write assistant replies with inline cards |
 | `TalentService` | intake, verified report from Vaultio talent evidence, job sourcing, cited company research, pitch drafts/approval/export, computer snapshot |
 | `ActivityLog` | append-only activity feed ("Xeera's computer") for every meaningful action |
@@ -68,8 +68,9 @@ surface.
    (`company` ↔ organisation key, `talent` ↔ talent key) and it must carry every
    required scope for that type (company: `roles:read`, `applicants:read`,
    `candidates:read`, `evidence:read`; talent: `talent:profile:read`,
-   `talent:evidence:read`, `talent:jobs:read`). `assessment:invite` is optional
-   and only needed to prepare invitations.
+   `talent:evidence:read`, `talent:jobs:read`). `assessment:invite` and
+   `roles:write` are optional and only needed to prepare/execute invitations
+   (and follow-ups) and role postings/updates respectively.
 3. The key is encrypted with AES-256-GCM (`v1.<iv>.<tag>.<ciphertext>`, base64url).
    The integration row stores `credential_ref`, `account_type` and a
    fingerprint; ciphertext lives in `integration_secrets`. Neither the API nor
@@ -103,6 +104,10 @@ Zod input schema, required Vaultio scopes and risk class.
 | `vaultio.get_assessment_results` | `evidence:read` | read |
 | `vaultio.get_invitation` | `roles:read` | read |
 | `vaultio.create_invitation` | `assessment:invite` | **write** |
+| `vaultio.send_invitation_email` | `assessment:invite` | **write** |
+| `vaultio.send_follow_up` | `assessment:invite` | **write** |
+| `vaultio.create_role` | `roles:write` | **write** |
+| `vaultio.update_role` | `roles:write` | **write** |
 | `vaultio.talent_profile` | `talent:profile:read` | read |
 | `vaultio.talent_evidence` | `talent:evidence:read` | read |
 | `vaultio.talent_job_matches` | `talent:jobs:read` | read |
@@ -114,9 +119,12 @@ whether a call may proceed:
 - the connection must be usable (active, decryptable, not revoked or requiring
   reauthorization) and hold the required scope;
 - **read** tools run without approval;
-- **write** tools refuse to run without an approval context: an approval ID, a
-  candidate ID, a role ID, `consentConfirmed === true`, and a non-empty
-  `consentBasis`.
+- **write** tools refuse to run without an approval context: invitation tools
+  need an approval ID, a candidate ID, a role ID, `consentConfirmed === true`
+  and a non-empty `consentBasis`; follow-ups trust the original invitation's
+  recorded consent; role tools need the matching approval kind (`role_post` /
+  `role_update`) and `payloadHash` equal to `hashJson(parsed tool input)` so the
+  mutation is byte-for-byte what the human approved.
 
 `ToolExecutor` records every attempt in `tool_executions` under an idempotency
 key and appends `tool_call` / `tool_result` ledger entries (redacting the API
@@ -298,6 +306,40 @@ The chat message on success says the link was created and verified active, and
 explicitly says Vaultio has **not** sent or confirmed delivery and the recruiter
 should share it with the candidate.
 
+## Role posting and update flow
+
+Role management stays inside the same guardrails and requires only the optional
+`roles:write` scope:
+
+1. **Interpret.** Deterministic chat code recognises posting/updating intent
+   (checked before screening so a role description cannot trigger a screen) and
+   parses `Title:/Description:/Skills:/Location:/Remote:/Job type:/Experience:/
+   Domain:/Budget:/Deadline:/Benefits:/Instructions:/Status:` key-values plus
+   common inline phrasing. Updates resolve the target role from the connected
+   role list (`matchRoles`); ambiguous or missing details produce a question
+   instead of an action.
+2. **Prepare.** `POST /api/roles/approvals` (also called from chat) validates
+   the exact fields with the registry Zod schemas, requires `roles:write`, and
+   creates a pending `role_post` or `role_update` approval on a completed
+   `role_management` mission row. The payload stores the normalised mutation,
+   its `payload_hash`, and on updates a `changes` summary computed from a live
+   `GET /roles/:id`. Identical pending/approved/executed payloads (same role)
+   dedupe to the existing approval. Nothing is written to Vaultio yet.
+3. **Decide.** `POST /api/approvals/:id/approve` accepts `{}` or `{ note? }`
+   (no candidate consent is involved); the approval view shows the posted role
+   fields or the `from → to` change list before approval. Rejection never calls
+   Vaultio.
+4. **Execute.** The worker runs `vaultio.create_role` / `vaultio.update_role`
+   through `ToolExecutor` with policy re-checking the kind and payload hash and
+   Vaultio receiving `Idempotency-Key: xeera-approval-<approvalId>`, then
+   verifies the saved role with `vaultio.get_role`. Only a matching verified
+   read marks the approval executed, appends `role.created_and_verified` /
+   `role.updated_and_verified`, and posts the result in chat. Transient errors
+   retry with the same key; missing scope/revoked keys block until reconnect +
+   explicit retry; tampered payloads or permanent 4xx errors fail safely.
+   Roles are never screened/invited automatically, and no auto-reject/hire path
+   exists.
+
 ## Talent flow (`src/server/talent/`)
 
 Talent workspaces go through seven derived steps (`intake → connect → verify →
@@ -461,9 +503,16 @@ Settings**. The old dashboard/sidebar/ledger/mission screens were removed.
   research (claims, citations, unknowns, caveats, solution angle), pitch draft
   (edit, approve, request changes, copy, download, mailto), schedules, mission
   status, screening report (findings + prepare invitation), consent-gated
-  approval cards, and notices. The composer is voice-ready (browser speech
+  approval cards, and notices. The composer has a dictation mic (browser speech
   recognition where available, honest fallback otherwise). While a mission or
   approval execution is in flight the UI polls and updates the cards in place.
+- **Mobile (≤ 899px)**: the desktop topbar/sidebar/toolbar are replaced by a
+  floating header (conversations menu, Xeera avatar pill), a slide-in
+  conversations drawer, clean assistant/user bubbles on a soft gray canvas, a
+  pill composer (`+` quick actions, hold-or-tap mic dictation, send only while
+  typing), a scroll-to-latest button, and a bottom dock (Chat · Settings) plus
+  a round New chat button. Settings gets a circular back button. The desktop
+  layout is unchanged above 900px.
 - **Settings** (`components/SettingsView.tsx`): Vaultio connection (OAuth or key
   paste, verify, disconnect), schedules (create/pause/run/delete), account
   (display name, password change, workspace switch, sign out) and recent

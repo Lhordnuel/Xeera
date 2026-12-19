@@ -605,6 +605,10 @@ export interface FakeVaultioState {
   invitationsById: Map<string, VaultioInvitation>;
   invitationIdempotency: Map<string, { signature: string; invitationId: string }>;
   invitationPostCounts: Map<string, number>;
+  roleIdempotency: Map<string, { signature: string; roleId: string; status: number; response: any }>;
+  roleWriteCounts: Map<string, number>;
+  roleWrites: Array<{ route: string; idempotencyKey: string; body: any }>;
+  questionPoolTriggers: string[];
   candidateEmails: Record<string, string>;
   sentInvitationEmails: Array<{ invitationId: string; candidateId: string; roleId: string; idempotencyKey: string; recipientMasked: string; sentAt: string; messageId: string }>;
   sentFollowUps: Array<{ invitationId: string; candidateId: string; roleId: string; idempotencyKey: string; recipientMasked: string; sentAt: string; messageId: string }>;
@@ -641,6 +645,8 @@ const ROUTES: Array<{ key: string; method: string; pattern: RegExp; params: stri
   { key: "GET /roles", method: "GET", pattern: /^\/roles$/, params: [] },
   { key: "GET /roles/:id", method: "GET", pattern: /^\/roles\/([^/]+)$/, params: ["role_id"] },
   { key: "GET /roles/:id/applicants", method: "GET", pattern: /^\/roles\/([^/]+)\/applicants$/, params: ["role_id"] },
+  { key: "POST /roles", method: "POST", pattern: /^\/roles$/, params: [] },
+  { key: "PATCH /roles/:id", method: "PATCH", pattern: /^\/roles\/([^/]+)$/, params: ["role_id"] },
   { key: "GET /candidates/:id", method: "GET", pattern: /^\/candidates\/([^/]+)$/, params: ["candidate_id"] },
   { key: "GET /candidates/:id/evidence", method: "GET", pattern: /^\/candidates\/([^/]+)\/evidence$/, params: ["candidate_id"] },
   { key: "POST /assessment-invitations", method: "POST", pattern: /^\/assessment-invitations$/, params: [] },
@@ -676,6 +682,130 @@ function signatureOf(body: any): string {
   });
 }
 
+const FAKE_ROLE_DOMAINS = ["engineering", "design", "marketing", "sales", "product", "data", "operations", "finance", "hr", "customer_success", "general"];
+const FAKE_ROLE_STATUSES = ["open", "in_progress", "completed", "cancelled"];
+const FAKE_ROLE_JOB_TYPES = ["full_time", "part_time", "contract", "freelance"];
+const FAKE_ROLE_EXPERIENCE_LEVELS = ["entry", "junior", "mid", "senior", "any"];
+const FAKE_ROLE_WRITE_FIELDS = [
+  "title", "description", "budget", "deadline", "status", "job_type", "experience_level",
+  "required_skills", "location", "is_remote", "role_domain", "benefits", "application_instructions",
+];
+
+function sortedJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(sortedJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>).filter(([, v]) => v !== undefined).sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${sortedJson(v)}`).join(",")}}`;
+}
+
+function fakeStringList(value: unknown, field: string, maxItems: number, maxLength: number): { list?: string[]; error?: string } {
+  if (!Array.isArray(value)) return { error: `${field} must be an array of strings` };
+  if (value.length > maxItems) return { error: `${field} must contain at most ${maxItems} items` };
+  const seen = new Set<string>();
+  const list: string[] = [];
+  for (const raw of value) {
+    if (typeof raw !== "string") return { error: `${field} must be an array of strings` };
+    const item = raw.trim();
+    if (!item || item.length > maxLength) return { error: `${field} items must be between 1 and ${maxLength} characters` };
+    const key = item.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push(item);
+  }
+  return { list };
+}
+
+/** Mirrors the Vaultio validateRoleWriteBody contract closely enough for tests. */
+function validateFakeRoleBody(body: any, mode: "create" | "update"): { patch?: Record<string, unknown>; error?: string } {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return { error: "Request body must be a JSON object" };
+  for (const key of Object.keys(body)) {
+    if (!FAKE_ROLE_WRITE_FIELDS.includes(key)) return { error: `Unknown field: ${key}` };
+  }
+  const has = (key: string) => Object.prototype.hasOwnProperty.call(body, key);
+  const patch: Record<string, unknown> = {};
+  if (has("title")) {
+    if (typeof body.title !== "string") return { error: "title must be a string" };
+    const title = body.title.trim();
+    if (title.length < 3 || title.length > 200) return { error: "title must be between 3 and 200 characters" };
+    patch.title = title;
+  } else if (mode === "create") return { error: "title is required" };
+  if (has("description")) {
+    if (typeof body.description !== "string") return { error: "description must be a string" };
+    const description = body.description.trim();
+    if (description.length < 20 || description.length > 5000) return { error: "description must be between 20 and 5000 characters" };
+    patch.description = description;
+  } else if (mode === "create") return { error: "description is required" };
+  if (has("budget")) {
+    const budget = body.budget;
+    if (typeof budget !== "number" || !Number.isFinite(budget)) return { error: "budget must be a number" };
+    if (budget < 0 || budget > 1_000_000) return { error: "budget must be between 0 and 1000000" };
+    if (Math.abs(budget * 100 - Math.round(budget * 100)) > 1e-6) return { error: "budget must have at most 2 decimal places" };
+    patch.budget = Math.round(budget * 100) / 100;
+  } else if (mode === "create") patch.budget = 0;
+  if (has("deadline")) {
+    if (body.deadline === null || body.deadline === "") patch.deadline = null;
+    else if (typeof body.deadline !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(body.deadline) || Number.isNaN(Date.parse(`${body.deadline}T00:00:00Z`))) return { error: "deadline must be a YYYY-MM-DD date or null" };
+    else patch.deadline = body.deadline;
+  } else if (mode === "create") patch.deadline = null;
+  if (has("status")) {
+    if (typeof body.status !== "string" || !FAKE_ROLE_STATUSES.includes(body.status)) return { error: `status must be one of: ${FAKE_ROLE_STATUSES.join(", ")}` };
+    patch.status = body.status;
+  } else if (mode === "create") patch.status = "open";
+  if (has("job_type")) {
+    if (body.job_type === null || body.job_type === "") patch.job_type = null;
+    else if (typeof body.job_type !== "string" || !FAKE_ROLE_JOB_TYPES.includes(body.job_type)) return { error: `job_type must be one of: ${FAKE_ROLE_JOB_TYPES.join(", ")}` };
+    else patch.job_type = body.job_type;
+  } else if (mode === "create") patch.job_type = "contract";
+  if (has("experience_level")) {
+    if (body.experience_level === null || body.experience_level === "") patch.experience_level = null;
+    else if (typeof body.experience_level !== "string" || !FAKE_ROLE_EXPERIENCE_LEVELS.includes(body.experience_level)) return { error: `experience_level must be one of: ${FAKE_ROLE_EXPERIENCE_LEVELS.join(", ")}` };
+    else patch.experience_level = body.experience_level;
+  } else if (mode === "create") patch.experience_level = "mid";
+  if (has("required_skills")) {
+    const parsed = fakeStringList(body.required_skills, "required_skills", 30, 80);
+    if (parsed.error) return { error: parsed.error };
+    patch.required_skills = parsed.list;
+  } else if (mode === "create") patch.required_skills = [];
+  if (has("location")) {
+    if (body.location === null || body.location === "") patch.location = "Remote";
+    else if (typeof body.location !== "string" || body.location.trim().length > 120) return { error: "location must be a string of at most 120 characters" };
+    else patch.location = body.location.trim();
+  } else if (mode === "create") patch.location = "Remote";
+  if (has("is_remote")) {
+    if (typeof body.is_remote !== "boolean") return { error: "is_remote must be a boolean" };
+    patch.is_remote = body.is_remote;
+  } else if (mode === "create") patch.is_remote = true;
+  if (has("role_domain")) {
+    if (body.role_domain === null || body.role_domain === "") patch.role_domain = null;
+    else if (typeof body.role_domain !== "string" || !FAKE_ROLE_DOMAINS.includes(body.role_domain)) return { error: `role_domain must be one of: ${FAKE_ROLE_DOMAINS.join(", ")}` };
+    else patch.role_domain = body.role_domain;
+  }
+  if (has("benefits")) {
+    if (body.benefits === null) patch.benefits = [];
+    else {
+      const parsed = fakeStringList(body.benefits, "benefits", 20, 160);
+      if (parsed.error) return { error: parsed.error };
+      patch.benefits = parsed.list;
+    }
+  } else if (mode === "create") patch.benefits = [];
+  if (has("application_instructions")) {
+    if (body.application_instructions === null || body.application_instructions === undefined || body.application_instructions === "") patch.application_instructions = null;
+    else if (typeof body.application_instructions !== "string" || body.application_instructions.trim().length > 3000) return { error: "application_instructions must be a string of at most 3000 characters" };
+    else patch.application_instructions = body.application_instructions.trim();
+  } else if (mode === "create") patch.application_instructions = null;
+  if (mode === "update" && Object.keys(patch).length === 0) return { error: "Provide at least one role field to update" };
+  return { patch };
+}
+
+const ROLE_DTO_FIELDS = ["id", "title", "description", "required_skills", "status", "role_domain", "experience_level", "location", "is_remote", "job_type", "budget", "created_at", "updated_at"];
+
+function fakeRoleDto(role: any): VaultioRole {
+  const out: Record<string, unknown> = {};
+  for (const key of ROLE_DTO_FIELDS) out[key] = role[key] ?? null;
+  if (!Array.isArray(out.required_skills)) out.required_skills = [];
+  return out as unknown as VaultioRole;
+}
+
 export async function startFakeVaultio(options: {
   apiKey?: string | null;
   scopes?: string[];
@@ -691,7 +821,7 @@ export async function startFakeVaultio(options: {
   const state: FakeVaultioState = {
     organization: { ...FAKE_ORG },
     accountType,
-    scopes: options.scopes ?? (accountType === "talent" ? [...TALENT_SCOPES] : ["roles:read", "applicants:read", "candidates:read", "evidence:read", "assessment:invite"]),
+    scopes: options.scopes ?? (accountType === "talent" ? [...TALENT_SCOPES] : ["roles:read", "applicants:read", "candidates:read", "evidence:read", "assessment:invite", "roles:write"]),
     roles: fixtures.roles,
     applicantsByRole: fixtures.applicantsByRole,
     candidatesById: fixtures.candidatesById,
@@ -703,6 +833,10 @@ export async function startFakeVaultio(options: {
     invitationsById: new Map(),
     invitationIdempotency: new Map(),
     invitationPostCounts: new Map(),
+    roleIdempotency: new Map(),
+    roleWriteCounts: new Map(),
+    roleWrites: [],
+    questionPoolTriggers: [],
     candidateEmails: {},
     sentInvitationEmails: [],
     sentFollowUps: [],
@@ -960,6 +1094,67 @@ export async function startFakeVaultio(options: {
         return;
       }
 
+      if (route.key === "POST /roles" || route.key === "PATCH /roles/:id") {
+        const isCreate = route.key === "POST /roles";
+        if (!orgPrincipal.scopes.includes("roles:write")) {
+          send(res, 403, errorEnvelope(403, "insufficient_scope", "This key is missing the roles:write scope"));
+          return;
+        }
+        const idemKey = String(req.headers["idempotency-key"] ?? "");
+        if (!idemKey) {
+          send(res, 400, errorEnvelope(400, "idempotency_key_required", "Provide an Idempotency-Key header"));
+          return;
+        }
+        if (!isCreate && !state.roles.some((item) => item.id === params.role_id)) {
+          send(res, 404, errorEnvelope(404, "not_found", "Role not found"));
+          return;
+        }
+        const validated = validateFakeRoleBody(body, isCreate ? "create" : "update");
+        if (validated.error || !validated.patch) {
+          send(res, 400, errorEnvelope(400, "validation_error", validated.error ?? "Invalid role body"));
+          return;
+        }
+        const patch = validated.patch;
+        const signature = sortedJson(isCreate ? patch : { role_id: params.role_id.toLowerCase(), fields: patch });
+        const countKey = `${route.key}:${idemKey}`;
+        state.roleWriteCounts.set(countKey, (state.roleWriteCounts.get(countKey) ?? 0) + 1);
+        state.roleWrites.push({ route: route.key, idempotencyKey: idemKey, body });
+        const prior = state.roleIdempotency.get(idemKey);
+        if (prior) {
+          if (prior.signature !== signature) {
+            send(res, 409, errorEnvelope(409, "idempotency_key_reuse", "This Idempotency-Key was already used with a different request body"));
+            return;
+          }
+          send(res, prior.status, prior.response, { "Idempotent-Replayed": "true" });
+          return;
+        }
+        const now = new Date().toISOString();
+        let role: any;
+        let poolStarted = false;
+        if (isCreate) {
+          const createPatch: Record<string, unknown> = { ...patch };
+          if (!createPatch.role_domain) createPatch.role_domain = "general";
+          role = { id: randomUUID(), ...createPatch, created_at: now, updated_at: now };
+          state.roles.push(fakeRoleDto(role));
+          poolStarted = role.status === "open";
+        } else {
+          const index = state.roles.findIndex((item) => item.id === params.role_id);
+          const before = state.roles[index];
+          const updated = { ...before, ...patch, updated_at: now };
+          state.roles[index] = fakeRoleDto(updated);
+          role = updated;
+          const poolRelevant = (before.status !== "open" && role.status === "open")
+            || ["title", "description", "required_skills", "role_domain", "job_type", "experience_level"].some((key) => key in patch);
+          poolStarted = role.status === "open" && poolRelevant;
+        }
+        if (poolStarted) state.questionPoolTriggers.push(role.id as string);
+        const status = isCreate ? 201 : 200;
+        const response = { ...envelope(fakeRoleDto(role)), meta: { question_pool_started: poolStarted } };
+        state.roleIdempotency.set(idemKey, { signature, roleId: role.id as string, status, response });
+        send(res, status, response);
+        return;
+      }
+
       if (route.key === "GET /candidates/:id") {
         const found = state.candidatesById[params.candidate_id];
         if (!found) { send(res, 404, errorEnvelope(404, "not_found", "Candidate not found")); return; }
@@ -1108,7 +1303,7 @@ export async function startFakeVaultio(options: {
     name?: string | null;
   }): FakeOAuthCode {
     const accountTypeForCode = input.accountType ?? state.accountType;
-    const scopes = input.scopes ?? (accountTypeForCode === "talent" ? [...TALENT_SCOPES] : ["roles:read", "applicants:read", "candidates:read", "evidence:read", "assessment:invite"]);
+    const scopes = input.scopes ?? (accountTypeForCode === "talent" ? [...TALENT_SCOPES] : ["roles:read", "applicants:read", "candidates:read", "evidence:read", "assessment:invite", "roles:write"]);
     const accessToken = "vltio_live_" + randomUUID().replace(/-/g, "") + randomUUID().replace(/-/g, "").slice(0, 16);
     state.acceptedKeys.set(accessToken, { accountType: accountTypeForCode, scopes });
     const code = randomUUID().replace(/-/g, "");

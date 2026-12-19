@@ -54,6 +54,11 @@ snapshots, its own workflow state, approvals and audit trail locally (SQLite).
    says so and points back to Vaultio sign-in. Resetting a password revokes
    every existing session. Expired or revoked sessions anywhere in the app
    return to sign-in with a clear notice.
+   On phones the chat switches to an app-style layout: a floating Xeera header
+   (conversations menu, Xeera pill, call button), a slide-in conversations
+   drawer, clean readable bubbles on a soft canvas, a pill composer with
+   **Hold to speak, tap to type** dictation, a quick-actions `+` menu and a
+   bottom dock (Chat · Call · Settings) with a round New chat button.
 2. **Chat + Settings only** — a Vaultio-branded, mobile-first chat assistant with
    inline cards for everything (intake, connect, verified report, jobs, company
    research, pitch drafts, schedules, mission status, screening reports and
