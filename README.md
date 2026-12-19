@@ -30,8 +30,9 @@ snapshots, its own workflow state, approvals and audit trail locally (SQLite).
 ## What works end-to-end
 
 1. **Landing page + chat-first onboarding (no signup form)** - logged-out
-   visitors meet Xeera on a Vaultio-branded landing page starring her animated
-   face (blinking, glancing, mood states) and a live "Message Xeera…" prompt;
+   visitors meet Xeera on a calm, minimal Vaultio-branded landing page: one
+   promise, a live "Tell Xeera what you need…" prompt with her animated face,
+   a three-step preview, the two audiences and the evidence labels;
    any prompt or CTA opens the discovery chat with Xeera (Fireworks-powered
    conversation, with DeepSeek as a fallback; no Vaultio data, tools or side
    effects). Xeera's face is the avatar across the landing, discovery chat and
@@ -179,7 +180,7 @@ from the Worker's static assets (`dist/`), and Supabase Postgres as the database
   (optional LLM gateway — see below), `DEEPSEEK_API_KEY` (optional fallback
   model when Nexus fails), `RESEND_API_KEY` (password-reset emails;
   sender is `XEERA_EMAIL_FROM`, set in `wrangler.jsonc` to
-  `Xeera <hello@xeer.vaultio.tech>` on the verified Xeera sending domain)
+  `Xeera <hello@xeera.vaultio.tech>` on the verified Xeera sending domain)
   and optionally `DATABASE_URL` (fallback if
   not using Hyperdrive), search-provider keys (`TAVILY_API_KEY` /
   `BRAVE_API_KEY` / `SERPER_API_KEY` / `FIRECRAWL_API_KEY` / `MONID_API_KEY`)
