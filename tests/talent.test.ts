@@ -745,8 +745,69 @@ describe("talent flow through chat", () => {
       body: { content: "find jobs across the net" },
     });
     const typedWebMessage = typedWeb.body.data.messages.at(-1);
-    expect(typedWebMessage.content).toMatch(/job boards and the wider web/);
+    expect(typedWebMessage.content).toMatch(/all job boards and the wider web/);
     expect(typedWebMessage.metadata.cards.find((card: any) => card.type === "jobs").run.scope).toBe("web");
+
+    // A bare source phrase after other messages still goes straight to scanning.
+    const bareScope = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "across all job boards, pick my top 3 fit" },
+    });
+    const bareScopeMessage = bareScope.body.data.messages.at(-1);
+    expect(bareScopeMessage.content).toMatch(/all job boards and the wider web/);
+    expect(bareScopeMessage.content).not.toMatch(/where do you want the jobs from/i);
+    expect(bareScopeMessage.metadata.cards.find((card: any) => card.type === "jobs").run.scope).toBe("web");
+
+    const bareVaultio = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "vaultio jobs" },
+    });
+    expect(bareVaultio.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs").run.scope).toBe("vaultio");
+
+    // Clicking the source prompt's "Across the net" chip (client payload with
+    // job_scope) scans the web and shows the actual choice — no repeat prompt.
+    const askedAgain = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "Find jobs", action: "source_jobs" },
+    });
+    expect(askedAgain.body.data.messages.at(-1).metadata.job_scope_prompt).toBe(true);
+    const chipWeb = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "Find jobs across the net", action: "source_jobs", job_scope: "web" },
+    });
+    const chipWebMessage = chipWeb.body.data.messages.at(-1);
+    expect(chipWebMessage.content).not.toMatch(/where do you want the jobs from/i);
+    expect(chipWebMessage.metadata.cards.find((card: any) => card.type === "jobs").run.scope).toBe("web");
+
+    // The user's exact typing style ("across th next") must scan across all
+    // boards immediately after the source prompt, not ask the source again.
+    const askedForTypo = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "Find jobs", action: "source_jobs" },
+    });
+    expect(askedForTypo.body.data.messages.at(-1).metadata.job_scope_prompt).toBe(true);
+    const typoReply = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "across th next" },
+    });
+    const typoMessage = typoReply.body.data.messages.at(-1);
+    expect(typoMessage.content).not.toMatch(/where do you want the jobs from/i);
+    expect(typoMessage.metadata.cards.find((card: any) => card.type === "jobs").run.scope).toBe("web");
+
+    const typedTypo = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "find across th next, pick the top 3 fit for me" },
+    });
+    const typedTypoMessage = typedTypo.body.data.messages.at(-1);
+    expect(typedTypoMessage.content).not.toMatch(/where do you want the jobs from/i);
+    expect(typedTypoMessage.metadata.cards.find((card: any) => card.type === "jobs").run.scope).toBe("web");
 
     // Direct API: scope must be "vaultio" or "web"; default is "vaultio".
     const bad = await env.json("/api/talent/jobs/source", { method: "POST", cookie: maya, body: { scope: "everything" } });

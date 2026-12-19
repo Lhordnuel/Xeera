@@ -842,6 +842,8 @@ export interface SourcedJob {
   job_type: string | null;
   required_skills: string[];
   match_score: number | null;
+  /** Transparent fit score for the candidate's search brief, set when shortlisted. */
+  fit_score?: number;
   match_reasons: string[];
   confidence: "vaultio_recommended" | "vaultio_cache_keyword_ranked" | "web_result_unverified";
   /** How the listing text was obtained: Vaultio record, search snippet, or a fetched page. */

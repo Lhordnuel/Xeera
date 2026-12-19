@@ -54,7 +54,7 @@ const WORKING_FALLBACKS = ["Thinking it through", "Working on it", "On it"];
 /** Contextual status text while Xeera is actually doing something. */
 function workingLabelFor(text: string): string | null {
   if (/\bvaultio\s+jobs?\b|\bcheck\s+vaultio\b/i.test(text)) return "Scanning your Vaultio jobs";
-  if (/\b(across the (?:net|web)|job boards?|scan across)\b/i.test(text)) return "Scanning job boards and the web";
+  if (/\b(across the (?:net|web|next)|across all|all (?:the )?(?:job )?boards?|job boards?|scan across)\b/i.test(text)) return "Scanning all job boards and the web";
   if (/\b(find|source|scan|search|look for|show|get|more|refresh)\b[^.!?]{0,30}\b(jobs?|roles?|openings?|positions?|vacanc(?:y|ies)|matches)\b|\bjob matches\b/i.test(text)) return "Finding roles that fit";
   if (/\b(research|company report|deep dive|investigate|look into|background check)\b/i.test(text)) return "Researching the company";
   if (/\b(draft|write|create|prepare|make|update|redo)\b[^.!?]{0,30}\b(pitch|cover letter|application|intro|email)\b|\bpitch draft\b/i.test(text)) return "Drafting your pitch";
@@ -471,13 +471,19 @@ export function ChatView({
       case "research_job":
         if (action.job_id) void send({ content: action.label, action: "research_job", job_id: action.job_id });
         break;
-      case "source_jobs":
+      case "source_jobs": {
+        const label = action.job_scope === "web"
+          ? "Find jobs across the net"
+          : action.job_scope === "vaultio"
+            ? "Find jobs in Vaultio"
+            : action.label || "Find jobs";
         void send({
-          content: action.label || "Find jobs",
+          content: label,
           action: "source_jobs",
           ...(action.job_scope ? { job_scope: action.job_scope } : {}),
         });
         break;
+      }
       case "refresh_evidence":
         void send({ content: "Refresh my report", action: "refresh_evidence" });
         break;

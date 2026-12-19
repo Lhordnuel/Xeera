@@ -76,9 +76,9 @@ snapshots, its own workflow state, approvals and audit trail locally (SQLite).
    listings only) or **across the net** (public job boards — Wellfound, YC Work
    at a Startup, Jobberman, Greenhouse, Lever, Ashby and more as fallback — via
    the configured search provider: Firecrawl / Tavily / Brave / Serper). It
-   never mixes the two or scans before the choice, and hand-picks a short list
-   of up to five roles from the chosen source with visible reasons instead of
-   dumping every hit. Company research runs separate queries
+   never mixes the two or scans before the choice. Across the net scans every
+   board and picks your **top 3 fits** (Vaultio jobs keeps up to 5 matches), with
+   visible reasons and fit scores instead of dumping every hit. Company research runs separate queries
    for the company overview, role, employee reviews (Glassdoor/Indeed/
    AmbitionBox), customer reviews (Trustpilot/G2/Capterra), LinkedIn, X/Reddit
    and news, balances page fetches across those categories, and quotes only

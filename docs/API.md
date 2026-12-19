@@ -181,9 +181,13 @@ Chat behaviour (talent, `talent` workspaces) — `mission` is always `null`:
   first replies with a source question and two `source_jobs` chips — `Vaultio
   jobs` (`job_scope: "vaultio"`) or `Across the net` (`job_scope: "web"`). No
   Vaultio or web scan runs until the candidate chooses (via `job_scope` on the
-  message, a chip, or a typed reply like “across the net”), and only the chosen
-  source is read; the reply attaches a `jobs` card scoped to that choice and
-  offers the other source when nothing came back. A job chip /
+  message, a chip, or a typed reply like “across the net” or “across all job
+  boards”). Any bare source phrase goes straight to scanning even without a
+  pending question. Only the chosen source is read: across the net scans all
+  configured job boards and returns the **top 3 fits** with fit scores; Vaultio
+  jobs curates up to 5 from the candidate’s matches and cached listings. The
+  reply attaches a `jobs` card scoped to that choice and offers the other source
+  when nothing came back. A job chip /
   `action: "research_job"` + `job_id` builds cited research
   (`company_research` card); `draft`/`pitch` creates a pitch draft (`pitch`
   card); `approve` approves the latest draft; `changes: …` requests changes;
@@ -201,7 +205,7 @@ Chat behaviour (talent, `talent` workspaces) — `mission` is always `null`:
 | `GET /api/talent/report` | Latest verified report snapshot or `null`. |
 | `POST /api/talent/report` | Reads `/talent/profile` + `/talent/evidence` via the typed tool executor and stores a new verified report. |
 | `GET /api/talent/jobs` | Latest job-sourcing run (`jobs[]` is the curated shortlist of up to 5, each with `source`, optional `board`, `match_reasons`, `confidence`, `caveat`, `url`, …) or `null`. |
-| `POST /api/talent/jobs/source` | Optional body `{ scope?: "vaultio" \| "web" }` (default `"vaultio"`; invalid values return `400 validation_error`). With `"vaultio"` only Vaultio recommendations and cached external listings are read. With `"web"` only job boards are scanned via the configured search provider (`site:` queries for Wellfound, YC Work at a Startup, Jobberman, Greenhouse, Lever, Ashby, plus a generic web fallback only when boards return nothing); no Vaultio call is made. Either way results are shortlisted to at most 5 candidates (max 2 per company, deduped, board listings labelled `board`/`source_label`) as `web_result_unverified`, and the returned run records `scope`. 200. |
+| `POST /api/talent/jobs/source` | Optional body `{ scope?: "vaultio" \| "web" }` (default `"vaultio"`; invalid values return `400 validation_error`). With `"vaultio"` only Vaultio recommendations and cached external listings are read. With `"web"` only job boards are scanned via the configured search provider (`site:` queries for Wellfound, YC Work at a Startup, Jobberman, Greenhouse, Lever, Ashby, plus a generic web fallback only when boards return nothing); no Vaultio call is made. Either way results are shortlisted with fit scores and reasons: across the net returns the top 3 fits from all boards (or the generic web fallback only when boards return nothing), while `"vaultio"` keeps up to 5 (max 2 per company, deduped, board listings labelled `board`/`source_label`) as `web_result_unverified`, and the returned run records `scope`. 200. |
 | `GET /api/talent/jobs/:id` | One sourced job (refreshed with fetched listing text after research). |
 | `GET /api/talent/research` / `GET /api/talent/research/:id` | Stored company research reports. |
 | `POST /api/talent/research` | Body `{ sourced_job_id }` (or `job_id`). Fetches the listing page for web leads, runs the configured search provider with separate overview/role/employee-review/customer-review/LinkedIn/X-Reddit/news queries, fetches up to eight pages balanced across categories (direct fetch, then optional Firecrawl/Monid fallbacks) and builds a cited report + solution angle. Fetched review and social pages get their own quoted sections; when none were fetched the report lists that as an unknown and makes no rating or sentiment claim. When enrichment providers are configured (Sprout Data, Hunter, Monid.ai), the report also carries `enrichment`: `{ company (firmographics + sources), contacts[] (suggested public contacts with email status/confidence + caveat), decision_makers[] (up to 3 public contacts whose roles suggest hiring authority), providers_configured, providers_used, notices, disclosure }`. Suggested contacts and decision-makers are never consent and are never contacted automatically. 201. |

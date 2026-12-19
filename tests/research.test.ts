@@ -471,8 +471,10 @@ describe("cited company research with a configured web provider", () => {
     expect(run.web_count).toBe(9); // 10 results minus the non-board example.com URL
     expect(run.web_message).toMatch(/Checked 6 job boards via tavily/i);
     expect(run.web_message).toMatch(/Wellfound/i);
-    expect(run.jobs).toHaveLength(5); // curated cap
-    expect(run.notes.join(" ")).toMatch(/Shortlisted 5 of 9 candidate listing\(s\)/);
+    expect(run.jobs).toHaveLength(3); // across the net surfaces the top 3 fits
+    expect(run.notes.join(" ")).toMatch(/Shortlisted the top 3 of 9 candidate listing\(s\)/);
+    expect(run.jobs.every((job: any) => typeof job.fit_score === "number")).toBe(true);
+    expect(run.jobs.map((job: any) => job.fit_score)).toEqual([...run.jobs.map((job: any) => job.fit_score)].sort((a, b) => b - a));
 
     const boardJobs = run.jobs.filter((job: any) => job.source === "web_search");
     expect(boardJobs.length).toBeGreaterThan(0);
@@ -495,7 +497,8 @@ describe("cited company research with a configured web provider", () => {
     expect([...companyCounts.values()].every((count) => count <= 2)).toBe(true);
 
     const jobsMessage = jobsResponse.body.data.messages.at(-1).content;
-    expect(jobsMessage).toMatch(/hand-picked \*\*5\*\*/);
+    expect(jobsMessage).toMatch(/\*\*top 3\*\* fits/i);
+    expect(jobsMessage).toMatch(/all job boards and the wider web/i);
     expect(jobsMessage).toMatch(/Job boards & web \(unverified leads\): 9/);
   });
 

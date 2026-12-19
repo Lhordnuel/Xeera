@@ -398,6 +398,7 @@ export class TalentService {
       seenUrls.add(urlKey ?? titleKey);
       seenTitles.add(titleKey);
       if (companyKey) companyCounts.set(companyKey, (companyCounts.get(companyKey) ?? 0) + 1);
+      job.fit_score = Math.round(score);
       const reasons = [...job.match_reasons];
       if (!reasons.length) reasons.push(`Fit score ${Math.round(score)} for this search brief`);
       job.match_reasons = reasons.slice(0, 4);
@@ -608,7 +609,9 @@ export class TalentService {
       }
     }
 
-    const shortlist = this.curateJobs(jobs, terms);
+    // Across the net always surfaces the top 3 fits from all boards; Vaultio
+    // keeps up to 5 matches from the candidate's own account.
+    const shortlist = this.curateJobs(jobs, terms, scope === "web" ? 3 : 5);
     const runId = newId();
     const meta: RunMeta = {
       scope,
@@ -623,7 +626,7 @@ export class TalentService {
     const notes = [
       ...(matches?.external_jobs_note ? [matches.external_jobs_note] : []),
       ...(webMessage ? [webMessage] : []),
-      `Shortlisted ${shortlist.length} of ${jobs.length} candidate listing(s) so the list stays focused.`,
+      `Shortlisted the top ${shortlist.length} of ${jobs.length} candidate listing(s) so the list stays focused.`,
       scope === "vaultio"
         ? "Sourced from your Vaultio job matches and cached external listings only."
         : "Sourced from job boards and the wider web only — listings are unverified leads.",

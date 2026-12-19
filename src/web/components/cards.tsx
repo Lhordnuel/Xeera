@@ -293,7 +293,7 @@ function jobSourceClass(source: string): string {
 export function JobsCardView({ card, actions }: { card: JobsCard; actions: CardActions }) {
   const run: JobSourcingRun = card.run;
   const metaParts = [
-    `${run.jobs.length} hand-picked`,
+    run.scope === "web" ? `Top ${run.jobs.length} fit` : `${run.jobs.length} hand-picked`,
     run.scope === "vaultio" ? "Vaultio only" : null,
     run.scope === "web" ? "Across the net" : null,
     run.scope === "vaultio" || run.scope === "all" ? `${run.vaultio_match_count} Vaultio · ${run.vaultio_external_count} cached` : null,
@@ -319,7 +319,10 @@ export function JobsCardView({ card, actions }: { card: JobsCard; actions: CardA
                 <div className="job-title">{job.title}</div>
                 <div className="muted small">{[job.company, job.location, job.salary, job.job_type].filter(Boolean).join(" · ") || job.source_label}</div>
               </div>
-              <span className={`pill ${jobSourceClass(job.source)}`}>{jobBoardLabel(job)}</span>
+              <div className="job-badges">
+                {typeof job.fit_score === "number" ? <span className="pill pill-neutral">Fit {job.fit_score}</span> : null}
+                <span className={`pill ${jobSourceClass(job.source)}`}>{jobBoardLabel(job)}</span>
+              </div>
             </div>
             {job.match_reasons.length ? <p className="small muted">Why it made the cut: {job.match_reasons.slice(0, 3).join(" · ")}</p> : null}
             {job.snippet ? <p className="small job-snippet">{job.snippet}</p> : null}

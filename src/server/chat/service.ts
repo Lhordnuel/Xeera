@@ -139,7 +139,7 @@ const SCHEDULE_RE = /\b(schedule|schedules|remind me|every day|every morning|eve
 const NEXTISH_RE = /^(ok(ay)?|next|continue|go ahead|yes|sure|sounds good|do it|please do|ready|yep|yup)[\s!.]*$/i;
 
 /** Which source the candidate chose for job sourcing: their Vaultio account or across the net. */
-const WEB_SCOPE_RE = /\b(?:across\s+the\s+(?:net|web)|the\s+(?:net|web)|internet|job\s+boards?|boards?|online|anywhere|everywhere|external|open\s+web|wider\s+web|whole\s+web)\b/i;
+const WEB_SCOPE_RE = /\b(?:across\s+(?:the\s+|th\s+)?(?:net|web|next|internet|all(?:\s+(?:job\s+boards?|boards?|jobs?|roles?|sites?|openings?|positions?))?|every(?:thing|\s+(?:job\s+)?boards?|\s+site)?)|the\s+(?:net|web)|internet|all\s+(?:the\s+)?(?:job\s+boards?|boards?|sites?|jobs?|openings?|positions?)|every\s+(?:job\s+)?board|any\s+(?:job\s+)?boards?|everywhere|anywhere|job\s+boards?|boards?|online|external|open\s+web|wider\s+web|whole\s+web)\b/i;
 const VAULTIO_SCOPE_RE = /\bvaultio\b/i;
 export function parseJobScope(content: string): JobScope | null {
   const text = content.trim();
@@ -154,6 +154,18 @@ export function parseJobScope(content: string): JobScope | null {
     return null;
   }
   return null;
+}
+
+// A whole message that picks a source ("across the net", "all job boards",
+// "vaultio jobs", "find across all, top 3") must act immediately even if the
+// source question was already answered or scrolled away — never loop back into
+// another "which source?" prompt.
+const SCOPE_START_RE = /^(?:(?:please|ok(?:ay)?|yes|sure|go\s+ahead(?:\s+and)?|do\s+it|run\s+it|alright)[,\s]+)*(?:(?:can\s+you|could\s+you|would\s+you|will\s+you)\s+)?(?:(?:find|search|scan|source|look(?:\s+for)?|show|get|pull|pick|do)\s+)?(?:(?:me|us)\s+)?(?:(?:some|a\s+few|the\s+top|top\s+\d+|all|new)\s+)*(?:jobs?\s+|roles?\s+|openings?\s+|positions?\s+|vacanc(?:y|ies)\s+)?(?:across\b|all\s+(?:the\s+)?(?:job\s+)?boards?\b|all\s+sites?\b|every\s+(?:job\s+)?board\b|everywhere\b|anywhere\b|online\b|open\s+web\b|wider\s+web\b|whole\s+web\b|internet\b|external\b|job\s+boards?\b|boards?\b|my\s+vaultio\b|vaultio\b|(?:from|in|on)\s+vaultio\b)/i;
+export function parseJobScopeReply(content: string): JobScope | null {
+  const text = content.trim();
+  if (!text || text.includes("?")) return null;
+  if (!SCOPE_START_RE.test(text)) return null;
+  return parseJobScope(text);
 }
 const GREETING_RE = /^(?:hi|hey|hello|yo|sup|good (?:morning|afternoon|evening)|how are you|how'?s it going|what'?s up)\b/i;
 // Whole-message greeting/small talk. Unlike GREETING_RE this never matches a
@@ -1224,6 +1236,15 @@ export class ChatService {
         await this.talentSourceJobs(organizationId, userId, conversation.id, chosenScope);
         return;
       }
+      // A standalone "across the net" / "all job boards" / "vaultio jobs"
+      // reply goes straight to sourcing — no second source question.
+      if (!meta && !action && !input.job_scope) {
+        const scopeReply = parseJobScopeReply(content);
+        if (scopeReply) {
+          await this.talentSourceJobs(organizationId, userId, conversation.id, scopeReply);
+          return;
+        }
+      }
 
       if (action === "research_job" || input.job_id || (!meta && RESEARCH_RE.test(content))) {
         const run = await this.talent.latestRun(organizationId);
@@ -1477,7 +1498,7 @@ export class ChatService {
   private async talentAskJobScope(conversationId: string): Promise<void> {
     await this.assistant(
       conversationId,
-      "Before I scan — where do you want the jobs from?\n\n**Vaultio jobs** pulls matches and cached listings from your Vaultio talent account. **Across the net** searches job boards like Wellfound, YC, Greenhouse, Lever, Ashby and Jobberman plus the wider web. Either way I'll hand-pick only a few with reasons.",
+      "Where do you want the jobs from?\n\n**Vaultio jobs** — matches and cached listings from your Vaultio talent account.\n**Across the net** — I scan all the job boards plus the wider web and pick your top 3 fits. No board picking needed.",
       [
         { label: "Vaultio jobs", kind: "source_jobs", job_scope: "vaultio" },
         { label: "Across the net", kind: "source_jobs", job_scope: "web" },
@@ -1504,10 +1525,12 @@ export class ChatService {
     const run = await this.talent.sourceJobs(organizationId, userId, scope);
     const vaultioTotal = run.vaultio_match_count + run.vaultio_external_count;
     const total = scope === "vaultio" ? vaultioTotal : run.web_count;
-    const sourceLabel = scope === "vaultio" ? "your Vaultio jobs" : "job boards and the wider web";
+    const sourceLabel = scope === "vaultio" ? "your Vaultio jobs" : "all job boards and the wider web";
     const lines = [
       run.jobs.length
-        ? `I hand-picked **${run.jobs.length}** role${run.jobs.length === 1 ? "" : "s"} for you from ${total} candidate${total === 1 ? "" : "s"} in ${sourceLabel}.`
+        ? scope === "web"
+          ? `I scanned ${sourceLabel} (${total} listing${total === 1 ? "" : "s"} found) and hand-picked the **top ${run.jobs.length}** fit${run.jobs.length === 1 ? "" : "s"} for you.`
+          : `I hand-picked **${run.jobs.length}** role${run.jobs.length === 1 ? "" : "s"} for you from ${total} candidate${total === 1 ? "" : "s"} in ${sourceLabel}.`
         : `No jobs came back from ${sourceLabel} this time.`,
       ...(scope === "vaultio"
         ? [
