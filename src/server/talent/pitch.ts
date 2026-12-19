@@ -4,6 +4,8 @@ import type {
   EvidenceStatus,
   PitchDraft,
   PitchExport,
+  PitchRecipient,
+  PitchRecipientDraft,
   TalentIntake,
   TalentVerificationReport,
 } from "../../shared/domain";
@@ -92,6 +94,20 @@ export function buildPitchDraft(input: BuildPitchInput): PitchDraft {
   }
   const partial = evidence_used.filter((item) => item.status === "partial").map((item) => item.skill);
   if (partial.length) caveats.push(`Labelled partial (not verified): ${partial.join(", ")}.`);
+  const recipients: PitchRecipient[] = (research.enrichment?.decision_makers ?? []).slice(0, 3).map((contact) => ({
+    name: contact.name,
+    role: contact.role,
+    company: contact.company,
+    email: contact.email,
+    linkedin_url: contact.linkedin_url,
+    source: contact.source,
+    caveat: contact.caveat,
+  }));
+  if (recipients.length) {
+    caveats.push(
+      "Recipient suggestions are public profiles, not consent or a guaranteed inbox. Verify the person and personalise before sending.",
+    );
+  }
 
   const subject = `Application for ${job.title}${company ? ` — ${company}` : ""}`;
   const greeting = company ? `Hi ${company} hiring team,` : "Hi hiring team,";
@@ -116,6 +132,16 @@ export function buildPitchDraft(input: BuildPitchInput): PitchDraft {
   parts.push(`Best,\n${name}`);
 
   const body = parts.join("\n\n");
+  const recipientDrafts: PitchRecipientDraft[] = recipients.map((recipient) => {
+    const firstName = recipient.name?.trim().split(/\s+/)[0];
+    const recipientGreeting = firstName
+      ? `Hi ${firstName},`
+      : company
+        ? `Hi ${company} hiring team,`
+        : "Hi hiring team,";
+    const recipientBody = body.startsWith(greeting) ? `${recipientGreeting}${body.slice(greeting.length)}` : body;
+    return { recipient, subject, body: recipientBody };
+  });
 
   return {
     id: input.id ?? newId(),
@@ -139,6 +165,8 @@ export function buildPitchDraft(input: BuildPitchInput): PitchDraft {
     body,
     evidence_used,
     citations_used,
+    recipients,
+    recipient_drafts: recipientDrafts,
     caveats,
     approved_at: null,
     approved_by: null,
@@ -174,6 +202,8 @@ export function renderPitchExport(pitch: PitchDraft, format: PitchExport["format
         job: pitch.job,
         evidence_used: pitch.evidence_used,
         citations_used: pitch.citations_used,
+        recipients: pitch.recipients ?? [],
+        recipient_drafts: pitch.recipient_drafts ?? [],
         caveats: pitch.caveats,
         approved_at: pitch.approved_at,
         approved_by: pitch.approved_by,

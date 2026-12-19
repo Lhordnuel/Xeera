@@ -40,10 +40,96 @@ function isBoilerplateSentence(sentence: string): boolean {
   return /\b(cookie|cookies|privacy policy|terms of service|all rights reserved|subscribe to|sign in|log in|javascript|enable cookies)\b/i.test(sentence);
 }
 
+type ResearchCategory = "overview" | "role" | "reviews" | "social" | "news";
+
+interface ResearchQuery {
+  query: string;
+  category: ResearchCategory;
+}
+
+const REVIEW_HOSTS = [
+  "glassdoor.", "indeed.", "trustpilot.", "g2.com", "capterra.", "ambitionbox.", "levels.fyi",
+  "comparably.", "yelp.", "producthunt.com", "saasworthy.", "getapp.",
+];
+const SOCIAL_HOSTS = [
+  "linkedin.com", "x.com", "twitter.com", "reddit.com", "news.ycombinator.com", "youtube.com",
+  "medium.com", "quora.com", "instagram.com", "threads.net", "mastodon.", "bsky.app",
+];
+
+function hostMatches(url: string, hosts: string[]): boolean {
+  let host = url.toLowerCase();
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return hosts.some((entry) =>
+    entry.endsWith(".") ? host.includes(entry) : host === entry || host.endsWith(`.${entry}`),
+  );
+}
+
+function categoryForResult(url: string, fallback: ResearchCategory): ResearchCategory {
+  if (hostMatches(url, REVIEW_HOSTS)) return "reviews";
+  if (hostMatches(url, SOCIAL_HOSTS)) return "social";
+  return fallback;
+}
+
+function researchQueries(company: string | null, roleTitle: string): ResearchQuery[] {
+  if (!company) {
+    return [
+      { query: `${roleTitle} company overview`, category: "overview" },
+      { query: `${roleTitle} employee reviews`, category: "reviews" },
+      { query: `${roleTitle} customer reviews`, category: "reviews" },
+    ];
+  }
+  return [
+    { query: `${company} company overview`, category: "overview" },
+    { query: `${company} ${roleTitle} role`, category: "role" },
+    { query: `${company} employee reviews site:glassdoor.com OR site:indeed.com OR site:ambitionbox.com`, category: "reviews" },
+    { query: `${company} customer reviews site:trustpilot.com OR site:g2.com OR site:capterra.com`, category: "reviews" },
+    { query: `${company} employees site:linkedin.com/company OR site:linkedin.com/posts`, category: "social" },
+    { query: `${company} site:x.com OR site:twitter.com OR site:reddit.com OR site:news.ycombinator.com`, category: "social" },
+    { query: `${company} news funding hiring`, category: "news" },
+  ];
+}
+
+/** Spread the page-fetch budget across query categories so reviews/social pages aren't starved. */
+function selectPagesToFetch<T extends { category: ResearchCategory }>(collected: T[], maxFetch: number): T[] {
+  const order: ResearchCategory[] = ["reviews", "social", "overview", "news", "role"];
+  const buckets = new Map<ResearchCategory, T[]>();
+  for (const category of order) buckets.set(category, []);
+  for (const item of collected) buckets.get(item.category)?.push(item);
+  const picked: T[] = [];
+  let added = true;
+  while (picked.length < maxFetch && added) {
+    added = false;
+    for (const category of order) {
+      const bucket = buckets.get(category)!;
+      const next = bucket.shift();
+      if (next) {
+        picked.push(next);
+        added = true;
+        if (picked.length >= maxFetch) break;
+      }
+    }
+  }
+  return picked;
+}
+
+function topicKeywords(category: ResearchCategory): string[] {
+  if (category === "reviews") {
+    return ["review", "reviews", "rating", "rated", "employees", "customers", "culture", "interview", "CEO", "recommend", "pros", "cons", "worth", "experience"];
+  }
+  if (category === "social") {
+    return ["post", "posts", "team", "hiring", "employees", "customers", "community", "launch", "update", "culture", "posted"];
+  }
+  return [];
+}
+
 /** Pick verbatim sentences from fetched page text that mention the company/role/skills. */
 export function pickQuotes(
   pageText: string,
-  context: { company: string | null; roleTitle: string; skills: string[] },
+  context: { company: string | null; roleTitle: string; skills: string[]; topics?: string[] },
   maxQuotes = 3,
 ): string[] {
   const sentences = pageText
@@ -54,6 +140,7 @@ export function pickQuotes(
     ...tokensOf(context.company ?? ""),
     ...tokensOf(context.roleTitle),
     ...context.skills.flatMap((skill) => tokensOf(skill)),
+    ...(context.topics ?? []).flatMap((topic) => tokensOf(topic)),
   ]);
   const scored = sentences.map((sentence, index) => {
     const lower = sentence.toLowerCase();
@@ -177,39 +264,39 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
     sections.push({ heading: "What the listing asks for", claims: listingClaims.slice(0, 8) });
   }
 
-  // --- 3. Web search + fetch
+  // --- 3. Web search + fetch (company, reviews, social, news)
   let webStatus: CompanyResearchReport["web_research_status"] = "not_configured";
   let fetchedPages = 0;
   let searchErrors = 0;
   const sourceByUrl = new Map<string, ResearchSource>();
+  const citationCategory = new Map<string, ResearchCategory>();
+  const fetchedByCategory: Record<ResearchCategory, number> = { overview: 0, role: 0, reviews: 0, social: 0, news: 0 };
 
   if (!provider) {
     notices.push("No web search provider is configured, so company research is limited to the job listing and no company claims are made from the web.");
   } else {
     const subject = job.company?.trim() || job.title;
-    const queries = job.company?.trim()
-      ? [`${job.company} company overview`, `${job.company} ${job.title} role`]
-      : [`${job.title} company role overview`];
-    const collected: Array<{ result: SearchResult; query: string }> = [];
+    const queries = researchQueries(job.company?.trim() || null, job.title);
+    const collected: Array<{ result: SearchResult; query: string; category: ResearchCategory }> = [];
     const seen = new Set<string>([job.url ?? ""]);
-    for (const query of queries) {
+    for (const item of queries) {
       try {
-        const results = await provider.search(query, { maxResults: search.maxResults });
+        const results = await provider.search(item.query, { maxResults: search.maxResults });
         for (const result of results) {
           if (!result.url || seen.has(result.url)) continue;
           seen.add(result.url);
-          collected.push({ result, query });
+          collected.push({ result, query: item.query, category: categoryForResult(result.url, item.category) });
         }
       } catch (error) {
         searchErrors += 1;
         const message = error instanceof Error ? error.message : "search failed";
-        notices.push(`Web search failed for “${query}”: ${message}`);
+        notices.push(`Web search failed for "${item.query}": ${message}`);
       }
     }
 
-    const maxFetch = Math.min(4, Math.max(0, search.maxResults));
-    for (let index = 0; index < collected.slice(0, 12).length; index++) {
-      const { result, query } = collected[index];
+    const maxFetch = Math.min(8, Math.max(4, search.maxResults));
+    const catalog = collected.slice(0, 24);
+    for (const { result, query } of catalog) {
       sources.push({
         id: newId(),
         url: result.url,
@@ -225,9 +312,9 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
       sourceByUrl.set(result.url, sources[sources.length - 1]);
     }
 
-    const toFetch = collected.slice(0, maxFetch);
+    const toFetch = selectPagesToFetch(catalog, maxFetch);
     let fetchFailures = 0;
-    for (const { result } of toFetch) {
+    for (const { result, category } of toFetch) {
       const source = sourceByUrl.get(result.url)!;
       try {
         const page = await fetchPage(result.url, {
@@ -238,25 +325,33 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
           ...(input.enrichment ? pageFetchFallbacks(input.enrichment) : {}),
         });
         fetchedPages += 1;
+        fetchedByCategory[category] += 1;
         source.status = "fetched";
         source.http_status = page.http_status;
         source.char_count = page.text.length;
         source.title = page.title ?? result.title ?? source.title;
         source.fetched_at = page.fetched_at;
-        const quotes = pickQuotes(page.text, {
-          company: job.company,
-          roleTitle: job.title,
-          skills: job.required_skills,
-        });
+        const quotes = pickQuotes(
+          page.text,
+          {
+            company: job.company,
+            roleTitle: job.title,
+            skills: job.required_skills,
+            topics: topicKeywords(category),
+          },
+          category === "reviews" || category === "social" ? 4 : 3,
+        );
         for (const quote of quotes) {
+          const citationId = newId();
           citations.push({
-            id: newId(),
+            id: citationId,
             url: page.final_url,
             title: page.title ?? result.title ?? null,
             quote,
             fetched_at: page.fetched_at,
             source_kind: "web_page",
           });
+          citationCategory.set(citationId, category);
         }
       } catch (error) {
         fetchFailures += 1;
@@ -280,18 +375,35 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
     }
   }
 
-  // --- 4. Web claims section (verbatim quotes from fetched pages only)
+  // --- 4. Web claims sections (verbatim quotes from fetched pages only)
   const webCitations = citations.filter((citation) => citation.source_kind === "web_page");
-  if (webCitations.length) {
+  const sectionDefinitions: Array<{ category: ResearchCategory; heading: string }> = [
+    { category: "reviews", heading: "What customers and employees say — quoted from fetched review pages" },
+    { category: "social", heading: "What people say publicly — quoted from fetched social and community posts" },
+    { category: "overview", heading: "Company & role research — quoted from fetched public pages" },
+    { category: "news", heading: "Recent news & funding — quoted from fetched public pages" },
+    { category: "role", heading: "Role & hiring context — quoted from fetched public pages" },
+  ];
+  for (const definition of sectionDefinitions) {
+    const items = webCitations.filter((citation) => (citationCategory.get(citation.id) ?? "overview") === definition.category);
+    if (!items.length) continue;
     sections.push({
-      heading: "Company & role research — quoted from fetched public pages",
-      claims: webCitations.slice(0, 10).map((citation) => ({
+      heading: definition.heading,
+      claims: items.slice(0, 12).map((citation) => ({
         id: newId(),
         text: citation.quote,
         quote: citation.quote,
         citation_ids: [citation.id],
       })),
     });
+  }
+  if (webCitations.length) {
+    if (!fetchedByCategory.reviews) {
+      unknowns.push("No fetched customer or employee review page was available, so no ratings or review sentiment are asserted.");
+    }
+    if (!fetchedByCategory.social) {
+      unknowns.push("No fetched public social or community post was available, so no social sentiment is asserted.");
+    }
   } else if (provider) {
     unknowns.push("No public company pages were fetched, so this report makes no company claims beyond the job listing.");
   }
@@ -301,7 +413,7 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
   } else {
     unknowns.push("Company size, funding, culture and team structure were not verified from fetched public pages.");
   }
-  unknowns.push("Verify time-sensitive facts on the linked pages before relying on them.");
+  unknowns.push("Ratings and social quotes are included only when a fetched public page states them; verify time-sensitive facts on the linked pages before relying on them.");
 
   // --- 4b. Optional enrichment (firmographics + suggested public contacts)
   let enrichment: CompanyResearchReport["enrichment"] = null;
@@ -317,6 +429,11 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
       for (const notice of enrichment.notices) notices.push(notice);
       if (enrichment.contacts.length) {
         unknowns.push("Suggested outreach contacts are public professional data or provider suggestions, not consent or a verified email guarantee. Confirm before contacting anyone.");
+      }
+      if ((enrichment.decision_makers ?? []).length) {
+        unknowns.push("The decision-maker list is ranked from public roles; it is a suggestion, not confirmation that someone owns this hire or will respond.");
+      } else {
+        unknowns.push("No public hiring decision-maker was identified, so the pitch defaults to the hiring team.");
       }
     }
   }
@@ -379,6 +496,16 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
   }
   if (webCitations.length) {
     cautions.push(`Company statements are limited to ${webCitations.length} verbatim quote(s) from ${fetchedPages} fetched page(s); every claim carries its URL, quote and fetch time.`);
+    if (fetchedByCategory.reviews) {
+      cautions.push(`Customer/employee sentiment comes from ${fetchedByCategory.reviews} fetched review page(s); ratings are only repeated where the quoted page states them, and reviews can be unrepresentative.`);
+    } else {
+      cautions.push("No fetched review page was available, so no ratings are claimed.");
+    }
+    if (fetchedByCategory.social) {
+      cautions.push(`Public social/community signals come from ${fetchedByCategory.social} fetched page(s); individual posts are anecdotal, not a survey.`);
+    } else {
+      cautions.push("No fetched social/community page was available, so no social sentiment is claimed.");
+    }
   } else if (provider) {
     cautions.push("No public pages were fetched, so the pitch makes no company claims beyond the job listing.");
   }
@@ -409,7 +536,7 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
     citations,
     sources,
     enrichment,
-    disclosure: "Company research is compiled only from the job listing and fetched pages cited here. Quotes are verbatim excerpts; claims without a citation are not made. Xeera does not invent employer facts.",
+    disclosure: "Company research, customer/employee ratings and public social/community posts are compiled only from the job listing and fetched pages cited here. Quotes are verbatim excerpts; claims without a citation are not made. Xeera does not invent employer facts.",
     model: {
       provider: input.model?.provider ?? "deterministic",
       model: input.model?.model ?? "deterministic",

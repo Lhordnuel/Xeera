@@ -530,14 +530,27 @@ export async function enrichCompanyResearch(input: {
     notices.push("Enrichment providers were configured but returned no company profile or contacts.");
   }
 
+  const rankedContacts = [...contacts].sort(
+    (a, b) =>
+      roleRelevance(b.role) - roleRelevance(a.role) ||
+      (b.email_confidence ?? 0) - (a.email_confidence ?? 0) ||
+      Number(Boolean(b.email)) - Number(Boolean(a.email)),
+  );
+  const hiringContacts = rankedContacts.filter((contact) => roleRelevance(contact.role) > 0);
+  const decision_makers = hiringContacts.slice(0, 3);
+  if (!decision_makers.length) {
+    notices.push("No public hiring decision-maker was found; the pitch is addressed to the hiring team.");
+  }
+
   return {
     generated_at: nowIso(),
     company: firmographics,
     contacts: contacts.slice(0, input.config.maxContacts),
+    decision_makers,
     providers_configured: configured,
     providers_used: [...used],
     notices,
     disclosure:
-      "Outreach enrichment is compiled from the configured providers listed here. Suggested contacts are public professional profiles or email-provider suggestions, not verified consent — confirm before contacting anyone. Xeera never contacts anyone automatically.",
+      "Outreach enrichment is compiled from the configured providers listed here. Suggested contacts, including the top decision-makers, are public professional profiles or email-provider suggestions, not verified consent — confirm before contacting anyone. Xeera never contacts anyone automatically.",
   };
 }

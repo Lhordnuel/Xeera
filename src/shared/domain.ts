@@ -825,6 +825,8 @@ export interface SourcedJob {
   organization_id: string;
   source: SourcedJobSource;
   source_label: string;
+  /** Job board the listing came from (Wellfound, YC, Jobberman, ...), when known. */
+  board?: string | null;
   vaultio_job_id: string | null;
   title: string;
   company: string | null;
@@ -936,10 +938,28 @@ export interface OutreachEnrichment {
   generated_at: string;
   company: CompanyFirmographics | null;
   contacts: OutreachContact[];
+  /** Up to three public contacts most likely to hire or schedule interviews. */
+  decision_makers?: OutreachContact[];
   providers_configured: string[];
   providers_used: string[];
   notices: string[];
   disclosure: string;
+}
+
+export interface PitchRecipient {
+  name: string | null;
+  role: string | null;
+  company: string | null;
+  email: string | null;
+  linkedin_url: string | null;
+  source: string;
+  caveat: string;
+}
+
+export interface PitchRecipientDraft {
+  recipient: PitchRecipient;
+  subject: string;
+  body: string;
 }
 
 export interface CompanyResearchReport {
@@ -991,6 +1011,10 @@ export interface PitchDraft {
   body: string;
   evidence_used: Array<{ skill: string; status: EvidenceStatus; note: string }>;
   citations_used: Array<{ id: string; url: string; title: string | null; quote: string; fetched_at: string }>;
+  /** Public decision makers to send the pitch to, when enrichment found them. */
+  recipients?: PitchRecipient[];
+  /** Personalised versions of the same evidence-backed pitch, one per recipient. */
+  recipient_drafts?: PitchRecipientDraft[];
   caveats: string[];
   approved_at: string | null;
   approved_by: string | null;

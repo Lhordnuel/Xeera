@@ -71,12 +71,21 @@ snapshots, its own workflow state, approvals and audit trail locally (SQLite).
    verified live against `/me`, encrypted at rest (AES-256-GCM) and never shown
    again. Workspaces are `company` or `talent`, and keys must match the workspace.
 3. **Talent flow** — intake → connect → verified report → job sourcing →
-   company research → pitch draft → human approval → export. Web research uses a
-   pluggable provider (Tavily / Brave / Serper / Firecrawl / Monid.ai); with
-   none configured, research says so and stays limited to the job listing.
-   Optional enrichment providers (Sprout Data firmographics, Hunter and
-   Monid.ai suggested public contacts, Firecrawl/Monid page-fetch fallbacks)
-   attach a company profile + suggested outreach contacts to the report. Every
+   company research → pitch draft → human approval → export. Job sourcing
+   scans Vaultio matches and cached listings plus public job boards (Wellfound,
+   YC Work at a Startup, Jobberman, Greenhouse, Lever, Ashby, and more as
+   fallback) via the configured search provider (Firecrawl / Tavily / Brave /
+   Serper), then hand-picks a short list of up to five roles with visible
+   reasons instead of dumping every hit. Company research runs separate queries
+   for the company overview, role, employee reviews (Glassdoor/Indeed/
+   AmbitionBox), customer reviews (Trustpilot/G2/Capterra), LinkedIn, X/Reddit
+   and news, balances page fetches across those categories, and quotes only
+   verbatim passages from fetched pages. With no search provider configured,
+   research says so and stays limited to the job listing. Optional enrichment
+   providers (Sprout Data firmographics, Hunter and Monid.ai suggested public
+   contacts, Firecrawl/Monid page-fetch fallbacks) attach a company profile,
+   suggested outreach contacts, and up to three public decision-makers likely to
+   hire; pitch drafts include personalised versions for those recipients. Every
    key is optional and fails soft; suggested contacts are public professional
    data or provider suggestions, never consent, and nothing is sent
    automatically.
@@ -209,7 +218,7 @@ from the Worker's static assets (`dist/`), and Supabase Postgres as the database
 
 ```powershell
 npm run typecheck
-npm test                       # 105 tests across 13 files (Postgres integration tests skip without a database)
+npm test                       # full Vitest suite (Postgres integration tests skip without a database)
 npm run build
 ```
 
@@ -220,9 +229,11 @@ checkpoint resume, approval/consent gate, invitation idempotency and
 verification, outbox backoff and exhaustion, reauthorization blocking, account
 types and registration, OAuth PKCE connect (success, deny, expiry, replay,
 token failure), the full talent flow (intake → report → jobs → research → pitch
-→ approval → export), cited web research with a local fixture provider, honest
-degradation when research is not configured or pages fail, schedules, and
-activity/computer snapshots.
+→ approval → export), cited web research with a local fixture provider,
+job-board scanning and shortlist curation, review/social research sections,
+decision-maker enrichment and recipient pitch drafts, honest degradation when
+research is not configured or pages fail, schedules, and activity/computer
+snapshots.
 
 ## Repository map
 

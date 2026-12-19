@@ -409,7 +409,7 @@ describe("talent flow through chat", () => {
     expect(jobsCard.run.jobs).toHaveLength(2);
     expect(jobsCard.run.jobs[0]).toMatchObject({ source: "vaultio_match", confidence: "vaultio_recommended", title: "Senior Account Executive" });
     expect(jobsCard.run.jobs[1]).toMatchObject({ source: "vaultio_external_cache", confidence: "vaultio_cache_keyword_ranked", company: "BrightSmile Software" });
-    expect(jobsMessage.content).toMatch(/Web search \(not configured\): 0/);
+    expect(jobsMessage.content).toMatch(/Job boards & web \(not configured\): 0/);
     expect(jobsMessage.metadata.actions.every((action: any) => action.kind === "research_job" && action.job_id)).toBe(true);
 
     // Research the Vaultio match (job 0).
@@ -732,7 +732,7 @@ describe("schedules", () => {
     const afterRun = (await env.json("/api/schedules", { cookie: maya })).body.data[0];
     expect(afterRun.last_status).toBe("ok");
     expect(afterRun.last_run_at).toBeTruthy();
-    expect(afterRun.last_result).toMatch(/I found \*\*2\*\* jobs/i);
+    expect(afterRun.last_result).toMatch(/I hand-picked \*\*2\*\* roles/i);
     expect(Date.parse(afterRun.next_run_at)).toBeGreaterThan(Date.now());
 
     // The run created its own conversation with the jobs card.

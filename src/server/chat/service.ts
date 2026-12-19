@@ -1339,9 +1339,9 @@ export class ChatService {
       case "verify":
         return "Your Vaultio talent account is connected. Say **“refresh my report”** and I'll read your verified evidence and gaps.";
       case "jobs":
-        return "Your verified report is ready. Say **“find jobs”** and I'll source matches from Vaultio and the web.";
+        return "Your verified report is ready. Say **“find jobs”** and I'll scan Vaultio plus job boards like Wellfound, YC and Jobberman, then hand-pick a short list.";
       case "research":
-        return "Pick a job to research — I'll build a cited company report and a concrete solution angle.";
+        return "Pick one shortlisted job — I'll dig into the company, ratings, public posts, and who to pitch.";
       case "pitch":
         return "Say **“draft pitch”** and I'll combine your verified evidence with the company research. You approve the draft before export.";
       case "ready":
@@ -1409,14 +1409,17 @@ export class ChatService {
   ): Promise<void> {
     const run = await this.talent.sourceJobs(organizationId, userId);
     const lines = [
-      `I found **${run.jobs.length}** job${run.jobs.length === 1 ? "" : "s"} for you.`,
-      `• Vaultio recommendations: ${run.vaultio_match_count}`,
-      `• Vaultio cached external listings: ${run.vaultio_external_count}`,
-      `• Web search (${run.searched_web ? "unverified leads" : "not configured"}): ${run.web_count}`,
+      run.jobs.length
+        ? `I hand-picked **${run.jobs.length}** role${run.jobs.length === 1 ? "" : "s"} for you from ${run.vaultio_match_count + run.vaultio_external_count + run.web_count} candidate${run.vaultio_match_count + run.vaultio_external_count + run.web_count === 1 ? "" : "s"}.`
+        : "No jobs came back from Vaultio or the job boards this time.",
+      `• Vaultio matches: ${run.vaultio_match_count} found`,
+      `• Vaultio cached listings: ${run.vaultio_external_count} found`,
+      `• Job boards & web (${run.searched_web ? "unverified leads" : "not configured"}): ${run.web_count} found`,
       run.web_message ? run.web_message : null,
       run.jobs.length
-        ? "Pick a job and I'll research the company and draft your solution angle. Vaultio matches come first; web results are unverified leads until you open them."
-        : "No jobs came back. Check your Vaultio profile skills and target roles, or configure a web search provider for extra leads.",
+        ? "I shortlisted a small set instead of dumping every hit. Each one has a reason it made the cut. Pick one and I'll go deep: customer/employee ratings, public social posts, and who to pitch."
+        : "Check your Vaultio profile skills and target roles, or configure a search provider (Firecrawl works best for job boards).",
+      ...run.jobs.slice(0, 5).map((job, index) => `${index + 1}. **${job.title}**${job.company ? ` — ${job.company}` : ""}${job.match_reasons?.length ? ` · ${job.match_reasons.slice(0, 2).join("; ")}` : ""}`),
     ].filter(Boolean) as string[];
     const actions: MessageAction[] = run.jobs.slice(0, 6).map((job, index) => ({
       label: `Research ${index + 1}: ${job.title.slice(0, 36)}${job.company ? ` — ${job.company}` : ""}`,
@@ -1438,18 +1441,30 @@ export class ChatService {
       : research.web_research_status === "not_configured"
         ? "Web research provider is not configured, so company claims are limited to the job listing."
         : `Web research: ${research.web_research_status}.`;
+    const reviewSection = research.sections.find((section) => /customer|employee|review/i.test(section.heading));
+    const socialSection = research.sections.find((section) => /social|publicly|community/i.test(section.heading));
+    const decisionMakers = research.enrichment?.decision_makers ?? [];
     const text = [
       `Company research is ready for **${research.job.title}**${research.job.company ? ` at ${research.job.company}` : ""}.`,
       webLine,
       `${research.citations.length} citation(s) across ${research.sections.length} section(s). Every company claim is a verbatim quote with URL and fetch time; unknowns are listed honestly.`,
+      reviewSection
+        ? `**Ratings & reviews:** ${reviewSection.claims.length} quoted passage(s) from fetched review pages — only what the pages actually say.`
+        : "**Ratings & reviews:** no fetched review page was available, so I'm not making up a rating.",
+      socialSection
+        ? `**Social & community:** ${socialSection.claims.length} quoted public post(s) from fetched pages.`
+        : "**Social & community:** no fetched public post was available, so there's no social sentiment claim.",
       ...(research.enrichment
         ? [research.enrichment.providers_used.length || research.enrichment.contacts.length
             ? `Outreach enrichment via ${research.enrichment.providers_used.join(", ") || "configured providers"}: ${research.enrichment.contacts.length} suggested contact(s) and ${research.enrichment.company ? "a company profile" : "no company profile"}. Suggested contacts are public professional data, not consent — nothing is sent automatically.`
             : "Enrichment providers were configured but returned no company profile or contacts."]
         : []),
+      decisionMakers.length
+        ? `**People to pitch (${decisionMakers.length}):** ${decisionMakers.map((person) => `${person.name ?? "Unnamed"}${person.role ? ` — ${person.role}` : ""}`).join("; ")}.`
+        : null,
       `**Solution angle:** ${research.solution_angle.summary}`,
       "Next: I can draft your pitch using only your Vaultio-labelled evidence and these citations.",
-    ].join("\n\n");
+    ].filter(Boolean).join("\n\n");
     await this.assistant(conversationId, text, [
       { label: "Draft pitch", kind: "draft_pitch" },
       { label: "Open research", kind: "open_research" },
@@ -1469,13 +1484,16 @@ export class ChatService {
   }
 
   private pitchIntro(pitch: PitchDraft): string {
+    const recipientNote = pitch.recipient_drafts?.length
+      ? ` I also drafted personalised versions for ${pitch.recipient_drafts.length} suggested decision-maker${pitch.recipient_drafts.length === 1 ? "" : "s"}.`
+      : "";
     if (pitch.status === "approved") {
       return "Approved — **draft ready, not sent by Xeera**. Use the pitch card to copy it, download it, or open it in your own mail app. Xeera has no mailbox access and did not send anything.";
     }
     if (pitch.status === "changes_requested") {
       return `I've noted your requested changes: “${pitch.feedback ?? ""}”. The draft below is still **not sent by Xeera**. Approve it when it looks right, or reply “changes: …” with more edits.`;
     }
-    return "Your pitch draft is ready — **draft ready, not sent by Xeera**. It uses only your Vaultio-labelled evidence and the cited research. Review it, then approve it in the card (or reply “approve”), or reply “changes: …” with edits. Nothing leaves Xeera without your approval — and even then, Xeera never sends it.";
+    return `Your pitch draft is ready — **draft ready, not sent by Xeera**. It uses only your Vaultio-labelled evidence and the cited research.${recipientNote} Review it, then approve it in the card (or reply “approve”), or reply “changes: …” with edits. Nothing leaves Xeera without your approval — and even then, Xeera never sends it.`;
   }
 
   private async respondTalentFailure(organizationId: string, conversationId: string, error: unknown): Promise<void> {

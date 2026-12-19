@@ -1,7 +1,9 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
-import { createSearchProvider, extractReadableText, fetchPage, isPrivateHost } from "../src/server/research/provider";
+import type { SearchResult, SourcedJob } from "../src/shared/domain";
+import { createSearchProvider, extractReadableText, fetchPage, isPrivateHost, type SearchProvider } from "../src/server/research/provider";
+import { buildCompanyResearch } from "../src/server/talent/research";
 import { buildTalentVerificationReport } from "../src/server/talent/report";
 import { emptyIntake } from "../src/server/talent/intake";
 import {
@@ -55,7 +57,32 @@ interface WebFixture {
   pageRequests: string[];
 }
 
-async function startWebFixture(options: { results?: "ok" | "broken" | "search_error"; includeMissing?: boolean } = {}): Promise<WebFixture> {
+const BOARD_RESULTS: Record<string, Array<{ title: string; url: string; content: string; score: number }>> = {
+  "site:wellfound.com": [
+    { title: "Senior Account Executive at BrightSmile Software | Wellfound", url: "https://wellfound.com/jobs/1001", content: "Senior Account Executive at BrightSmile Software. Remote. B2B Sales and CRM.", score: 0.9 },
+    { title: "Account Executive - BrightSmile Software", url: "https://wellfound.com/jobs/1002", content: "Account Executive. Remote. B2B Sales.", score: 0.8 },
+    { title: "Senior Account Executive at BrightSmile Software", url: "https://wellfound.com/jobs/1003", content: "Third listing at the same company.", score: 0.7 },
+  ],
+  "site:workatastartup.com": [
+    { title: "Senior Account Executive at Nova Robotics | Work at a Startup", url: "https://www.workatastartup.com/jobs/2001", content: "Senior Account Executive at Nova Robotics. Remote. B2B Sales and CRM.", score: 0.85 },
+    { title: "Not a board listing", url: "https://example.com/job/999", content: "Should be rejected because it is not a job-board host.", score: 0.5 },
+  ],
+  "site:jobberman.com": [
+    { title: "Senior Account Executive at Lagos Health Tech", url: "https://www.jobberman.com/jobs/3001", content: "Senior Account Executive. Lagos, Nigeria. B2B Sales.", score: 0.8 },
+  ],
+  "site:greenhouse.io": [
+    { title: "Senior Account Executive at Acme Dental", url: "https://boards.greenhouse.io/acmedental/jobs/4001", content: "Senior Account Executive. Remote. B2B Sales and CRM.", score: 0.8 },
+    { title: "Account Executive at Brite Labs", url: "https://boards.greenhouse.io/britelabs/jobs/4002", content: "Account Executive. Remote. CRM.", score: 0.75 },
+  ],
+  "site:lever.co": [
+    { title: "Senior Account Executive at Coppice Care", url: "https://jobs.lever.co/coppicecare/5001", content: "Senior Account Executive. Remote. B2B Sales.", score: 0.8 },
+  ],
+  "site:ashbyhq.com": [
+    { title: "Account Executive at Pulse Health", url: "https://jobs.ashbyhq.com/pulsehealth/6001", content: "Account Executive. Remote. B2B Sales.", score: 0.75 },
+  ],
+};
+
+async function startWebFixture(options: { results?: "ok" | "broken" | "search_error"; includeMissing?: boolean; board?: boolean } = {}): Promise<WebFixture> {
   const searchRequests: WebFixture["searchRequests"] = [];
   const pageRequests: string[] = [];
   const mode = options.results ?? "ok";
@@ -74,6 +101,11 @@ async function startWebFixture(options: { results?: "ok" | "broken" | "search_er
       searchRequests.push({ query: String(body?.query ?? ""), authorization: req.headers.authorization, body });
       if (mode === "search_error") {
         send(500, "application/json", JSON.stringify({ error: "search down" }));
+        return;
+      }
+      if (options.board && /^site:/.test(String(body?.query ?? ""))) {
+        const host = String(body?.query ?? "").split(/\s+/)[0];
+        send(200, "application/json", JSON.stringify({ results: BOARD_RESULTS[host] ?? [] }));
         return;
       }
       const results = [
@@ -256,11 +288,18 @@ describe("cited company research with a configured web provider", () => {
       expect(job).toMatchObject({ source: "web_search", confidence: "web_result_unverified", company: null, source_label: "tavily web search" });
       expect(job.caveat).toMatch(/not fetched or verified/i);
     }
-    // Search request went to our configured provider with the key and a role-based query.
-    expect(web.searchRequests).toHaveLength(1);
-    expect(web.searchRequests[0].authorization).toBe("Bearer test-search-key");
-    expect(web.searchRequests[0].query).toMatch(/Senior Account Executive/);
-    expect(web.searchRequests[0].query).toMatch(/job hiring/i);
+    // Search requests: board-specific site: queries first, then a generic fallback
+    // because the fixture's URLs are not board hosts.
+    expect(web.searchRequests).toHaveLength(7);
+    for (const request of web.searchRequests) expect(request.authorization).toBe("Bearer test-search-key");
+    const boardRequests = web.searchRequests.slice(0, 6);
+    expect(boardRequests.every((request) => /^site:/.test(request.query))).toBe(true);
+    expect(boardRequests[0].query).toMatch(/^site:wellfound\.com/);
+    expect(boardRequests.some((request) => /^site:workatastartup\.com/.test(request.query))).toBe(true);
+    expect(boardRequests.every((request) => /Senior Account Executive/.test(request.query))).toBe(true);
+    const fallbackRequest = web.searchRequests[6];
+    expect(fallbackRequest.query).toMatch(/Senior Account Executive/);
+    expect(fallbackRequest.query).toMatch(/job hiring/i);
     expect(env.fake.requests.filter((request) => request.route === "GET /talent/jobs/matches")).toHaveLength(1);
 
     // Research the cached external BrightSmile job → two web pages fetched and quoted.
@@ -274,8 +313,13 @@ describe("cited company research with a configured web provider", () => {
     expect(research.web_research_status).toBe("completed");
     expect(research.search_provider).toBe("tavily");
     expect(research.job.company).toBe("BrightSmile Software");
-    expect(web.searchRequests.length).toBeGreaterThanOrEqual(3); // two research queries + the job search
-    expect(web.searchRequests.slice(1).every((request) => /BrightSmile Software/.test(request.query))).toBe(true);
+    const researchRequests = web.searchRequests.slice(7);
+    expect(researchRequests).toHaveLength(7); // overview, role, two review queries, two social queries, news
+    expect(researchRequests.every((request) => /BrightSmile Software/.test(request.query))).toBe(true);
+    expect(researchRequests.some((request) => /site:glassdoor\.com OR site:indeed\.com/.test(request.query))).toBe(true);
+    expect(researchRequests.some((request) => /site:trustpilot\.com OR site:g2\.com/.test(request.query))).toBe(true);
+    expect(researchRequests.some((request) => /site:linkedin\.com/.test(request.query))).toBe(true);
+    expect(researchRequests.some((request) => /site:x\.com OR site:twitter\.com OR site:reddit\.com/.test(request.query))).toBe(true);
     expect(web.pageRequests.sort()).toEqual(["/about", "/careers"]);
 
     const webCitations = research.citations.filter((citation: any) => citation.source_kind === "web_page");
@@ -369,6 +413,204 @@ describe("cited company research with a configured web provider", () => {
     expect(JSON.stringify(ledger.body)).not.toContain("test-search-key");
   });
 
+  it("scans job boards first, rejects non-board hosts, and curates a short list instead of dumping every hit", async () => {
+    const web = await startWebFixture({ board: true });
+    env = await createTestEnv({
+      config: {
+        search: {
+          provider: "tavily",
+          apiKey: "test-search-key",
+          baseUrl: web.origin,
+          timeoutMs: 4000,
+          maxResults: 6,
+          allowPrivateHosts: true,
+          maxPageChars: 12000,
+        },
+      },
+    });
+    registerTalentKey(env);
+    const maya = await env.login("maya@talent.xeera.dev");
+    await connectTalentVaultio(env);
+    const conversationId = await completeIntake(env, maya);
+    const jobsResponse = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "find jobs" } });
+    const jobsCard = jobsResponse.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
+    const run = jobsCard.run;
+
+    // One targeted query per primary board; no generic fallback because boards returned listings.
+    expect(web.searchRequests).toHaveLength(6);
+    expect(web.searchRequests.every((request) => /^site:/.test(request.query))).toBe(true);
+    expect(web.searchRequests.map((request) => request.query.split(/\s+/)[0])).toEqual([
+      "site:wellfound.com",
+      "site:workatastartup.com",
+      "site:jobberman.com",
+      "site:greenhouse.io",
+      "site:lever.co",
+      "site:ashbyhq.com",
+    ]);
+    expect(web.pageRequests).toHaveLength(0);
+
+    expect(run.web_status).toBe("ok");
+    expect(run.web_count).toBe(9); // 10 results minus the non-board example.com URL
+    expect(run.web_message).toMatch(/Checked 6 job boards via tavily/i);
+    expect(run.web_message).toMatch(/Wellfound/i);
+    expect(run.jobs).toHaveLength(5); // curated cap
+    expect(run.notes.join(" ")).toMatch(/Shortlisted 5 of 11 candidate listing\(s\)/);
+
+    const boardJobs = run.jobs.filter((job: any) => job.source === "web_search");
+    expect(boardJobs.length).toBeGreaterThan(0);
+    for (const job of boardJobs) {
+      expect(job.board).toBeTruthy();
+      expect(job.source_label).toContain(job.board);
+      expect(job.confidence).toBe("web_result_unverified");
+      expect(job.caveat).toContain(job.board);
+      expect(job.match_reasons.some((reason: string) => reason.includes(job.board))).toBe(true);
+      expect(String(job.url)).not.toContain("example.com");
+    }
+    expect(boardJobs.some((job: any) => job.board === "Wellfound")).toBe(true);
+    expect(run.jobs.some((job: any) => job.source === "vaultio_match")).toBe(true);
+
+    const companyCounts = new Map<string, number>();
+    for (const job of run.jobs) {
+      if (!job.company) continue;
+      companyCounts.set(job.company, (companyCounts.get(job.company) ?? 0) + 1);
+    }
+    expect([...companyCounts.values()].every((count) => count <= 2)).toBe(true);
+
+    const jobsMessage = jobsResponse.body.data.messages.at(-1).content;
+    expect(jobsMessage).toMatch(/hand-picked \*\*5\*\*/);
+    expect(jobsMessage).toMatch(/Job boards & web \(unverified leads\): 9/);
+  });
+
+  it("separates quoted review and social evidence and balances fetches across categories", async () => {
+    const GLASSDOOR = "https://www.glassdoor.co.uk/Reviews/BrightSmile-Software-Reviews-E1.htm";
+    const TRUSTPILOT = "https://www.trustpilot.com/review/brightsmile.co.uk";
+    const LINKEDIN = "https://www.linkedin.com/company/brightsmile-software/posts/";
+    const REDDIT = "https://www.reddit.com/r/sales/comments/abc/brightsmile/";
+    const REVIEW_TEXT = "BrightSmile Software has a 4.1 out of 5 rating on Glassdoor and employees praise the team culture and manager support.";
+    const CUSTOMER_TEXT = "Customers rate BrightSmile Software 4.6 out of 5 on Trustpilot and recommend the practice-management tools to other dental clinics.";
+    const LINKEDIN_TEXT = "BrightSmile Software posted on LinkedIn that the team is hiring Sales Closers in London to support dental customers.";
+    const REDDIT_TEXT = "A sales rep posted on Reddit that BrightSmile Software customers like the onboarding but want more CRM integrations.";
+    const pages: Record<string, { title: string; text: string }> = {
+      [GLASSDOOR]: { title: "BrightSmile Software Reviews | Glassdoor", text: REVIEW_TEXT },
+      [TRUSTPILOT]: { title: "BrightSmile Software Reviews | Trustpilot", text: CUSTOMER_TEXT },
+      [LINKEDIN]: { title: "BrightSmile Software on LinkedIn", text: LINKEDIN_TEXT },
+      [REDDIT]: { title: "BrightSmile Software on Reddit", text: REDDIT_TEXT },
+    };
+    const overview = Array.from({ length: 6 }, (_, index) => ({
+      title: `BrightSmile Software overview ${index}`,
+      url: `https://brightsmile.co.uk/page-${index}`,
+      snippet: "BrightSmile Software builds practice-management tools for dental clinics.",
+      score: 0.5,
+      published_at: null,
+    }));
+    const result = (title: string, url: string): SearchResult => ({ title, url, snippet: "BrightSmile Software research result.", score: 0.9, published_at: null });
+    const provider: SearchProvider = {
+      name: "fake_search",
+      async search(query: string): Promise<SearchResult[]> {
+        if (/employee reviews/.test(query)) return [result("BrightSmile Software Reviews", GLASSDOOR)];
+        if (/customer reviews/.test(query)) return [result("BrightSmile Software Trustpilot", TRUSTPILOT)];
+        if (/site:linkedin\.com/.test(query)) return [result("BrightSmile Software LinkedIn", LINKEDIN)];
+        if (/site:x\.com/.test(query)) return [result("BrightSmile Software Reddit", REDDIT)];
+        if (/company overview/.test(query)) return overview;
+        return [];
+      },
+    };
+    const fetched: string[] = [];
+    const fakeFetch = (async (input: any) => {
+      const url = String(input);
+      fetched.push(url);
+      const page = pages[url];
+      if (!page) {
+        return new Response(`<html><head><title>Overview</title></head><body><main><p>BrightSmile Software builds practice-management tools for dental clinics.</p></main></body></html>`, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+      }
+      return new Response(`<html><head><title>${page.title}</title></head><body><main><p>${page.text}</p></main></body></html>`, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+    }) as typeof fetch;
+    const job: SourcedJob = {
+      id: "job-1",
+      organization_id: "org-1",
+      source: "vaultio_match",
+      source_label: "Vaultio",
+      vaultio_job_id: "v1",
+      title: "Senior Account Executive",
+      company: "BrightSmile Software",
+      location: "London, UK",
+      url: "https://brightsmile.co.uk/careers/senior-account-executive",
+      description: "BrightSmile Software is hiring a Senior Account Executive to sell practice-management software to dental clinics.",
+      snippet: null,
+      salary: null,
+      job_type: "Full-time",
+      required_skills: ["B2B Sales", "CRM"],
+      match_score: 80,
+      match_reasons: [],
+      confidence: "vaultio_recommended",
+      caveat: "Listed in Vaultio.",
+      posted_at: null,
+      retrieved_at: "2026-12-17T00:00:00.000Z",
+    };
+    const search = {
+      provider: "fake",
+      apiKey: "k",
+      baseUrl: null,
+      timeoutMs: 1000,
+      maxResults: 6,
+      allowPrivateHosts: false,
+      maxPageChars: 5000,
+    };
+    const report = await buildCompanyResearch({
+      organizationId: "org-1",
+      job,
+      talentReport: null,
+      provider,
+      search,
+      fetchImpl: fakeFetch,
+    });
+
+    // Review and social pages are fetched even though the overview query returned six pages.
+    expect([...fetched].sort()).toEqual([GLASSDOOR, TRUSTPILOT, LINKEDIN, REDDIT, "https://brightsmile.co.uk/page-0", "https://brightsmile.co.uk/page-1"].sort());
+    expect(report.web_research_status).toBe("completed");
+
+    const reviewSection = report.sections.find((section) => /customers and employees say/i.test(section.heading));
+    const socialSection = report.sections.find((section) => /people say publicly/i.test(section.heading));
+    expect(reviewSection).toBeTruthy();
+    expect(socialSection).toBeTruthy();
+    expect(reviewSection!.claims.map((claim) => claim.quote)).toEqual(expect.arrayContaining([REVIEW_TEXT, CUSTOMER_TEXT]));
+    expect(socialSection!.claims.map((claim) => claim.quote)).toEqual(expect.arrayContaining([LINKEDIN_TEXT, REDDIT_TEXT]));
+    expect(reviewSection!.heading).toMatch(/fetched review pages/i);
+    for (const claim of [...reviewSection!.claims, ...socialSection!.claims]) {
+      const citation = report.citations.find((item) => item.id === claim.citation_ids[0]);
+      expect(citation).toBeTruthy();
+      expect(citation!.source_kind).toBe("web_page");
+      expect(citation!.quote).toBe(claim.quote);
+      expect(claim.text).toBe(claim.quote);
+      expect(citation!.fetched_at).toBeTruthy();
+    }
+    expect(report.unknowns.join(" ")).not.toMatch(/No fetched customer or employee review/i);
+    expect(report.unknowns.join(" ")).not.toMatch(/No fetched public social/i);
+    expect(report.solution_angle.cautions.join(" ")).toMatch(/2 fetched review page\(s\)/);
+    expect(report.solution_angle.cautions.join(" ")).toMatch(/2 fetched page\(s\)/);
+
+    // Without any fetched review/social page, the report says so instead of inventing a rating.
+    const plainProvider: SearchProvider = {
+      name: "fake_search",
+      async search(): Promise<SearchResult[]> {
+        return [result("BrightSmile Software overview", "https://brightsmile.co.uk/page-0")];
+      },
+    };
+    const plain = await buildCompanyResearch({
+      organizationId: "org-1",
+      job,
+      talentReport: null,
+      provider: plainProvider,
+      search,
+      fetchImpl: fakeFetch,
+    });
+    expect(plain.sections.some((section) => /customers and employees say|people say publicly/i.test(section.heading))).toBe(false);
+    expect(plain.unknowns.join(" ")).toMatch(/No fetched customer or employee review page/i);
+    expect(plain.unknowns.join(" ")).toMatch(/No fetched public social or community post/i);
+    expect(plain.solution_angle.cautions.join(" ")).toMatch(/No fetched review page was available, so no ratings are claimed/i);
+    expect(plain.solution_angle.cautions.join(" ")).toMatch(/No fetched social\/community page was available/i);
+  });
+
   it("degrades honestly when a fetched page fails or search errors", async () => {
     const broken = await startWebFixture({ results: "broken" });
     env = await createTestEnv({
@@ -442,7 +684,7 @@ describe("cited company research with a configured web provider", () => {
     expect(jobsCard2.run).toMatchObject({ searched_web: true, web_status: "error", web_count: 0, vaultio_match_count: 1, vaultio_external_count: 1 });
     expect(jobsCard2.run.web_message).toMatch(/Web search failed/i);
     const jobs2Message = jobs2.body.data.messages.at(-1).content;
-    expect(jobs2Message).toMatch(/Web search \(unverified leads\): 0/);
+    expect(jobs2Message).toMatch(/Job boards & web \(unverified leads\): 0/);
 
     const externalJob2 = jobsCard2.run.jobs.find((job: any) => job.source === "vaultio_external_cache");
     const research2 = await env.json("/api/talent/research", { method: "POST", cookie: maya2, body: { sourced_job_id: externalJob2.id } });

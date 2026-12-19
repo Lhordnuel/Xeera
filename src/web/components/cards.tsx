@@ -9,6 +9,7 @@ import type {
   JobSourcingRun,
   JobsCard,
   MessageAction,
+  SourcedJob,
   MissionProgressCard,
   MissionView,
   PitchDraft,
@@ -267,6 +268,11 @@ function jobSourceLabel(source: string): string {
   return "Web · unverified";
 }
 
+function jobBoardLabel(job: SourcedJob): string {
+  if (job.source === "web_search") return job.board ? `${job.board} · unverified` : job.source_label;
+  return jobSourceLabel(job.source);
+}
+
 function jobSourceClass(source: string): string {
   if (source === "vaultio_match") return "pill-proven";
   if (source === "vaultio_external_cache") return "pill-partial";
@@ -278,8 +284,8 @@ export function JobsCardView({ card, actions }: { card: JobsCard; actions: CardA
   return (
     <section className="card">
       <header className="card-head">
-        <span className="card-kicker">Sourced jobs</span>
-        <span className="card-meta">{run.vaultio_match_count} Vaultio · {run.vaultio_external_count} cached · {run.web_count} web</span>
+        <span className="card-kicker">Shortlisted jobs</span>
+        <span className="card-meta">{run.jobs.length} hand-picked · {run.vaultio_match_count} Vaultio · {run.vaultio_external_count} cached · {run.web_count} board/web</span>
       </header>
       {run.web_message ? <p className="muted small card-note">{run.web_message}</p> : null}
       {run.jobs.length === 0 ? <p className="muted small">No jobs came back. Check your Vaultio profile skills and target roles.</p> : null}
@@ -291,8 +297,9 @@ export function JobsCardView({ card, actions }: { card: JobsCard; actions: CardA
                 <div className="job-title">{job.title}</div>
                 <div className="muted small">{[job.company, job.location, job.salary, job.job_type].filter(Boolean).join(" · ") || job.source_label}</div>
               </div>
-              <span className={`pill ${jobSourceClass(job.source)}`}>{jobSourceLabel(job.source)}</span>
+              <span className={`pill ${jobSourceClass(job.source)}`}>{jobBoardLabel(job)}</span>
             </div>
+            {job.match_reasons.length ? <p className="small muted">Why it made the cut: {job.match_reasons.slice(0, 3).join(" · ")}</p> : null}
             {job.snippet ? <p className="small job-snippet">{job.snippet}</p> : null}
             <p className="muted small">{job.caveat}</p>
             <div className="job-actions">
@@ -364,7 +371,7 @@ export function ResearchCardView({ card, actions }: { card: { type: "company_res
       ) : null}
 
       {report.sections.map((section, sectionIndex) => (
-        <details key={sectionIndex} className="card-block details" open={sectionIndex === 0}>
+        <details key={sectionIndex} className="card-block details" open={sectionIndex === 0 || /customers and employees say|people say publicly/i.test(section.heading)}>
           <summary><h4>{section.heading}</h4></summary>
           <ul className="claim-list">
             {section.claims.map((claim) => (
@@ -409,6 +416,23 @@ export function ResearchCardView({ card, actions }: { card: { type: "company_res
                 </li>
               ))}
             </ul>
+          ) : null}
+          {(report.enrichment.decision_makers ?? []).length > 0 ? (
+            <div className="card-block">
+              <h4>Top people to pitch</h4>
+              <ul className="claim-list">
+                {(report.enrichment.decision_makers ?? []).map((contact, index) => (
+                  <li key={index}>
+                    <span>
+                      <b>{contact.name ?? "Unnamed contact"}</b>
+                      {contact.role ? ` — ${contact.role}` : ""}
+                      {contact.email ? <> · {contact.email}</> : contact.linkedin_url ? <> · <a href={contact.linkedin_url} target="_blank" rel="noreferrer">profile</a></> : null}
+                      <div className="muted small">{contact.caveat}</div>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
           ) : null}
           {report.enrichment.contacts.length > 0 ? (
             <ul className="claim-list">
@@ -535,6 +559,15 @@ export function PitchCardView({ pitch: initialPitch, actions }: { pitch: PitchDr
     }
   }
 
+  async function copyRecipientDraft(subject: string, body: string) {
+    try {
+      await navigator.clipboard.writeText(`Subject: ${subject}\n\n${body}`);
+      actions.toast("good", "Recipient draft copied. Still not sent by Xeera.");
+    } catch {
+      actions.toast("bad", "Couldn't access the clipboard in this browser.");
+    }
+  }
+
   async function download(format: "text" | "markdown") {
     setBusy(true); setError(null);
     try {
@@ -591,6 +624,25 @@ export function PitchCardView({ pitch: initialPitch, actions }: { pitch: PitchDr
           <pre className="pitch-body">{pitch.body}</pre>
         </>
       )}
+
+      {(pitch.recipient_drafts ?? []).length > 0 ? (
+        <details className="card-block details" open>
+          <summary><h4>Personalised drafts for {pitch.recipient_drafts!.length} people to pitch</h4></summary>
+          <ul className="plain-list">
+            {pitch.recipient_drafts!.map((draft, index) => (
+              <li key={index}>
+                <b>{draft.recipient.name ?? "Unnamed contact"}</b>
+                {draft.recipient.role ? ` — ${draft.recipient.role}` : ""}
+                {draft.recipient.email ? ` · ${draft.recipient.email}` : draft.recipient.linkedin_url ? <> · <a href={draft.recipient.linkedin_url} target="_blank" rel="noreferrer">profile</a></> : null}
+                <div>
+                  <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void copyRecipientDraft(draft.subject, draft.body)}>Copy this draft</button>
+                </div>
+                <div className="muted small">{draft.recipient.caveat}</div>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
 
       {pitch.evidence_used.length > 0 ? (
         <div className="card-block">

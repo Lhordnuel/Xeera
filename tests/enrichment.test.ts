@@ -331,6 +331,8 @@ describe("company + outreach enrichment", () => {
       source_url: "https://brightsmile.co.uk/team",
     });
     expect(result!.contacts[0].caveat).toMatch(/never contacts anyone automatically/i);
+    expect(result!.decision_makers?.map((contact) => contact.name)).toEqual(["Jane Doe", "Bob Jones"]);
+    expect(result!.decision_makers?.[0]).toMatchObject({ email: "jane@brightsmile.co.uk", role: "Head of Talent Acquisition" });
     expect(result!.disclosure).toMatch(/not verified consent/i);
 
     // Hunter failure is reported as a notice, not a crash, and Sprout data survives.
@@ -345,6 +347,34 @@ describe("company + outreach enrichment", () => {
     expect(degraded!.contacts).toEqual([]);
     expect(degraded!.providers_used).toEqual(["sprouts"]);
     expect(degraded!.notices.join(" ")).toMatch(/Hunter enrichment failed/i);
+  });
+
+  it("does not label unrelated public contacts as hiring decision-makers", async () => {
+    const origin = await listen((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/v2/domain-search") {
+        json(res, 200, {
+          data: {
+            organization: { name: "BrightSmile Software" },
+            emails: [
+              { value: "dev@brightsmile.co.uk", first_name: "Dev", last_name: "One", position: "Software Engineer", confidence: 80 },
+              { value: "data@brightsmile.co.uk", first_name: "Data", last_name: "Two", position: "Data Analyst", confidence: 70 },
+            ],
+          },
+        });
+        return;
+      }
+      json(res, 404, {});
+    });
+    const result = await enrichCompanyResearch({
+      config: baseEnrichment({ hunter: { apiKey: "hunter-key", baseUrl: `${origin}/v2` } }),
+      company: "BrightSmile Software",
+      jobUrl: "https://brightsmile.co.uk/careers/account-executive",
+      citations: [],
+    });
+    expect(result!.contacts).toHaveLength(2);
+    expect(result!.decision_makers).toEqual([]);
+    expect(result!.notices.join(" ")).toMatch(/No public hiring decision-maker was found/i);
   });
 
   it("uses Monid free-tier people search + people enrichment when Hunter is not configured", async () => {
