@@ -168,7 +168,7 @@ from the Worker's static assets (`dist/`), and Supabase Postgres as the database
   (optional LLM gateway — see below), `DEEPSEEK_API_KEY` (optional fallback
   model when Nexus fails), `RESEND_API_KEY` (password-reset emails;
   sender is `XEERA_EMAIL_FROM`, set in `wrangler.jsonc` to
-  `Xeera <hello@update.vaultio.site>` on the verified Vaultio sending domain)
+  `Xeera <hello@xeer.vaultio.tech>` on the verified Xeera sending domain)
   and optionally `DATABASE_URL` (fallback if
   not using Hyperdrive), search-provider keys (`TAVILY_API_KEY` /
   `BRAVE_API_KEY` / `SERPER_API_KEY` / `FIRECRAWL_API_KEY` / `MONID_API_KEY`)
