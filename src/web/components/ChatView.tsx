@@ -15,6 +15,7 @@ import type {
 } from "../../shared/domain";
 import { api, errorMessage } from "../api";
 import { formatWhen, startVaultioOAuth } from "../oauth";
+import { remainingPaceMs, replyPaceMs, waitMs } from "../replyPace";
 import type { SessionInfo } from "../types";
 import { XeeraFace } from "./XeeraFace";
 import {
@@ -356,6 +357,7 @@ export function ChatView({
     };
     setMessages((prev) => [...prev, optimistic]);
     sendingRef.current = true;
+    const startedAt = Date.now();
     try {
       const result = await api.post<{ conversation: ConversationSummary; messages: MessageView[]; mission: MissionView | null }>(
         `/api/conversations/${conversationId}/messages`,
@@ -369,6 +371,10 @@ export function ChatView({
           client_message_id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
         },
       );
+      // Let quick replies land at a human pace instead of popping in at once.
+      const reply = result.messages[result.messages.length - 1];
+      const hold = remainingPaceMs(replyPaceMs(reply?.role === "assistant" ? reply.content : ""), Date.now() - startedAt);
+      if (hold > 0) await waitMs(hold);
       setMessages(result.messages);
       const list = await api.get<ConversationSummary[]>("/api/conversations").catch(() => null);
       if (list) setConversations(list);

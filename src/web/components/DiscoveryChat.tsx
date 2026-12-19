@@ -3,6 +3,7 @@ import { api, ApiError, errorMessage } from "../api";
 import { friendlyOAuthError } from "../oauth";
 import type { DiscoveryOAuthStart, DiscoveryView } from "../types";
 import vaultioLogo from "../assets/vaultio-logo.webp";
+import { remainingPaceMs, replyPaceMs, waitMs } from "../replyPace";
 import { XeeraFace } from "./XeeraFace";
 
 const SUGGESTIONS = [
@@ -95,8 +96,13 @@ export function DiscoveryChat({
           }
         : current,
     );
+    const startedAt = Date.now();
     try {
       const next = await api.post<DiscoveryView>("/api/discovery/messages", { content });
+      // Keep the typing dots up long enough that a fast reply still feels read.
+      const reply = next.messages[next.messages.length - 1];
+      const hold = remainingPaceMs(replyPaceMs(reply?.role === "assistant" ? reply.content : ""), Date.now() - startedAt);
+      if (hold > 0) await waitMs(hold);
       setView(next);
     } catch (err) {
       setView((current) =>
