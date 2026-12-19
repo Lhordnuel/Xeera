@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import {
   TEST_PASSWORD,
   MAYA_ID,
@@ -20,10 +22,29 @@ import { computeNextRunAt, describeCadence } from "../src/server/schedules/servi
 void TEST_PASSWORD; void MAYA_ID; void ACME_ORG_ID;
 
 let env: TestEnv | null = null;
+let modelServer: { url: string; close: () => Promise<void> } | null = null;
 afterEach(async () => {
   if (env) await env.cleanup();
   env = null;
+  if (modelServer) await modelServer.close();
+  modelServer = null;
 });
+
+async function startModelServer(content: string): Promise<{ url: string; close: () => Promise<void> }> {
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    url: `http://127.0.0.1:${port}/v1`,
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  };
+}
 
 function registerTalentKey(target: TestEnv, scopes: string[] = [...TALENT_SCOPES]): void {
   target.fake.state.acceptedKeys.set(TALENT_API_KEY, { accountType: "talent", scopes });
@@ -394,14 +415,26 @@ describe("talent flow through chat", () => {
     const toolNames = (await env.services.db.all<any>(`SELECT DISTINCT tool_name FROM tool_executions WHERE organization_id = ?`, TALENT_ORG_ID))!.map((row) => row.tool_name);
     expect(toolNames).toEqual(expect.arrayContaining(["vaultio.talent_profile", "vaultio.talent_evidence"]));
 
-    // Jobs: Vaultio first, web not configured.
-    const jobsResponse = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "find jobs" } });
+    // Jobs: Xeera first asks which source to scan, then scans only the chosen one.
+    const scopeQuestion = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "find jobs" } });
+    const scopeMessage = scopeQuestion.body.data.messages.at(-1);
+    expect(scopeMessage.content).toMatch(/where do you want the jobs from/i);
+    expect(scopeMessage.metadata.actions).toEqual([
+      expect.objectContaining({ kind: "source_jobs", job_scope: "vaultio" }),
+      expect.objectContaining({ kind: "source_jobs", job_scope: "web" }),
+    ]);
+    const jobsResponse = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "Vaultio jobs", action: "source_jobs", job_scope: "vaultio" },
+    });
     const jobsMessage = jobsResponse.body.data.messages.at(-1);
     const jobsCard = jobsMessage.metadata.cards.find((card: any) => card.type === "jobs");
     expect(jobsCard).toBeTruthy();
     expect(jobsCard.run).toMatchObject({
+      scope: "vaultio",
       searched_web: false,
-      web_status: "not_configured",
+      web_status: "skipped",
       vaultio_match_count: 1,
       vaultio_external_count: 1,
       web_count: 0,
@@ -409,7 +442,8 @@ describe("talent flow through chat", () => {
     expect(jobsCard.run.jobs).toHaveLength(2);
     expect(jobsCard.run.jobs[0]).toMatchObject({ source: "vaultio_match", confidence: "vaultio_recommended", title: "Senior Account Executive" });
     expect(jobsCard.run.jobs[1]).toMatchObject({ source: "vaultio_external_cache", confidence: "vaultio_cache_keyword_ranked", company: "BrightSmile Software" });
-    expect(jobsMessage.content).toMatch(/Job boards & web \(not configured\): 0/);
+    expect(jobsMessage.content).toMatch(/Vaultio matches: 1 found/);
+    expect(jobsMessage.content).toMatch(/Vaultio cached listings: 1 found/);
     expect(jobsMessage.metadata.actions.every((action: any) => action.kind === "research_job" && action.job_id)).toBe(true);
 
     // Research the Vaultio match (job 0).
@@ -543,6 +577,64 @@ describe("talent flow through chat", () => {
     expect(computer.body.data.integration).toMatchObject({ account_type: "talent", status: "active" });
   });
 
+  it("answers a plain greeting or casual comment without dumping workflow cards", async () => {
+    modelServer = await startModelServer("Hey — what's on your mind?");
+    env = await createTestEnv({
+      config: {
+        model: { provider: "openai-compatible", apiKey: "test-key", baseUrl: modelServer.url, name: "test-model", timeoutMs: 3000 },
+      },
+    });
+    registerTalentKey(env);
+    const maya = await env.login("maya@talent.xeera.dev");
+    await connectTalentVaultio(env);
+    const conversationId = await completeIntake(env, maya);
+
+    // Get to the exact state from the bug report: jobs sourced, company
+    // researched, no pitch yet (the flow is parked on the pitch step).
+    const jobsResponse = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "find jobs", action: "source_jobs", job_scope: "vaultio" },
+    });
+    const jobsMessage = jobsResponse.body.data.messages.at(-1);
+    const jobsCard = jobsMessage.metadata.cards.find((card: any) => card.type === "jobs");
+    expect(jobsCard).toBeTruthy();
+    const jobId = jobsCard.run.jobs[0].id;
+    const research = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "Research this job", action: "research_job", job_id: jobId },
+    });
+    expect(research.status).toBe(200);
+    const countResearch = async () => (await env!.services.db.get<any>(`SELECT COUNT(*) AS count FROM research_reports WHERE organization_id = ?`, TALENT_ORG_ID)).count;
+    const before = await countResearch();
+
+    // "hey" is just a greeting: a short human reply, no cards, no action chips,
+    // and no new research run.
+    const greeting = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "hey" },
+    });
+    expect(greeting.status).toBe(200);
+    const greetingMessage = greeting.body.data.messages.at(-1);
+    expect(greetingMessage.content).toBe("Hey — what's on your mind?");
+    expect(greetingMessage.metadata.cards ?? []).toEqual([]);
+    expect(greetingMessage.metadata.actions ?? []).toEqual([]);
+    expect(await countResearch()).toBe(before);
+
+    // Casual phrasing containing "look into" must not hijack a research run.
+    const casual = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "I'll look into it later, just thinking out loud" },
+    });
+    expect(casual.status).toBe(200);
+    expect(casual.body.data.messages.at(-1).metadata.cards ?? []).toEqual([]);
+    expect(casual.body.data.messages.at(-1).metadata.actions ?? []).toEqual([]);
+    expect(await countResearch()).toBe(before);
+  });
+
   it("auto-continues the next step on short replies and can research the cached external job", async () => {
     env = await createTestEnv();
     registerTalentKey(env);
@@ -556,7 +648,13 @@ describe("talent flow through chat", () => {
     expect(last.metadata.cards.some((card: any) => card.type === "verification_report")).toBe(true);
 
     const next = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "next" } });
-    const jobsCard = next.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
+    expect(next.body.data.messages.at(-1).content).toMatch(/where do you want the jobs from/i);
+    const sourced = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "Vaultio jobs", action: "source_jobs", job_scope: "vaultio" },
+    });
+    const jobsCard = sourced.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
     expect(jobsCard).toBeTruthy();
     const externalJob = jobsCard.run.jobs.find((job: any) => job.source === "vaultio_external_cache");
 
@@ -582,13 +680,93 @@ describe("talent flow through chat", () => {
     expect(drafted.body.data.messages.at(-1).metadata.cards[0].type).toBe("pitch");
   });
 
+  it("asks for a job source before scanning and honours typed, chipped and API choices", async () => {
+    env = await createTestEnv();
+    registerTalentKey(env);
+    const maya = await env.login("maya@talent.xeera.dev");
+    await connectTalentVaultio(env);
+    const conversationId = await completeIntake(env, maya);
+
+    // Asking for jobs only asks the source question — nothing is scanned or saved.
+    const asked = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "find jobs" },
+    });
+    const questionMessage = asked.body.data.messages.at(-1);
+    expect(questionMessage.metadata.job_scope_prompt).toBe(true);
+    expect(questionMessage.metadata.cards ?? []).toEqual([]);
+    expect((await env.json("/api/talent/jobs", { cookie: maya })).body.data).toBeNull();
+    expect(env.fake.requests.filter((request) => request.route === "GET /talent/jobs/matches")).toHaveLength(0);
+
+    // A typed scope reply (no action or job_scope field) is honoured.
+    const webReply = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "across the net" },
+    });
+    const webMessage = webReply.body.data.messages.at(-1);
+    const webCard = webMessage.metadata.cards.find((card: any) => card.type === "jobs");
+    expect(webCard.run).toMatchObject({
+      scope: "web",
+      searched_web: false,
+      web_status: "not_configured",
+      vaultio_match_count: 0,
+      vaultio_external_count: 0,
+      web_count: 0,
+    });
+    // Nothing came back from the web, so the reply offers the other source.
+    expect(webMessage.metadata.actions).toEqual([
+      expect.objectContaining({ kind: "source_jobs", job_scope: "vaultio" }),
+    ]);
+    expect(env.fake.requests.filter((request) => request.route === "GET /talent/jobs/matches")).toHaveLength(0);
+
+    // Choosing the other chip reads only Vaultio and shortlists its two roles.
+    const vaultioReply = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "Try Vaultio jobs", action: "source_jobs", job_scope: "vaultio" },
+    });
+    const vaultioCard = vaultioReply.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
+    expect(vaultioCard.run).toMatchObject({
+      scope: "vaultio",
+      searched_web: false,
+      web_status: "skipped",
+      vaultio_match_count: 1,
+      vaultio_external_count: 1,
+      web_count: 0,
+    });
+    expect(vaultioCard.run.jobs).toHaveLength(2);
+
+    // Typed "find jobs across the net" sources the web directly, without asking again.
+    const typedWeb = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "find jobs across the net" },
+    });
+    const typedWebMessage = typedWeb.body.data.messages.at(-1);
+    expect(typedWebMessage.content).toMatch(/job boards and the wider web/);
+    expect(typedWebMessage.metadata.cards.find((card: any) => card.type === "jobs").run.scope).toBe("web");
+
+    // Direct API: scope must be "vaultio" or "web"; default is "vaultio".
+    const bad = await env.json("/api/talent/jobs/source", { method: "POST", cookie: maya, body: { scope: "everything" } });
+    expect(bad.status).toBe(400);
+    expect(bad.body.error.code).toBe("validation_error");
+    const apiWeb = await env.json("/api/talent/jobs/source", { method: "POST", cookie: maya, body: { scope: "web" } });
+    expect(apiWeb.status).toBe(200);
+    expect(apiWeb.body.data).toMatchObject({ scope: "web", searched_web: false, vaultio_match_count: 0, vaultio_external_count: 0 });
+    const apiDefault = await env.json("/api/talent/jobs/source", { method: "POST", cookie: maya, body: {} });
+    expect(apiDefault.status).toBe(200);
+    expect(apiDefault.body.data).toMatchObject({ scope: "vaultio", web_status: "skipped" });
+  });
+
   it("keeps talent artifacts tenant-isolated and personal", async () => {
     env = await createTestEnv();
     registerTalentKey(env);
     const maya = await env.login("maya@talent.xeera.dev");
     await connectTalentVaultio(env);
     const conversationId = await completeIntake(env, maya);
-    const messages = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "find jobs" } });
+    const messages = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "find jobs", action: "source_jobs", job_scope: "vaultio" } });
     const jobsCard = messages.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
     const jobId = jobsCard.run.jobs[0].id;
     const researchResponse = await env.json(`/api/talent/research`, { method: "POST", cookie: maya, body: { sourced_job_id: jobId } });
@@ -880,7 +1058,7 @@ describe("account management and pitch editing", () => {
     const maya = await env.login("maya@talent.xeera.dev");
     await connectTalentVaultio(env);
     const conversationId = await completeIntake(env, maya);
-    await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "find jobs" } });
+    await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "find jobs", action: "source_jobs", job_scope: "vaultio" } });
     const jobs = await env.json("/api/talent/jobs", { cookie: maya });
     const jobId = jobs.body.data.jobs[0].id;
     const research = await env.json("/api/talent/research", { method: "POST", cookie: maya, body: { sourced_job_id: jobId } });

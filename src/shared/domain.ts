@@ -274,6 +274,8 @@ export interface ConversationSummary {
   last_message: string | null;
 }
 
+export type JobScope = "vaultio" | "web";
+
 export type MessageActionKind =
   | "screen_role"
   | "open_report"
@@ -300,6 +302,8 @@ export interface MessageAction {
   mission_id?: string;
   candidate_id?: string;
   job_id?: string;
+  /** For source_jobs actions: which source the candidate chose. */
+  job_scope?: JobScope;
   report_id?: string;
   pitch_id?: string;
   /** Optional free-form prompt sent as the user's next message when clicked. */
@@ -850,6 +854,8 @@ export interface SourcedJob {
 export interface JobSourcingRun {
   id: string;
   organization_id: string;
+  /** Which source the candidate chose: Vaultio jobs or across the net. Legacy runs use "all". */
+  scope: JobScope | "all";
   provider: string;
   searched_web: boolean;
   web_status: "ok" | "not_configured" | "error" | "skipped";

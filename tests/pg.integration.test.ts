@@ -81,7 +81,11 @@ describe.skipIf(!RUN)("Postgres (Supabase) runtime", () => {
     expect(profile.body.data.step).toBe("jobs");
 
     // Jobs → research → pitch → edit → approve → export.
-    const jobsResponse = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "find jobs" } });
+    const jobsResponse = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "find jobs", action: "source_jobs", job_scope: "vaultio" },
+    });
     const jobsCard = jobsResponse.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
     expect(jobsCard.run.jobs).toHaveLength(2);
     const jobId = jobsCard.run.jobs[0].id;
@@ -118,13 +122,13 @@ describe.skipIf(!RUN)("Postgres (Supabase) runtime", () => {
     expect(await env.services.worker.tickSchedules(new Date())).toBe(1);
     const schedules = await env.json("/api/schedules", { cookie: maya });
     expect(schedules.body.data[0]).toMatchObject({ id: scheduleId, last_status: "ok" });
-    expect(schedules.body.data[0].last_result).toMatch(/I found \*\*2\*\* jobs/i);
+    expect(schedules.body.data[0].last_result).toMatch(/I hand-picked \*\*2\*\* roles/i);
     const conversations = await env.json("/api/conversations", { cookie: maya });
     expect(conversations.body.data.some((item: any) => item.title === "Scheduled: PG schedule")).toBe(true);
 
     // Activity + computer snapshot + ledger reflect real rows.
     const computer = await env.json("/api/computer", { cookie: maya });
-    expect(computer.body.data.counts).toMatchObject({ research_reports: 1, sourced_jobs: 4, schedules: 1 });
+    expect(computer.body.data.counts).toMatchObject({ research_reports: 1, sourced_jobs: 2, schedules: 1 });
     expect(computer.body.data.activity.map((event: any) => event.kind)).toEqual(expect.arrayContaining([
       "talent.intake_completed", "talent.report_generated", "talent.jobs_sourced", "talent.research_completed",
       "talent.pitch_approved", "schedule.ran",

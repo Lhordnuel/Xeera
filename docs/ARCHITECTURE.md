@@ -316,9 +316,13 @@ actually exists, never from a requested flag.
    profile/intake skills without evidence; verification steps are deep links
    into Vaultio (`/vaultio-verified`, `/profile`, `/jobs`). Missing evidence is
    never presented as inability.
-4. **Job sourcing** (`service.ts#sourceJobs`): Vaultio recommendations →
-   Vaultio cached external listings → optional web-search leads
-   (`web_result_unverified`), persisted in `job_sourcing_runs` / `sourced_jobs`.
+4. **Job sourcing** (`service.ts#sourceJobs`): the candidate first chooses a
+   source (`vaultio` or `web`); only the chosen branch runs. `vaultio` reads
+   Vaultio recommendations and cached external listings, `web` scans job boards
+   and the wider web as `web_result_unverified` leads (no Vaultio call), and
+   either curates to a shortlist of up to five before persisting in
+   `job_sourcing_runs` / `sourced_jobs` with the chosen `scope` (`all` marks
+   legacy pre-choice runs).
 5. **Company research** (`research.ts` + `research/provider.ts`): for web leads
    the listing page is fetched and stored as the listing text (falling back to
    the search snippet, labelled `search_result`). The pluggable provider

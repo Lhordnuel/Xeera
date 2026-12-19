@@ -2893,3 +2893,77 @@ a.lp-textlink { text-decoration: none; }
   .lp-hourglass:hover .lp-hourglass-canvas,
   .lp-hourglass:active .lp-hourglass-canvas { transform: none; }
 }
+
+/* --------------------------------------------------------------------------
+   Live working feedback: animated "Xeera is on it" row, pulsing in-flight
+   pills, shimmering progress and inline spinners. Subtle, and disabled when
+   the visitor prefers reduced motion.
+   -------------------------------------------------------------------------- */
+.working-row { animation: working-in 0.22s ease-out; }
+.working-bubble {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+}
+.working-bubble .typing { padding: 0; }
+.working-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 1px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted-fg);
+  white-space: nowrap;
+}
+.working-ellipsis { display: inline-flex; }
+.working-ellipsis i {
+  font-style: normal;
+  animation: working-dot 1.2s ease-in-out infinite;
+}
+.working-ellipsis i:nth-child(2) { animation-delay: 0.18s; }
+.working-ellipsis i:nth-child(3) { animation-delay: 0.36s; }
+@keyframes working-dot {
+  0%, 100% { opacity: 0.2; }
+  50% { opacity: 1; }
+}
+@keyframes working-in {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.working-inline { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 0; }
+
+.pill-live { gap: 5px; }
+.pill-live::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: live-pulse 1.1s ease-in-out infinite;
+}
+@keyframes live-pulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.8); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+.pill-not_started, .pill-started, .pill-retrying { background: var(--warning-soft); color: var(--warning-text); }
+
+.progress-live {
+  background-image: linear-gradient(90deg, var(--primary), hsl(210 92% 49%), var(--primary));
+  background-size: 200% 100%;
+  animation: progress-shimmer 1.4s linear infinite;
+}
+@keyframes progress-shimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}
+
+.spinner-sm { width: 12px; height: 12px; border-width: 2px; }
+.send-btn .spinner { border-color: rgba(255, 255, 255, 0.45); border-top-color: #ffffff; }
+.send-btn[aria-busy="true"]:disabled { opacity: 0.85; cursor: progress; }
+.composer-working { box-shadow: 0 0 0 3px rgb(47 108 242 / 0.10); }
+
+@media (prefers-reduced-motion: reduce) {
+  .working-row, .working-ellipsis i, .working-bubble .typing span,
+  .pill-live::before, .progress-live, .spinner { animation: none !important; }
+}

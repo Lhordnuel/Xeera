@@ -5,6 +5,7 @@ import {
   boardForUrl,
   buildBoardQuery,
   buildFallbackJobQuery,
+  isLikelyJobSearchPage,
   normalizeListingUrl,
   parseBoardListing,
 } from "../src/server/talent/jobBoards";
@@ -60,6 +61,36 @@ describe("job board sourcing helpers", () => {
     expect(normalizeListingUrl("ftp://wellfound.com/jobs/1")).toBeNull();
     expect(normalizeListingUrl("javascript:alert(1)")).toBeNull();
     expect(normalizeListingUrl(null)).toBeNull();
+  });
+
+  it("rejects job-board search and aggregator pages that are not single vacancies", () => {
+    expect(isLikelyJobSearchPage({
+      title: "Top Hybrid Software Engineer Jobs in San Francisco, CA",
+      url: "https://www.ziprecruiter.com/Jobs/Hybrid-Software-Engineer",
+      snippet: "Job Title, Company or Keyword Fully RemoteHybridOn Site No Results Found",
+    })).toBe(true);
+    expect(isLikelyJobSearchPage({
+      title: "Senior Software Engineer Jobs in London",
+      url: "https://www.linkedin.com/jobs/search?keywords=software%20engineer",
+      snippet: "Find the latest openings.",
+    })).toBe(true);
+    expect(isLikelyJobSearchPage({
+      title: "Search results",
+      url: "https://example.com/jobs?q=engineer",
+      snippet: "Browse jobs near you.",
+    })).toBe(true);
+
+    // Real single listings and company careers pages still pass.
+    expect(isLikelyJobSearchPage({
+      title: "Senior Account Executive at BrightSmile Software | Wellfound",
+      url: "https://wellfound.com/jobs/1001",
+      snippet: "Senior Account Executive at BrightSmile Software. Remote. B2B Sales and CRM.",
+    })).toBe(false);
+    expect(isLikelyJobSearchPage({
+      title: "Careers at BrightSmile Software",
+      url: "https://brightsmile.example.test/careers",
+      snippet: "BrightSmile Software is hiring Sales Closers.",
+    })).toBe(false);
   });
 
   it("parses listings without inventing fields that are not present", () => {

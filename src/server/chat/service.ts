@@ -6,6 +6,7 @@ import type {
   ConversationSummary,
   IntakeProgressCard,
   IntegrationView,
+  JobScope,
   JobSourcingRun,
   MessageAction,
   MessageCard,
@@ -78,6 +79,7 @@ const postMessageSchema = z.object({
   role_id: z.string().regex(UUID_RE).optional(),
   action: z.string().max(40).optional(),
   job_id: z.string().max(100).optional(),
+  job_scope: z.enum(["vaultio", "web"]).optional(),
   research_report_id: z.string().max(100).optional(),
   pitch_id: z.string().max(100).optional(),
   timezone_offset_minutes: z.number().int().min(-840).max(840).optional(),
@@ -129,13 +131,36 @@ const TALENT_HELP_TEXT_RE = /\b(what can you do|how does this work|what should i
 const CONNECT_RE = /\b(connect|reconnect|link)\b[^.!?]{0,20}\bvaultio\b/i;
 const REFRESH_RE = /\b(refresh|update|regenerate|recheck|re-check|show|view|see|read|check)\b[^.!?]{0,40}\b(report|evidence|verification|verified skills?)\b|\bmy (verified |verification )?report\b|\bevidence check\b/i;
 const JOBS_RE = /\b(find|source|search for|look for|show|get|fetch|refresh|see|more|any)\b[^.!?]{0,30}\b(jobs?|roles?|openings?|positions?|matches|vacanc(?:y|ies))\b|\bjob matches\b|\bsource jobs\b|\bfind (me )?(a )?job\b/i;
-const RESEARCH_RE = /\b(research|company report|deep dive|investigate|look into|company research|background check)\b/i;
-const PITCH_RE = /\b(draft|write|create|prepare|make|update|redo)\b[^.!?]{0,30}\b(pitch|cover letter|application|intro|email)\b|\bpitch draft\b|\bdraft my pitch\b|\bcover letter\b/i;
-const APPROVE_RE = /\b(approve|approved|looks good|looks great|sign off|ship it|send it)\b/i;
+const RESEARCH_RE = /^(?:\s*(?:please|can you|could you|would you|will you|go ahead and|i want you to|i need you to)\s+)*(?:research|investigate|look into|deep[- ]dive(?:\s+into)?)\b|\b(?:company research|company report|background check)\b|\bresearch job\s*#?\d+\b/i;
+const PITCH_RE = /\b(draft|write|create|prepare|make|update|redo)\b[^.!?]{0,30}\b(pitch|cover letter|application|intro|outreach email|application email)\b|\bpitch draft\b|\bdraft my pitch\b|\bcover letter\b/i;
+const APPROVE_RE = /^(?:yes[,\s]+)?(?:i\s+)?(?:approve(?:d)?(?:\s+(?:it|the pitch|this pitch|draft))?|looks (?:good|great)(?:\s+to me)?|sign off|ship it|send it)[\s!.]*$/i;
 const CHANGES_RE = /^(?:please\s+)?(?:request\s+)?changes?\s*[:\-–—]\s*(.+)$/is;
 const SCHEDULE_RE = /\b(schedule|schedules|remind me|every day|every morning|every week|every month|daily|weekly|monthly|every (sunday|monday|tuesday|wednesday|thursday|friday|saturday))\b/i;
 const NEXTISH_RE = /^(ok(ay)?|next|continue|go ahead|yes|sure|sounds good|do it|please do|ready|yep|yup)[\s!.]*$/i;
+
+/** Which source the candidate chose for job sourcing: their Vaultio account or across the net. */
+const WEB_SCOPE_RE = /\b(?:across\s+the\s+(?:net|web)|the\s+(?:net|web)|internet|job\s+boards?|boards?|online|anywhere|everywhere|external|open\s+web|wider\s+web|whole\s+web)\b/i;
+const VAULTIO_SCOPE_RE = /\bvaultio\b/i;
+export function parseJobScope(content: string): JobScope | null {
+  const text = content.trim();
+  if (!text) return null;
+  const web = WEB_SCOPE_RE.test(text);
+  const vaultio = VAULTIO_SCOPE_RE.test(text);
+  if (web && !vaultio) return "web";
+  if (vaultio && !web) return "vaultio";
+  if (web && vaultio) {
+    if (/\b(?:not|skip|no|without|instead\s+of)\s+(?:the\s+)?vaultio\b/i.test(text)) return "web";
+    if (/\b(?:vaultio\s+only|only\s+vaultio|(?:from|in|on)\s+vaultio)\b/i.test(text)) return "vaultio";
+    return null;
+  }
+  return null;
+}
 const GREETING_RE = /^(?:hi|hey|hello|yo|sup|good (?:morning|afternoon|evening)|how are you|how'?s it going|what'?s up)\b/i;
+// Whole-message greeting/small talk. Unlike GREETING_RE this never matches a
+// message that goes on to ask for something ("hey, find me jobs"), so a plain
+// "hey" can be answered as conversation without firing a workflow or attaching
+// a card the person didn't ask for.
+const SMALL_TALK_RE = /^(?:(?:hi|hey|hello|yo|sup|hiya|howdy|good (?:morning|afternoon|evening)|how are you(?: doing)?|how'?s it going|what'?s up|thanks(?: a lot| so much)?|thank you|cheers|nice|cool|awesome|got it)(?: there| xeera| again)?[\s!,.?~-]*)+$/i;
 const UNSURE_RE = /^(?:i (?:don'?t know|am not sure)|not sure|no idea|what do you (?:recommend|suggest|think))\b/i;
 
 /**
@@ -328,6 +353,15 @@ export class ChatService {
     return reply.text;
   }
 
+  /** Brief, human reply to a plain greeting or "thanks" — no workflow push, no cards. */
+  private async smallTalkReply(conversationId: string, accountType: AccountType, about: string[], deterministic: string): Promise<string> {
+    const system = this.workspaceSystemPrompt(accountType, [
+      "This message is just a greeting, thanks or small talk — not a task. Reply briefly and warmly like a person in 1–2 short sentences. Do not pitch features, list steps, or steer into a workflow unless they ask.",
+      ...about,
+    ]);
+    return this.naturalReply(conversationId, system, deterministic);
+  }
+
   async listConversations(organizationId: string, userId: string): Promise<ConversationSummary[]> {
     const rows = await this.db.all<ConversationRow>(
       `SELECT c.*, (SELECT m.content FROM messages m WHERE m.conversation_id = c.id ORDER BY m.rowid DESC LIMIT 1) AS last_message
@@ -382,7 +416,18 @@ export class ChatService {
    */
   async runPrompt(organizationId: string, userId: string, prompt: string, title: string): Promise<{ conversation_id: string; summary: string }> {
     const conversation = await this.createConversation(organizationId, userId, `Scheduled: ${title}`.slice(0, 120));
-    const result = await this.postMessage(organizationId, userId, conversation.id, { content: prompt });
+    // Scheduled job scans can't ask the source question interactively. Honour
+    // an explicit source in the prompt ("find jobs across the net") and default
+    // to the candidate's own Vaultio jobs otherwise.
+    const scheduledScope = JOBS_RE.test(prompt) ? parseJobScope(prompt) ?? "vaultio" : null;
+    const result = await this.postMessage(
+      organizationId,
+      userId,
+      conversation.id,
+      scheduledScope
+        ? { content: prompt, action: "source_jobs", job_scope: scheduledScope }
+        : { content: prompt },
+    );
     const lastAssistant = [...result.messages].reverse().find((message) => message.role === "assistant");
     return {
       conversation_id: conversation.id,
@@ -929,7 +974,7 @@ export class ChatService {
       "1. You tell me the role you want, in your own words — I'll ask a few quick questions.",
       "2. You connect your Vaultio talent account (approve in Vaultio or paste a key from Vaultio Settings → API access). I only get read access to your own profile, verified evidence and job matches.",
       "3. I read your Vaultio Verified evidence and show you your proven skills and gaps, with deep links to verify more.",
-      "4. I source jobs from Vaultio first and the web second, research companies with cited sources only, and draft a pitch grounded in your verified evidence.",
+      "4. When you want jobs, I first ask whether to scan your Vaultio jobs or the wider net, then source only from that choice, research companies with cited sources and public ratings, and draft a pitch grounded in your verified evidence.",
       "5. You approve the draft, then copy, export or open it in your own mail app. I never send anything myself, and I never invent company claims or upgrade a skill to verified without Vaultio evidence.",
     ].join("\n");
   }
@@ -1001,7 +1046,7 @@ export class ChatService {
         const deterministic = `${this.talentIntro()}\n\nLet's start with your search. ${view.next_question}`;
         const system = this.workspaceSystemPrompt("talent", [
           `Current step: talent intake (before Vaultio is connected). The next intake question is: ${view.next_question}`,
-          "What you can do overall: capture their search brief, read their Vaultio-verified evidence once connected, show proven skills and gaps, source jobs from Vaultio first and the web second, research companies with cited sources, and draft a pitch they approve before export. You never send anything yourself.",
+          "What you can do overall: capture their search brief, read their Vaultio-verified evidence once connected, show proven skills and gaps, ask whether to source jobs from Vaultio or across the net before scanning, research companies with cited sources, and draft a pitch they approve before export. You never send anything yourself.",
           "They asked a question instead of answering the intake question. Answer it like a person with your own take — it's fine to be honest that it depends on what they want — then gently return to the next intake question. Don't pretend their message was saved as an answer.",
           ...about,
         ]);
@@ -1020,7 +1065,7 @@ export class ChatService {
         const system = this.workspaceSystemPrompt("talent", [
           `Current step: talent intake (before Vaultio is connected). The next intake question is: ${view.next_question}`,
           "They sent a side question, comment or greeting instead of answering that question. Respond to what they actually said first like a person — answer it, or give your own honest suggestion if they're unsure — then gently come back to the intake question if it fits. Don't pretend their message was saved as their answer.",
-          "What you can do overall: capture their search brief, read their Vaultio-verified evidence once connected, show proven skills and gaps, source jobs from Vaultio first and the web second, research companies with cited sources, and draft a pitch they approve before export. You never send anything yourself.",
+          "What you can do overall: capture their search brief, read their Vaultio-verified evidence once connected, show proven skills and gaps, ask whether to source jobs from Vaultio or across the net before scanning, research companies with cited sources, and draft a pitch they approve before export. You never send anything yourself.",
           ...about,
         ]);
         const text = await this.naturalReply(conversation.id, system, deterministic);
@@ -1094,6 +1139,11 @@ export class ChatService {
     // 2. Not connected yet.
     if (!active) {
       const reauth = Boolean(integration && (integration.status === "reauthorization_required" || integration.status === "error"));
+      if (!action && SMALL_TALK_RE.test(content)) {
+        const text = await this.smallTalkReply(conversation.id, "talent", about, "Hey — what's on your mind?");
+        await this.assistant(conversation.id, text, this.modelConfigured() ? [] : [{ label: reauth ? "Reconnect Vaultio" : "Connect Vaultio", kind: "connect" }]);
+        return;
+      }
       const deterministic = reauth
         ? "Your Vaultio connection needs attention before I can read your verified evidence. Reconnect your talent account — approve it in Vaultio or paste a fresh talent key from Vaultio Settings → API access."
         : `${TALENT_HELP_RE.test(content) ? `${this.talentIntro()}\n\n` : ""}Connect your Vaultio talent account next. Choose **Connect Vaultio** to approve read-only access in Vaultio, or paste a talent API key from Vaultio → Settings → API access (scopes: talent:profile:read, talent:evidence:read, talent:jobs:read). I never see your Vaultio password or store more than the key needs.`;
@@ -1115,6 +1165,14 @@ export class ChatService {
 
     // 3. Connected: explicit intents first, then step-based continuation.
     try {
+      // Plain "hey" / "thanks" is conversation, not a command: answer briefly
+      // and don't attach the current step's card or action chips.
+      if (!action && !input.job_id && !input.research_report_id && SMALL_TALK_RE.test(content)) {
+        const text = await this.smallTalkReply(conversation.id, "talent", about, "Hey — what's on your mind?");
+        await this.assistant(conversation.id, text, []);
+        return;
+      }
+
       const parsedSchedule = meta ? null : parseScheduleRequest(content);
       if (parsedSchedule) {
         const schedule = await this.schedules.create(organizationId, userId, {
@@ -1149,8 +1207,21 @@ export class ChatService {
         return;
       }
 
+      // Job sourcing never scans on its own: first make the candidate choose
+      // between their Vaultio jobs and roles across the net, then scan only
+      // the chosen source. A typed choice ("find jobs across the net") counts.
+      const pendingScopeQuestion = await this.pendingJobScopeQuestion(conversation.id);
+      const chosenScope: JobScope | null = input.job_scope ?? parseJobScope(content);
       if (action === "source_jobs" || (!meta && JOBS_RE.test(content))) {
-        await this.talentSourceJobs(organizationId, userId, conversation.id, view);
+        if (chosenScope) {
+          await this.talentSourceJobs(organizationId, userId, conversation.id, chosenScope);
+        } else {
+          await this.talentAskJobScope(conversation.id);
+        }
+        return;
+      }
+      if (!meta && pendingScopeQuestion && chosenScope) {
+        await this.talentSourceJobs(organizationId, userId, conversation.id, chosenScope);
         return;
       }
 
@@ -1234,8 +1305,10 @@ export class ChatService {
       const naturalMode = this.modelConfigured();
 
       let stepContext: string[] = [];
-      let stepActions: MessageAction[] = this.talentStatusActions(view);
-      let stepCards: MessageCard[] = [this.intakeCard(view)];
+      // In natural (model) mode a free-form message gets a reply, not a wall of
+      // cards and action chips. Offline/test mode keeps the deterministic hints.
+      let stepActions: MessageAction[] = naturalMode ? [] : this.talentStatusActions(view);
+      let stepCards: MessageCard[] = naturalMode ? [] : [this.intakeCard(view)];
 
       // With a real model configured, only short "ok / go ahead" replies auto-run
       // the next workflow step. Real questions or comments get a real answer
@@ -1246,7 +1319,7 @@ export class ChatService {
       }
 
       if (view.step === "jobs" && (!naturalMode || nextish)) {
-        await this.talentSourceJobs(organizationId, userId, conversation.id, view);
+        await this.talentAskJobScope(conversation.id);
         return;
       }
 
@@ -1256,16 +1329,16 @@ export class ChatService {
           return;
         }
         const run = await this.talent.latestRun(organizationId);
-        stepActions = run
-          ? run.jobs.slice(0, 8).map((job, index) => ({
-              label: `Research ${index + 1}: ${job.title.slice(0, 36)}${job.company ? ` — ${job.company}` : ""}`,
-              kind: "research_job" as const,
-              job_id: job.id,
-            }))
-          : [{ label: "Find jobs", kind: "source_jobs" }];
-        stepCards = run ? [this.jobsCard(run)] : [this.intakeCard(view)];
         stepContext = ["Their verified report is ready and sourced jobs are waiting in the job card. If they're asking which to pick or want a company researched, help them choose — don't claim you ran anything yet."];
         if (!naturalMode) {
+          stepActions = run
+            ? run.jobs.slice(0, 8).map((job, index) => ({
+                label: `Research ${index + 1}: ${job.title.slice(0, 36)}${job.company ? ` — ${job.company}` : ""}`,
+                kind: "research_job" as const,
+                job_id: job.id,
+              }))
+            : [{ label: "Find jobs", kind: "source_jobs" }];
+          stepCards = run ? [this.jobsCard(run)] : [this.intakeCard(view)];
           await this.assistant(
             conversation.id,
             "Your verified report is ready. Pick a job below and I'll research the company with cited sources and a concrete solution angle.",
@@ -1279,22 +1352,20 @@ export class ChatService {
       if (view.step === "pitch" || view.step === "ready") {
         const latest = await this.talent.latestPitch(organizationId);
         if (latest) {
-          if (latest.status === "approved" || !naturalMode || nextish) {
+          if (!naturalMode || nextish) {
             await this.assistant(conversation.id, this.pitchIntro(latest), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(latest)] });
             return;
           }
           stepContext = [`A pitch draft exists (status: ${latest.status}); it has not been sent by Xeera. If they want edits they can say "changes: ..." or approve it — never claim it was sent.`];
-          stepActions = [{ label: "Open pitch", kind: "open_pitch" }];
-          stepCards = [this.pitchCard(latest)];
         } else if (nextish) {
           await this.talentDraftPitch(organizationId, userId, conversation.id, input.research_report_id);
           return;
         } else {
-          const research = await this.talent.latestResearch(organizationId);
-          stepActions = [{ label: "Draft pitch", kind: "draft_pitch" }, ...(research ? [{ label: "Open research", kind: "open_research" as const }] : [])];
-          stepCards = research ? [this.researchCard(research)] : [this.intakeCard(view)];
           stepContext = ["Company research is ready but no pitch draft exists yet. If they ask what's next or want the draft, say you can draft it from their Vaultio-labelled evidence and the cited research — they approve before anything is exportable, and you never send it yourself."];
           if (!naturalMode) {
+            const research = await this.talent.latestResearch(organizationId);
+            stepActions = [{ label: "Draft pitch", kind: "draft_pitch" }, ...(research ? [{ label: "Open research", kind: "open_research" as const }] : [])];
+            stepCards = research ? [this.researchCard(research)] : [this.intakeCard(view)];
             await this.assistant(
               conversation.id,
               "I've researched the company — next I can draft your pitch using only your Vaultio-labelled evidence and the cited research. You'll approve it before anything is exportable, and I never send it myself.",
@@ -1306,8 +1377,9 @@ export class ChatService {
         }
       }
 
-      // Free-form message: answer it naturally with the model, keeping the
-      // current step's actions and brief card available.
+      // Free-form message: answer it naturally with the model. Cards/actions
+      // only appear for explicit commands or completed steps, never just
+      // because a message arrived while the flow was parked on a step.
       const deterministic = this.talentStatusText(view);
       const briefParts = [
         view.intake.desired_role ? `desired role: ${view.intake.desired_role}` : null,
@@ -1317,7 +1389,7 @@ export class ChatService {
         `Current step in the talent flow: ${view.step}. Background (not something to recite): ${deterministic}`,
         ...(briefParts ? [`Search brief: ${briefParts}.`] : []),
         ...stepContext,
-        "This message is free-form, not a workflow command. Respond as Xeera with a real reaction and your honest take first — push back if their premise is weak, or just chat if they're chatting. The buttons below stay available for when they want them. Only steer to a workflow step when it's genuinely what they're after; never funnel every reply into the next step, and don't end every reply with a question.",
+        "This message is free-form, not a workflow command. Respond as Xeera with a real reaction and your honest take first — push back if their premise is weak, or just chat if they're chatting. Only steer to a workflow step when it's genuinely what they're after; never funnel every reply into the next step, and don't end every reply with a question.",
         "What you can do in chat when asked: refresh the verified report, find matching jobs, research a company, draft or approve a pitch, or create recurring check-ins. Never claim any of those happened unless it actually did in this conversation.",
         ...about,
       ]);
@@ -1339,7 +1411,7 @@ export class ChatService {
       case "verify":
         return "Your Vaultio talent account is connected. Say **“refresh my report”** and I'll read your verified evidence and gaps.";
       case "jobs":
-        return "Your verified report is ready. Say **“find jobs”** and I'll scan Vaultio plus job boards like Wellfound, YC and Jobberman, then hand-pick a short list.";
+        return "Your verified report is ready. Say **“find jobs”** and I'll ask whether you want Vaultio jobs or roles across the net, then hand-pick a short list from only that source.";
       case "research":
         return "Pick one shortlisted job — I'll dig into the company, ratings, public posts, and who to pitch.";
       case "pitch":
@@ -1390,7 +1462,7 @@ export class ChatService {
       report.verification_steps.length
         ? "The verification steps are in the report card — each one opens Vaultio directly."
         : null,
-      `When you're ready, say **“find jobs”** and I'll source matches from Vaultio${this.talent.searchProviderName() ? " and the web" : ""}.`,
+      "When you're ready, say **“find jobs”** — I'll ask whether you want Vaultio jobs or roles across the net, then hand-pick a short list from your choice.",
     ].filter(Boolean) as string[];
     const refreshed = await this.talent.profileView(organizationId, userId);
     await this.assistant(conversationId, lines.join("\n\n"), [
@@ -1401,24 +1473,56 @@ export class ChatService {
     });
   }
 
+  /** Ask which source to scan before touching Vaultio jobs or the web. */
+  private async talentAskJobScope(conversationId: string): Promise<void> {
+    await this.assistant(
+      conversationId,
+      "Before I scan — where do you want the jobs from?\n\n**Vaultio jobs** pulls matches and cached listings from your Vaultio talent account. **Across the net** searches job boards like Wellfound, YC, Greenhouse, Lever, Ashby and Jobberman plus the wider web. Either way I'll hand-pick only a few with reasons.",
+      [
+        { label: "Vaultio jobs", kind: "source_jobs", job_scope: "vaultio" },
+        { label: "Across the net", kind: "source_jobs", job_scope: "web" },
+      ],
+      { job_scope_prompt: true },
+    );
+  }
+
+  private async pendingJobScopeQuestion(conversationId: string): Promise<boolean> {
+    const row = await this.db.get<MessageRow>(
+      `SELECT * FROM messages WHERE conversation_id = ? AND role = 'assistant' ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      conversationId,
+    );
+    if (!row) return false;
+    return parseJson<Record<string, unknown>>(row.metadata, {}).job_scope_prompt === true;
+  }
+
   private async talentSourceJobs(
     organizationId: string,
     userId: string,
     conversationId: string,
-    _view: TalentIntakeView,
+    scope: JobScope,
   ): Promise<void> {
-    const run = await this.talent.sourceJobs(organizationId, userId);
+    const run = await this.talent.sourceJobs(organizationId, userId, scope);
+    const vaultioTotal = run.vaultio_match_count + run.vaultio_external_count;
+    const total = scope === "vaultio" ? vaultioTotal : run.web_count;
+    const sourceLabel = scope === "vaultio" ? "your Vaultio jobs" : "job boards and the wider web";
     const lines = [
       run.jobs.length
-        ? `I hand-picked **${run.jobs.length}** role${run.jobs.length === 1 ? "" : "s"} for you from ${run.vaultio_match_count + run.vaultio_external_count + run.web_count} candidate${run.vaultio_match_count + run.vaultio_external_count + run.web_count === 1 ? "" : "s"}.`
-        : "No jobs came back from Vaultio or the job boards this time.",
-      `• Vaultio matches: ${run.vaultio_match_count} found`,
-      `• Vaultio cached listings: ${run.vaultio_external_count} found`,
-      `• Job boards & web (${run.searched_web ? "unverified leads" : "not configured"}): ${run.web_count} found`,
-      run.web_message ? run.web_message : null,
+        ? `I hand-picked **${run.jobs.length}** role${run.jobs.length === 1 ? "" : "s"} for you from ${total} candidate${total === 1 ? "" : "s"} in ${sourceLabel}.`
+        : `No jobs came back from ${sourceLabel} this time.`,
+      ...(scope === "vaultio"
+        ? [
+            `• Vaultio matches: ${run.vaultio_match_count} found`,
+            `• Vaultio cached listings: ${run.vaultio_external_count} found`,
+          ]
+        : [
+            `• Job boards & web (${run.searched_web ? "unverified leads" : "not configured"}): ${run.web_count} found`,
+            run.web_message ? run.web_message : null,
+          ]),
       run.jobs.length
         ? "I shortlisted a small set instead of dumping every hit. Each one has a reason it made the cut. Pick one and I'll go deep: customer/employee ratings, public social posts, and who to pitch."
-        : "Check your Vaultio profile skills and target roles, or configure a search provider (Firecrawl works best for job boards).",
+        : scope === "vaultio"
+          ? "Vaultio had no matches or cached listings for your brief yet. Want me to scan across the net instead?"
+          : "No board or web listings came back. Check your search brief's role and location, or configure a search provider (Firecrawl works best for job boards).",
       ...run.jobs.slice(0, 5).map((job, index) => `${index + 1}. **${job.title}**${job.company ? ` — ${job.company}` : ""}${job.match_reasons?.length ? ` · ${job.match_reasons.slice(0, 2).join("; ")}` : ""}`),
     ].filter(Boolean) as string[];
     const actions: MessageAction[] = run.jobs.slice(0, 6).map((job, index) => ({
@@ -1426,6 +1530,11 @@ export class ChatService {
       kind: "research_job",
       job_id: job.id,
     }));
+    if (!run.jobs.length) {
+      actions.push(scope === "vaultio"
+        ? { label: "Scan across the net", kind: "source_jobs", job_scope: "web" }
+        : { label: "Try Vaultio jobs", kind: "source_jobs", job_scope: "vaultio" });
+    }
     await this.assistant(conversationId, lines.join("\n\n"), actions, { cards: [this.jobsCard(run)] });
   }
 
@@ -1562,7 +1671,7 @@ export class ChatService {
       }
       await this.assistant(
         conversationId,
-        "Vaultio is connected - I can now read your verified evidence. Say \"refresh my report\" to see your proven skills and gaps, or \"find jobs\" to source matching roles from Vaultio first and the web second.",
+        "Vaultio is connected - I can now read your verified evidence. Say \"refresh my report\" to see your proven skills and gaps, or \"find jobs\" to pick whether to scan Vaultio jobs or roles across the net.",
         [
           { label: "Refresh my report", kind: "refresh_evidence", prompt: "Refresh my report" },
           { label: "Find jobs", kind: "source_jobs", prompt: "Find jobs" },

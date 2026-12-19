@@ -71,12 +71,14 @@ snapshots, its own workflow state, approvals and audit trail locally (SQLite).
    verified live against `/me`, encrypted at rest (AES-256-GCM) and never shown
    again. Workspaces are `company` or `talent`, and keys must match the workspace.
 3. **Talent flow** — intake → connect → verified report → job sourcing →
-   company research → pitch draft → human approval → export. Job sourcing
-   scans Vaultio matches and cached listings plus public job boards (Wellfound,
-   YC Work at a Startup, Jobberman, Greenhouse, Lever, Ashby, and more as
-   fallback) via the configured search provider (Firecrawl / Tavily / Brave /
-   Serper), then hand-picks a short list of up to five roles with visible
-   reasons instead of dumping every hit. Company research runs separate queries
+   company research → pitch draft → human approval → export. Job sourcing first
+   asks whether to scan **Vaultio jobs** (Vaultio matches and cached external
+   listings only) or **across the net** (public job boards — Wellfound, YC Work
+   at a Startup, Jobberman, Greenhouse, Lever, Ashby and more as fallback — via
+   the configured search provider: Firecrawl / Tavily / Brave / Serper). It
+   never mixes the two or scans before the choice, and hand-picks a short list
+   of up to five roles from the chosen source with visible reasons instead of
+   dumping every hit. Company research runs separate queries
    for the company overview, role, employee reviews (Glassdoor/Indeed/
    AmbitionBox), customer reviews (Trustpilot/G2/Capterra), LinkedIn, X/Reddit
    and news, balances page fetches across those categories, and quotes only

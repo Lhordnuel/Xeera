@@ -2,6 +2,7 @@ import type {
   AccountType,
   CompanyResearchReport,
   ComputerSnapshot,
+  JobScope,
   JobSourcingRun,
   PitchDraft,
   PitchExport,
@@ -39,6 +40,7 @@ import {
   boardForUrl,
   buildBoardQuery,
   buildFallbackJobQuery,
+  isLikelyJobSearchPage,
   normalizeListingUrl,
   parseBoardListing,
   PRIMARY_JOB_BOARDS,
@@ -123,6 +125,7 @@ interface PitchRow {
 }
 
 interface RunMeta {
+  scope?: JobScope | "all";
   provider: string;
   searched_web: boolean;
   web_status: JobSourcingRun["web_status"];
@@ -334,20 +337,20 @@ export class TalentService {
   // -------------------------------------------------------------------------
   // Job sourcing (Vaultio matches + cached external jobs + optional web search)
   // -------------------------------------------------------------------------
-  private jobSearchTerms(intake: TalentIntake, matches: VaultioTalentMatches): {
+  private jobSearchTerms(intake: TalentIntake, matches: VaultioTalentMatches | null): {
     role: string;
     location: string;
     remote: boolean;
     skills: string[];
   } {
     const role = intake.desired_role
-      || matches.target_roles_used_for_ranking[0]
-      || matches.skills_used_for_ranking.slice(0, 2).join(" ")
+      || matches?.target_roles_used_for_ranking[0]
+      || matches?.skills_used_for_ranking.slice(0, 2).join(" ")
       || "jobs";
     const location = intake.locations ? intake.locations.split(/[,;/]/)[0].trim() : "";
     const skills = [
       ...(intake.skills ?? "").split(/[,;/]/),
-      ...matches.skills_used_for_ranking,
+      ...(matches?.skills_used_for_ranking ?? []),
     ].map((skill) => skill.trim()).filter(Boolean);
     return { role, location, remote: /\bremote\b/i.test(intake.locations ?? ""), skills: [...new Set(skills)] };
   }
@@ -411,78 +414,86 @@ export class TalentService {
     return picked;
   }
 
-  async sourceJobs(organizationId: string, userId: string): Promise<JobSourcingRun> {
+  async sourceJobs(organizationId: string, userId: string, scope: JobScope = "vaultio"): Promise<JobSourcingRun> {
     await this.ensureProfile(organizationId, userId);
     const intake = await this.getIntake(organizationId, userId);
-    const matches = await this.runTalentTool<VaultioTalentMatches>(organizationId, userId, "vaultio.talent_job_matches", { limit: 20 }, "job_matches");
     const now = nowIso();
     const jobs: SourcedJob[] = [];
+    let vaultioMatchCount = 0;
+    let vaultioExternalCount = 0;
+    let matches: VaultioTalentMatches | null = null;
 
-    for (const match of matches.vaultio_matches) {
-      const job = match.job;
-      const description = (job.description ?? "").trim();
-      jobs.push({
-        id: newId(),
-        organization_id: organizationId,
-        source: "vaultio_match",
-        source_label: "Vaultio job recommendation",
-        vaultio_job_id: job.id,
-        title: job.title,
-        company: job.company,
-        location: job.location ?? (job.is_remote ? "Remote" : null),
-        url: job.url,
-        description: description || null,
-        snippet: description ? description.replace(/\s+/g, " ").slice(0, 240) : null,
-        salary: budgetText(job.budget),
-        job_type: job.job_type,
-        required_skills: job.required_skills,
-        match_score: match.match_score,
-        match_reasons: match.match_reasons,
-        confidence: "vaultio_recommended",
-        caveat: "Recommended by Vaultio for your profile. Verify the listing on Vaultio before applying.",
-        posted_at: job.created_at,
-        retrieved_at: match.recommended_at ?? now,
-      });
+    // Only read Vaultio jobs when the candidate chose Vaultio; only scan the
+    // wider web when they chose across the net. Never mix the two silently.
+    if (scope === "vaultio") {
+      matches = await this.runTalentTool<VaultioTalentMatches>(organizationId, userId, "vaultio.talent_job_matches", { limit: 20 }, "job_matches");
+      for (const match of matches.vaultio_matches) {
+        const job = match.job;
+        const description = (job.description ?? "").trim();
+        jobs.push({
+          id: newId(),
+          organization_id: organizationId,
+          source: "vaultio_match",
+          source_label: "Vaultio job recommendation",
+          vaultio_job_id: job.id,
+          title: job.title,
+          company: job.company,
+          location: job.location ?? (job.is_remote ? "Remote" : null),
+          url: job.url,
+          description: description || null,
+          snippet: description ? description.replace(/\s+/g, " ").slice(0, 240) : null,
+          salary: budgetText(job.budget),
+          job_type: job.job_type,
+          required_skills: job.required_skills,
+          match_score: match.match_score,
+          match_reasons: match.match_reasons,
+          confidence: "vaultio_recommended",
+          caveat: "Recommended by Vaultio for your profile. Verify the listing on Vaultio before applying.",
+          posted_at: job.created_at,
+          retrieved_at: match.recommended_at ?? now,
+        });
+      }
+
+      for (const ranked of matches.external_jobs) {
+        const job = ranked.external_job;
+        jobs.push({
+          id: newId(),
+          organization_id: organizationId,
+          source: "vaultio_external_cache",
+          source_label: "Vaultio external-jobs cache",
+          vaultio_job_id: null,
+          title: job.title,
+          company: job.company,
+          location: job.location,
+          url: job.url,
+          description: job.description || null,
+          snippet: job.description ? job.description.replace(/\s+/g, " ").slice(0, 240) : null,
+          salary: job.salary,
+          job_type: job.type,
+          required_skills: ranked.matched_skills,
+          match_score: ranked.match_score,
+          match_reasons: ranked.matched_target_roles.length ? ranked.matched_target_roles.map((role) => `Target role keyword: ${role}`) : ["Keyword overlap with your skills"],
+          confidence: "vaultio_cache_keyword_ranked",
+          caveat: ranked.note,
+          posted_at: job.posted_date,
+          retrieved_at: job.cached_at ?? now,
+        });
+      }
+
+      vaultioMatchCount = matches.vaultio_matches.length;
+      vaultioExternalCount = matches.external_jobs.length;
     }
 
-    for (const ranked of matches.external_jobs) {
-      const job = ranked.external_job;
-      jobs.push({
-        id: newId(),
-        organization_id: organizationId,
-        source: "vaultio_external_cache",
-        source_label: "Vaultio external-jobs cache",
-        vaultio_job_id: null,
-        title: job.title,
-        company: job.company,
-        location: job.location,
-        url: job.url,
-        description: job.description || null,
-        snippet: job.description ? job.description.replace(/\s+/g, " ").slice(0, 240) : null,
-        salary: job.salary,
-        job_type: job.type,
-        required_skills: ranked.matched_skills,
-        match_score: ranked.match_score,
-        match_reasons: ranked.matched_target_roles.length ? ranked.matched_target_roles.map((role) => `Target role keyword: ${role}`) : ["Keyword overlap with your skills"],
-        confidence: "vaultio_cache_keyword_ranked",
-        caveat: ranked.note,
-        posted_at: job.posted_date,
-        retrieved_at: job.cached_at ?? now,
-      });
-    }
-
-    const vaultioMatchCount = matches.vaultio_matches.length;
-    const vaultioExternalCount = matches.external_jobs.length;
     const terms = this.jobSearchTerms(intake, matches);
 
     let webStatus: JobSourcingRun["web_status"] = "skipped";
     let webMessage: string | null = null;
     let webCount = 0;
-    const provider = this.searchProvider;
-    if (!provider) {
+    const provider = scope === "web" ? this.searchProvider : null;
+    if (scope === "web" && !provider) {
       webStatus = "not_configured";
-      webMessage = "No web search provider is configured (XEERA_SEARCH_PROVIDER / API key), so only Vaultio jobs are shown.";
-    } else {
+      webMessage = "No web search provider is configured (XEERA_SEARCH_PROVIDER / API key), so I can't scan job boards yet.";
+    } else if (provider) {
       // Scan real job boards first. Each board gets its own targeted query so
       // Firecrawl/Tavily return listings, not generic "company overview" pages.
       const boardCounts = new Map<string, number>();
@@ -496,6 +507,7 @@ export class TalentService {
             const boardMatch = boardForUrl(result.url);
             const urlKey = normalizeListingUrl(result.url);
             if (!boardMatch || !urlKey || seenBoardUrls.has(urlKey)) continue;
+            if (isLikelyJobSearchPage(result)) continue;
             seenBoardUrls.add(urlKey);
             const parsed = parseBoardListing(result, boardMatch, terms.location || null);
             const text = `${parsed.title} ${parsed.company ?? ""} ${parsed.snippet}`.toLowerCase();
@@ -546,6 +558,7 @@ export class TalentService {
           const knownUrls = new Set(jobs.map((job) => job.url).filter((url): url is string => Boolean(url)));
           for (const result of results) {
             if (!result.url || knownUrls.has(result.url)) continue;
+            if (isLikelyJobSearchPage(result)) continue;
             knownUrls.add(result.url);
             jobs.push({
               id: newId(),
@@ -598,8 +611,9 @@ export class TalentService {
     const shortlist = this.curateJobs(jobs, terms);
     const runId = newId();
     const meta: RunMeta = {
-      provider: provider ? `vaultio+${provider.name}` : "vaultio",
-      searched_web: Boolean(provider),
+      scope,
+      provider: scope === "web" ? (provider ? provider.name : "none") : "vaultio",
+      searched_web: scope === "web" && Boolean(provider),
       web_status: webStatus,
       web_message: webMessage,
       vaultio_match_count: vaultioMatchCount,
@@ -607,10 +621,12 @@ export class TalentService {
       web_count: webCount,
     };
     const notes = [
-      matches.external_jobs_note,
+      ...(matches?.external_jobs_note ? [matches.external_jobs_note] : []),
       ...(webMessage ? [webMessage] : []),
       `Shortlisted ${shortlist.length} of ${jobs.length} candidate listing(s) so the list stays focused.`,
-      "Vaultio recommendations and cached listings are the primary sources; job-board and web results are unverified leads.",
+      scope === "vaultio"
+        ? "Sourced from your Vaultio job matches and cached external listings only."
+        : "Sourced from job boards and the wider web only — listings are unverified leads.",
     ];
     await this.db.transaction(async () => {
       await this.db.run(
@@ -640,7 +656,9 @@ export class TalentService {
       userId,
       kind: "talent.jobs_sourced",
       title: `Shortlisted ${shortlist.length} job${shortlist.length === 1 ? "" : "s"}`,
-      detail: `${vaultioMatchCount} Vaultio match(es), ${vaultioExternalCount} Vaultio cached listing(s), ${webCount} board/web result(s)${webStatus === "not_configured" ? " (web search not configured)" : ""}; ${jobs.length} candidate(s) reviewed.`,
+      detail: scope === "vaultio"
+        ? `${vaultioMatchCount} Vaultio match(es), ${vaultioExternalCount} Vaultio cached listing(s); ${jobs.length} candidate(s) reviewed.`
+        : `${webCount} board/web result(s)${webStatus === "not_configured" ? " (web search not configured)" : ""}; ${jobs.length} candidate(s) reviewed.`,
       status: webStatus === "error" ? "warning" : "ok",
       refs: { run_id: runId },
     });
@@ -648,6 +666,7 @@ export class TalentService {
     return {
       id: runId,
       organization_id: organizationId,
+      scope,
       provider: meta.provider,
       searched_web: meta.searched_web,
       web_status: meta.web_status,
@@ -677,6 +696,7 @@ export class TalentService {
     return {
       id: row.id,
       organization_id: row.organization_id,
+      scope: meta.scope ?? "all",
       provider: meta.provider ?? row.provider,
       searched_web: Boolean(meta.searched_web),
       web_status: meta.web_status ?? "skipped",

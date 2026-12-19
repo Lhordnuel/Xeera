@@ -100,6 +100,30 @@ function locationFromText(text: string, intakeLocation: string | null): string |
   return null;
 }
 
+const SEARCH_PAGE_TITLE_RE =
+  /\b(?:top|best|latest|new|find|browse|search|all|explore)\b[^.!?]{0,50}\b(?:jobs|roles|openings|vacancies|careers)\b|\b(?:jobs|roles|openings|vacancies)\s+(?:in|near|at|hiring|by)\b|\bjob search\b|\bsearch results?\b|\bno results? found\b|\bjob board\b/i;
+
+const SEARCH_PAGE_SNIPPET_RE =
+  /\bjob title,?\s*company or keyword\b|\bno results? found\b|\bfull(?:y)? remote\s*hybrid\s*on[- ]?site\b|\bpost a job\b|\bupload your (?:resume|cv)\b|\b(?:create|set) (?:a )?job alert\b|\bsign in to (?:apply|view)\b/i;
+
+const SEARCH_PAGE_URL_RE =
+  /\/(?:jobs?|careers?)\/(?:search|results?)\b|[?&](?:q|query|keywords?|search)=|\/job-search\b|\/q-[^/]+/i;
+
+/**
+ * Job-board search/aggregator pages often rank well for "role location job"
+ * queries but are not a single vacancy — their title is "Top X Jobs in Y" and
+ * their snippet is navigation/filter chrome. Treating one as a listing makes
+ * the whole research report garbage, so drop these before shortlisting.
+ */
+export function isLikelyJobSearchPage(input: { title?: string | null; snippet?: string | null; url?: string | null }): boolean {
+  const title = cleanText(input.title);
+  const snippet = cleanText(input.snippet);
+  if (title && SEARCH_PAGE_TITLE_RE.test(title)) return true;
+  if (snippet && SEARCH_PAGE_SNIPPET_RE.test(snippet)) return true;
+  if (input.url && SEARCH_PAGE_URL_RE.test(input.url)) return true;
+  return false;
+}
+
 export interface ParsedBoardJob {
   title: string;
   company: string | null;

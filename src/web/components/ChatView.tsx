@@ -4,6 +4,7 @@ import type {
   CompanyResearchReport,
   ConversationSummary,
   IntegrationView,
+  JobScope,
   MessageAction,
   MessageCard,
   MessageView,
@@ -47,6 +48,45 @@ type Panel =
   | { id: string; kind: "approvals"; approvals: ApprovalView[] }
   | { id: string; kind: "pitch"; pitch: PitchDraft }
   | { id: string; kind: "research"; report: CompanyResearchReport };
+
+const WORKING_FALLBACKS = ["Thinking it through", "Working on it", "On it"];
+
+/** Contextual status text while Xeera is actually doing something. */
+function workingLabelFor(text: string): string | null {
+  if (/\bvaultio\s+jobs?\b|\bcheck\s+vaultio\b/i.test(text)) return "Scanning your Vaultio jobs";
+  if (/\b(across the (?:net|web)|job boards?|scan across)\b/i.test(text)) return "Scanning job boards and the web";
+  if (/\b(find|source|scan|search|look for|show|get|more|refresh)\b[^.!?]{0,30}\b(jobs?|roles?|openings?|positions?|vacanc(?:y|ies)|matches)\b|\bjob matches\b/i.test(text)) return "Finding roles that fit";
+  if (/\b(research|company report|deep dive|investigate|look into|background check)\b/i.test(text)) return "Researching the company";
+  if (/\b(draft|write|create|prepare|make|update|redo)\b[^.!?]{0,30}\b(pitch|cover letter|application|intro|email)\b|\bpitch draft\b/i.test(text)) return "Drafting your pitch";
+  if (/\b(refresh|update|regenerate|recheck|check|show|view|read)\b[^.!?]{0,40}\b(report|evidence|verification|verified skills?)\b|\bmy (verified |verification )?report\b/i.test(text)) return "Reading your verified evidence";
+  if (/\bscreen(?:ing)?\b/i.test(text)) return "Reviewing the evidence";
+  return null;
+}
+
+/** Animated "Xeera is working" row shown while a reply is in flight. */
+function XeeraWorking({ label }: { label: string | null }) {
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (label) return;
+    const timer = window.setInterval(() => setTick((value) => (value + 1) % WORKING_FALLBACKS.length), 1800);
+    return () => window.clearInterval(timer);
+  }, [label]);
+  const text = label ?? WORKING_FALLBACKS[tick];
+  return (
+    <div className="msg msg-assistant working-row" role="status" aria-live="polite">
+      <div className="avatar avatar-face" aria-hidden="true"><XeeraFace size={30} mood="thinking" /></div>
+      <div className="msg-body">
+        <div className="bubble bubble-assistant working-bubble">
+          <span className="typing" aria-hidden="true"><span /><span /><span /></span>
+          <span className="working-label">
+            {text}
+            <span className="working-ellipsis" aria-hidden="true"><i>.</i><i>.</i><i>.</i></span>
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 const STEP_LABEL: Record<string, string> = {
   intake: "Getting to know you",
@@ -297,7 +337,7 @@ export function ChatView({
     } catch (err) { onToast("bad", errorMessage(err)); }
   }
 
-  const send = useCallback(async (payload: { content: string; action?: string; role_id?: string; job_id?: string }) => {
+  const send = useCallback(async (payload: { content: string; action?: string; role_id?: string; job_id?: string; job_scope?: JobScope }) => {
     const content = payload.content.trim();
     if (!content || !conversationId || sending) return;
     setSending(true);
@@ -324,6 +364,7 @@ export function ChatView({
           ...(payload.action ? { action: payload.action } : {}),
           ...(payload.role_id ? { role_id: payload.role_id } : {}),
           ...(payload.job_id ? { job_id: payload.job_id } : {}),
+          ...(payload.job_scope ? { job_scope: payload.job_scope } : {}),
           timezone_offset_minutes: -new Date().getTimezoneOffset(),
           client_message_id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
         },
@@ -431,7 +472,11 @@ export function ChatView({
         if (action.job_id) void send({ content: action.label, action: "research_job", job_id: action.job_id });
         break;
       case "source_jobs":
-        void send({ content: "Find jobs", action: "source_jobs" });
+        void send({
+          content: action.label || "Find jobs",
+          action: "source_jobs",
+          ...(action.job_scope ? { job_scope: action.job_scope } : {}),
+        });
         break;
       case "refresh_evidence":
         void send({ content: "Refresh my report", action: "refresh_evidence" });
@@ -643,10 +688,12 @@ export function ChatView({
               })}
 
               {sending ? (
-                <div className="msg msg-assistant">
-                  <div className="avatar avatar-face" aria-hidden="true"><XeeraFace size={28} mood="thinking" /></div>
-                  <div className="msg-body"><div className="bubble bubble-assistant typing"><span /><span /><span /></div></div>
-                </div>
+                <XeeraWorking
+                  label={(() => {
+                    const lastUser = [...messages].reverse().find((message) => message.role === "user");
+                    return lastUser ? workingLabelFor(lastUser.content) : null;
+                  })()}
+                />
               ) : null}
               <div ref={endRef} />
             </>
@@ -674,7 +721,7 @@ export function ChatView({
           {voiceHint ? <div className="voice-hint">Voice input isn't available in this browser yet — type your message instead.</div> : null}
           {error ? <div className="composer-error">{error}</div> : null}
           <form
-            className="composer"
+            className={`composer${sending ? " composer-working" : ""}`}
             onSubmit={(event) => {
               event.preventDefault();
               void send({ content: draft });
@@ -686,7 +733,7 @@ export function ChatView({
               rows={1}
               value={draft}
               disabled={sending || loading}
-              placeholder={session.account_type === "talent" ? "Message Xeera…" : "Which role should I screen?"}
+              placeholder={sending ? "Xeera is working…" : session.account_type === "talent" ? "Message Xeera…" : "Which role should I screen?"}
               aria-label="Message Xeera"
               onChange={(event) => onDraftChange(event.target.value, event.target)}
               onKeyDown={(event) => {
@@ -703,11 +750,15 @@ export function ChatView({
                 <path d="M12 17v5" />
               </svg>
             </button>
-            <button type="submit" className="send-btn" disabled={sending || loading || !draft.trim()} aria-label="Send message">
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M12 19V5" />
-                <path d="m5 12 7-7 7 7" />
-              </svg>
+            <button type="submit" className="send-btn" disabled={sending || loading || !draft.trim()} aria-label={sending ? "Xeera is working" : "Send message"} aria-busy={sending}>
+              {sending ? (
+                <span className="spinner spinner-sm" aria-hidden="true" />
+              ) : (
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M12 19V5" />
+                  <path d="m5 12 7-7 7 7" />
+                </svg>
+              )}
             </button>
           </form>
           <p className="composer-foot">Xeera never sends messages, rejects candidates or invents evidence. You stay in control.</p>

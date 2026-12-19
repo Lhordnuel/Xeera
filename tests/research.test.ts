@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import type { SearchResult, SourcedJob } from "../src/shared/domain";
 import { createSearchProvider, extractReadableText, fetchPage, isPrivateHost, type SearchProvider } from "../src/server/research/provider";
-import { buildCompanyResearch } from "../src/server/talent/research";
+import { buildCompanyResearch, isPageNoise, pickQuotes } from "../src/server/talent/research";
 import { buildTalentVerificationReport } from "../src/server/talent/report";
 import { emptyIntake } from "../src/server/talent/intake";
 import {
@@ -277,11 +277,15 @@ describe("cited company research with a configured web provider", () => {
     await connectTalentVaultio(env);
     const conversationId = await completeIntake(env, maya);
 
-    // Jobs: Vaultio first, web results appended as clearly unverified leads.
-    const jobsResponse = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "find jobs" } });
+    // Jobs: choosing "across the net" scans only job boards/web, as unverified leads.
+    const jobsResponse = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "find jobs", action: "source_jobs", job_scope: "web" },
+    });
     const jobsCard = jobsResponse.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
-    expect(jobsCard.run).toMatchObject({ searched_web: true, web_status: "ok", vaultio_match_count: 1, vaultio_external_count: 1, web_count: 2 });
-    expect(jobsCard.run.provider).toBe("vaultio+tavily");
+    expect(jobsCard.run).toMatchObject({ scope: "web", searched_web: true, web_status: "ok", vaultio_match_count: 0, vaultio_external_count: 0, web_count: 2 });
+    expect(jobsCard.run.provider).toBe("tavily");
     const webJobs = jobsCard.run.jobs.filter((job: any) => job.source === "web_search");
     expect(webJobs).toHaveLength(2);
     for (const job of webJobs) {
@@ -300,10 +304,19 @@ describe("cited company research with a configured web provider", () => {
     const fallbackRequest = web.searchRequests[6];
     expect(fallbackRequest.query).toMatch(/Senior Account Executive/);
     expect(fallbackRequest.query).toMatch(/job hiring/i);
+
+    // Choosing "Vaultio jobs" reads the Vaultio matches + cached external listings only.
+    const vaultioJobsResponse = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "find jobs", action: "source_jobs", job_scope: "vaultio" },
+    });
+    const vaultioJobsCard = vaultioJobsResponse.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
+    expect(vaultioJobsCard.run).toMatchObject({ scope: "vaultio", searched_web: false, vaultio_match_count: 1, vaultio_external_count: 1, web_count: 0 });
     expect(env.fake.requests.filter((request) => request.route === "GET /talent/jobs/matches")).toHaveLength(1);
 
     // Research the cached external BrightSmile job → two web pages fetched and quoted.
-    const externalJob = jobsCard.run.jobs.find((job: any) => job.source === "vaultio_external_cache");
+    const externalJob = vaultioJobsCard.run.jobs.find((job: any) => job.source === "vaultio_external_cache");
     const researchResponse = await env.json(`/api/conversations/${conversationId}/messages`, {
       method: "POST",
       cookie: maya,
@@ -432,7 +445,11 @@ describe("cited company research with a configured web provider", () => {
     const maya = await env.login("maya@talent.xeera.dev");
     await connectTalentVaultio(env);
     const conversationId = await completeIntake(env, maya);
-    const jobsResponse = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "find jobs" } });
+    const jobsResponse = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "find jobs", action: "source_jobs", job_scope: "web" },
+    });
     const jobsCard = jobsResponse.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
     const run = jobsCard.run;
 
@@ -449,12 +466,13 @@ describe("cited company research with a configured web provider", () => {
     ]);
     expect(web.pageRequests).toHaveLength(0);
 
+    expect(run.scope).toBe("web");
     expect(run.web_status).toBe("ok");
     expect(run.web_count).toBe(9); // 10 results minus the non-board example.com URL
     expect(run.web_message).toMatch(/Checked 6 job boards via tavily/i);
     expect(run.web_message).toMatch(/Wellfound/i);
     expect(run.jobs).toHaveLength(5); // curated cap
-    expect(run.notes.join(" ")).toMatch(/Shortlisted 5 of 11 candidate listing\(s\)/);
+    expect(run.notes.join(" ")).toMatch(/Shortlisted 5 of 9 candidate listing\(s\)/);
 
     const boardJobs = run.jobs.filter((job: any) => job.source === "web_search");
     expect(boardJobs.length).toBeGreaterThan(0);
@@ -467,7 +485,7 @@ describe("cited company research with a configured web provider", () => {
       expect(String(job.url)).not.toContain("example.com");
     }
     expect(boardJobs.some((job: any) => job.board === "Wellfound")).toBe(true);
-    expect(run.jobs.some((job: any) => job.source === "vaultio_match")).toBe(true);
+    expect(run.jobs.every((job: any) => job.source === "web_search")).toBe(true);
 
     const companyCounts = new Map<string, number>();
     for (const job of run.jobs) {
@@ -611,6 +629,61 @@ describe("cited company research with a configured web provider", () => {
     expect(plain.solution_angle.cautions.join(" ")).toMatch(/No fetched social\/community page was available/i);
   });
 
+  it("ignores scraped job-board chrome so the solution angle stays readable", async () => {
+    const JUNK = "Job Title, Company or Keyword Fully RemoteHybridOn Site No Results Found No Results Found Python (3250)AWS (1554)Excel (1535)AI (1270)Kubernetes (1076)Salesforce (1028)APIs (922)Go (911)C/Cd (894)GCP (894)TypeScript (858)C++ (854)Azure (852)MS Office (794)Java (778)Machine Learning (719)React (666)Artificial Intelligence (633)SaaS (596)";
+    expect(isPageNoise(JUNK)).toBe(true);
+    expect(isPageNoise("BrightSmile Software builds practice-management tools for dental clinics.")).toBe(false);
+    expect(pickQuotes(`${JUNK}\nBrightSmile Software builds practice-management tools for dental clinics across the United Kingdom.`, {
+      company: "BrightSmile Software",
+      roleTitle: "Senior Account Executive",
+      skills: ["B2B Sales"],
+    })).not.toContain(JUNK);
+
+    const search = {
+      provider: "none",
+      apiKey: null,
+      baseUrl: null,
+      timeoutMs: 1000,
+      maxResults: 6,
+      allowPrivateHosts: false,
+      maxPageChars: 5000,
+    };
+    const job: SourcedJob = {
+      id: "job-junk",
+      organization_id: "org-1",
+      source: "web_search",
+      source_label: "firecrawl web search",
+      vaultio_job_id: null,
+      title: "Top Hybrid Software Engineer Jobs in San Francisco, CA",
+      company: null,
+      location: null,
+      url: "https://www.ziprecruiter.com/Jobs/Hybrid-Software-Engineer",
+      description: `${JUNK}\nBrightSmile Software builds practice-management tools for dental clinics across the United Kingdom.`,
+      snippet: JUNK,
+      salary: null,
+      job_type: null,
+      required_skills: [],
+      match_score: null,
+      match_reasons: [],
+      confidence: "web_result_unverified",
+      caveat: "Unverified.",
+      posted_at: null,
+      retrieved_at: "2026-12-18T00:00:00.000Z",
+    };
+    const report = await buildCompanyResearch({
+      organizationId: "org-1",
+      job,
+      talentReport: null,
+      provider: null,
+      search,
+    });
+    expect(report.solution_angle.summary).not.toMatch(/No Results Found|Fully RemoteHybridOn Site|Job Title, Company or Keyword/i);
+    expect(report.solution_angle.summary).toContain("BrightSmile Software builds practice-management tools");
+    expect(report.solution_angle.job_needs).toHaveLength(1);
+    expect(report.solution_angle.job_needs[0].text).toBe("BrightSmile Software builds practice-management tools for dental clinics across the United Kingdom.");
+    expect(JSON.stringify(report.citations)).not.toContain("No Results Found");
+  });
+
   it("degrades honestly when a fetched page fails or search errors", async () => {
     const broken = await startWebFixture({ results: "broken" });
     env = await createTestEnv({
@@ -630,9 +703,19 @@ describe("cited company research with a configured web provider", () => {
     const maya = await env.login("maya@talent.xeera.dev");
     await connectTalentVaultio(env);
     const conversationId = await completeIntake(env, maya);
-    const jobsResponse = await env.json(`/api/conversations/${conversationId}/messages`, { method: "POST", cookie: maya, body: { content: "find jobs" } });
-    const jobsCard = jobsResponse.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
-    const externalJob = jobsCard.run.jobs.find((job: any) => job.source === "vaultio_external_cache");
+    const vaultioJobs = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "find jobs", action: "source_jobs", job_scope: "vaultio" },
+    });
+    const vaultioJobsCard = vaultioJobs.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
+    const externalJob = vaultioJobsCard.run.jobs.find((job: any) => job.source === "vaultio_external_cache");
+    const webJobsResponse = await env.json(`/api/conversations/${conversationId}/messages`, {
+      method: "POST",
+      cookie: maya,
+      body: { content: "find jobs", action: "source_jobs", job_scope: "web" },
+    });
+    const jobsCard = webJobsResponse.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
     const researchResponse = await env.json("/api/talent/research", { method: "POST", cookie: maya, body: { sourced_job_id: externalJob.id } });
     expect(researchResponse.status).toBe(201);
     const research = researchResponse.body.data;
@@ -679,14 +762,23 @@ describe("cited company research with a configured web provider", () => {
     const maya2 = await env.login("maya@talent.xeera.dev");
     await connectTalentVaultio(env);
     const conversationId2 = await completeIntake(env, maya2);
-    const jobs2 = await env.json(`/api/conversations/${conversationId2}/messages`, { method: "POST", cookie: maya2, body: { content: "find jobs" } });
+    const vaultioJobs2 = await env.json(`/api/conversations/${conversationId2}/messages`, {
+      method: "POST",
+      cookie: maya2,
+      body: { content: "find jobs", action: "source_jobs", job_scope: "vaultio" },
+    });
+    const externalJob2 = vaultioJobs2.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs").run.jobs.find((job: any) => job.source === "vaultio_external_cache");
+    const jobs2 = await env.json(`/api/conversations/${conversationId2}/messages`, {
+      method: "POST",
+      cookie: maya2,
+      body: { content: "find jobs", action: "source_jobs", job_scope: "web" },
+    });
     const jobsCard2 = jobs2.body.data.messages.at(-1).metadata.cards.find((card: any) => card.type === "jobs");
-    expect(jobsCard2.run).toMatchObject({ searched_web: true, web_status: "error", web_count: 0, vaultio_match_count: 1, vaultio_external_count: 1 });
+    expect(jobsCard2.run).toMatchObject({ scope: "web", searched_web: true, web_status: "error", web_count: 0, vaultio_match_count: 0, vaultio_external_count: 0 });
     expect(jobsCard2.run.web_message).toMatch(/Web search failed/i);
     const jobs2Message = jobs2.body.data.messages.at(-1).content;
     expect(jobs2Message).toMatch(/Job boards & web \(unverified leads\): 0/);
 
-    const externalJob2 = jobsCard2.run.jobs.find((job: any) => job.source === "vaultio_external_cache");
     const research2 = await env.json("/api/talent/research", { method: "POST", cookie: maya2, body: { sourced_job_id: externalJob2.id } });
     expect(research2.status).toBe(201);
     expect(research2.body.data.web_research_status).toBe("no_results");

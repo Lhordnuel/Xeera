@@ -680,7 +680,12 @@ export function createApp(services: AppServices): Hono<AppEnv> {
 
   app.post("/api/talent/jobs/source", async (c) => {
     const auth = requireTalent(c);
-    const run = await services.talent.sourceJobs(auth.organization.id, auth.user.id);
+    const body: Record<string, unknown> = await readJson(c).catch(() => ({}));
+    if (body.scope !== undefined && body.scope !== "vaultio" && body.scope !== "web") {
+      throw new HttpError(400, "validation_error", "scope must be \"vaultio\" or \"web\".");
+    }
+    const scope = body.scope === "web" ? "web" : "vaultio";
+    const run = await services.talent.sourceJobs(auth.organization.id, auth.user.id, scope);
     return c.json({ data: run });
   });
 

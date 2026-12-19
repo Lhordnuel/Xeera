@@ -22,11 +22,47 @@ function normalizeText(value: string): string {
   return value.replace(/\s+/g, " ").trim();
 }
 
+/**
+ * Scraped job-board search pages, cookie banners and filter sidebars are full
+ * of navigation chrome ("Job Title, Company or Keyword", "No Results Found",
+ * "Fully RemoteHybridOn Site", concatenated category lists). Quoting that as
+ * evidence makes a research card look broken, so drop it everywhere.
+ */
+export function isPageNoise(text: string): boolean {
+  const clean = normalizeText(text);
+  if (!clean) return true;
+  if (/\bjob title,?\s*company or keyword\b|\bno results? found\b|\bfull(?:y)? remote\s*hybrid\s*on[- ]?site\b/i.test(clean)) return true;
+  if (/\b(?:post a job|upload your (?:resume|cv)|(?:create|set) (?:a )?job alert|browse jobs|find jobs|search jobs)\b/i.test(clean)) return true;
+  if (/\b(?:cookie|cookies|privacy policy|terms of service|all rights reserved|subscribe to)\b/i.test(clean)) return true;
+  // Unbroken or camel-cased category soup from scraped filter lists.
+  if (/[A-Za-z]{28,}/.test(clean)) return true;
+  if (/(?:[a-z][A-Z]){10,}/.test(clean)) return true;
+  if (/(?:\(\d{2,}\)){3,}/.test(clean)) return true;
+  if (clean.length > 120 && (clean.match(/\(/g)?.length ?? 0) >= 4 && (clean.match(/\d/g)?.length ?? 0) >= 10) return true;
+  return false;
+}
+
 function splitSentences(text: string): string[] {
   return text
     .split(/\n+|(?<=[.!?])\s+/)
     .map((part) => part.trim())
-    .filter((part) => part.length >= 25);
+    .filter((part) => part.length >= 25 && part.length <= 420 && !isPageNoise(part));
+}
+
+/** Keep only readable listing lines/sentences; drops scraped navigation soup. */
+function cleanListingText(raw: string): string {
+  return raw
+    .split(/\n+|(?<=[.!?])\s+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length >= 20 && part.length <= 600 && !isPageNoise(part))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function clipText(value: string, max: number): string {
+  const clean = normalizeText(value);
+  return clean.length <= max ? clean : `${clean.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
 }
 
 function tokensOf(text: string): string[] {
@@ -37,7 +73,7 @@ function tokensOf(text: string): string[] {
 }
 
 function isBoilerplateSentence(sentence: string): boolean {
-  return /\b(cookie|cookies|privacy policy|terms of service|all rights reserved|subscribe to|sign in|log in|javascript|enable cookies)\b/i.test(sentence);
+  return /\b(javascript|enable cookies)\b/i.test(sentence) || isPageNoise(sentence);
 }
 
 type ResearchCategory = "overview" | "role" | "reviews" | "social" | "news";
@@ -135,7 +171,7 @@ export function pickQuotes(
   const sentences = pageText
     .split(/\n+|(?<=[.!?])\s+/)
     .map((part) => part.trim())
-    .filter((part) => part.length >= 40 && part.length <= 420 && !isBoilerplateSentence(part));
+    .filter((part) => part.length >= 40 && part.length <= 420 && !isPageNoise(part) && !isBoilerplateSentence(part));
   const keywords = new Set<string>([
     ...tokensOf(context.company ?? ""),
     ...tokensOf(context.roleTitle),
@@ -216,8 +252,8 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
   const sources: ResearchSource[] = [];
   const sections: ResearchSection[] = [];
 
-  const description = normalizeText(job.description ?? "");
-  const listingText = description || normalizeText(job.snippet ?? "");
+  const description = cleanListingText(job.description ?? "");
+  const listingText = description || cleanListingText(job.snippet ?? "");
 
   // --- 1. Job listing citation (Vaultio-sourced listing text)
   let listingCitation: Citation | null = null;
@@ -236,9 +272,10 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
   }
 
   // --- 2. Listing section
+  const listingSentences = splitSentences(listingText);
   const listingClaims: ResearchClaim[] = [];
   if (listingCitation) {
-    const sentences = splitSentences(listingText).slice(0, 4);
+    const sentences = listingSentences.slice(0, 4);
     for (const sentence of sentences) {
       if (!listingText.includes(sentence)) continue;
       listingClaims.push({
@@ -449,17 +486,17 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
   const job_needs: SolutionAngle["job_needs"] = [];
   if (listingCitation) {
     for (const skill of job.required_skills.slice(0, 3)) {
-      if (!skill.trim()) continue;
-      const sentence = splitSentences(listingText).find((part) => part.toLowerCase().includes(skill.toLowerCase()));
+      if (!skill.trim() || isPageNoise(skill)) continue;
+      const sentence = listingSentences.find((part) => part.toLowerCase().includes(skill.toLowerCase()));
       job_needs.push({
-        text: skill,
-        quote: sentence ?? skill,
+        text: clipText(skill, 80),
+        quote: clipText(sentence ?? skill, 320),
         citation_id: listingCitation.id,
       });
     }
     if (job_needs.length === 0) {
-      for (const sentence of splitSentences(listingText).slice(0, 2)) {
-        job_needs.push({ text: sentence, quote: sentence, citation_id: listingCitation.id });
+      for (const sentence of listingSentences.slice(0, 2)) {
+        job_needs.push({ text: clipText(sentence, 140), quote: clipText(sentence, 320), citation_id: listingCitation.id });
       }
     }
   }
@@ -470,7 +507,7 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
   const unproven = gapSkills.filter((skill) => !proven.includes(skill)).slice(0, 8);
   const companyLabel = job.company?.trim() || "this company";
   const needsClause = job_needs.length
-    ? `connect that to what the listing asks for (${job_needs.map((need) => need.text).join("; ")})`
+    ? `connect that to what the listing asks for (${job_needs.map((need) => clipText(need.text, 90)).join("; ")})`
     : "connect that to what the listing asks for";
 
   let summary: string;

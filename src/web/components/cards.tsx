@@ -6,6 +6,7 @@ import type {
   ErrorCard,
   FindingView,
   IntakeProgressCard,
+  JobScope,
   JobSourcingRun,
   JobsCard,
   MessageAction,
@@ -26,7 +27,7 @@ import { formatTime, formatWhen } from "../oauth";
 
 export interface CardActions {
   busy: boolean;
-  send: (payload: { content: string; action?: string; role_id?: string; job_id?: string }) => Promise<void>;
+  send: (payload: { content: string; action?: string; role_id?: string; job_id?: string; job_scope?: JobScope }) => Promise<void>;
   connect: () => Promise<void>;
   openSettings: () => void;
   toast: (tone: "good" | "bad" | "info", message: string) => void;
@@ -66,6 +67,10 @@ const STATUS_LABEL: Record<string, string> = {
   approved: "Approved",
   changes_requested: "Changes requested",
   pending: "Pending",
+  not_started: "Starting",
+  started: "Started",
+  retrying: "Retrying",
+  succeeded: "Done",
   executed: "Executed",
   rejected: "Rejected",
   expired: "Expired",
@@ -83,8 +88,14 @@ const STATUS_LABEL: Record<string, string> = {
   awaiting_approval: "Awaiting approval",
 };
 
+const LIVE_STATUSES = new Set(["queued", "running", "started", "retrying", "not_started"]);
+
 export function StatusPill({ status, label }: { status: string; label?: string }) {
-  return <span className={`pill pill-${status}`}>{label ?? STATUS_LABEL[status] ?? status.replace(/_/g, " ")}</span>;
+  return (
+    <span className={`pill pill-${status}${LIVE_STATUSES.has(status) ? " pill-live" : ""}`}>
+      {label ?? STATUS_LABEL[status] ?? status.replace(/_/g, " ")}
+    </span>
+  );
 }
 
 function Stat({ value, label, tone }: { value: number; label: string; tone?: "good" | "warn" }) {
@@ -281,14 +292,25 @@ function jobSourceClass(source: string): string {
 
 export function JobsCardView({ card, actions }: { card: JobsCard; actions: CardActions }) {
   const run: JobSourcingRun = card.run;
+  const metaParts = [
+    `${run.jobs.length} hand-picked`,
+    run.scope === "vaultio" ? "Vaultio only" : null,
+    run.scope === "web" ? "Across the net" : null,
+    run.scope === "vaultio" || run.scope === "all" ? `${run.vaultio_match_count} Vaultio · ${run.vaultio_external_count} cached` : null,
+    run.scope === "web" || run.scope === "all" ? `${run.web_count} board/web` : null,
+  ].filter(Boolean);
   return (
     <section className="card">
       <header className="card-head">
         <span className="card-kicker">Shortlisted jobs</span>
-        <span className="card-meta">{run.jobs.length} hand-picked · {run.vaultio_match_count} Vaultio · {run.vaultio_external_count} cached · {run.web_count} board/web</span>
+        <span className="card-meta">{metaParts.join(" · ")}</span>
       </header>
       {run.web_message ? <p className="muted small card-note">{run.web_message}</p> : null}
-      {run.jobs.length === 0 ? <p className="muted small">No jobs came back. Check your Vaultio profile skills and target roles.</p> : null}
+      {run.jobs.length === 0 ? (
+        <p className="muted small">
+          No jobs came back from {run.scope === "vaultio" ? "your Vaultio jobs" : run.scope === "web" ? "job boards and the web" : "Vaultio or the job boards"}. Try the other source or update your search brief.
+        </p>
+      ) : null}
       <ul className="job-list">
         {run.jobs.map((job) => (
           <li key={job.id} className="job-item">
@@ -371,7 +393,7 @@ export function ResearchCardView({ card, actions }: { card: { type: "company_res
       ) : null}
 
       {report.sections.map((section, sectionIndex) => (
-        <details key={sectionIndex} className="card-block details" open={sectionIndex === 0 || /customers and employees say|people say publicly/i.test(section.heading)}>
+        <details key={sectionIndex} className="card-block details">
           <summary><h4>{section.heading}</h4></summary>
           <ul className="claim-list">
             {section.claims.map((claim) => (
@@ -748,7 +770,7 @@ export function MissionStatusCardView({ mission, actions }: { mission: MissionVi
       </header>
       <div className="skill-name">{mission.role_title ?? "Role screening"}</div>
       <p className="muted small">{mission.progress.label}{total ? ` · ${completed} of ${total}` : ""}</p>
-      <div className="progress-track"><div className={`progress-fill ${mission.status === "failed" || mission.status === "blocked" ? "progress-bad" : ""}`} style={{ width: pct === null ? "35%" : `${pct}%` }} /></div>
+      <div className="progress-track"><div className={`progress-fill ${["queued", "running"].includes(mission.status) ? "progress-live" : ""} ${mission.status === "failed" || mission.status === "blocked" ? "progress-bad" : ""}`} style={{ width: pct === null ? "35%" : `${pct}%` }} /></div>
       {mission.error ? <div className="inline-error">{mission.error.message}{mission.error.recovery ? ` ${mission.error.recovery}` : ""}</div> : null}
       <div className="card-foot">
         {mission.status === "completed" && mission.report_id ? (
@@ -775,7 +797,7 @@ export function MissionProgressCardView({ card, actions }: { card: MissionProgre
       <div className="skill-name">{card.role_title ?? "Role screening"}</div>
       <p className="muted small">{card.phase_label}</p>
       <div className="progress-track">
-        <div className="progress-fill" style={{ width: card.progress.total ? `${Math.round((card.progress.completed / Math.max(1, card.progress.total)) * 100)}%` : "35%" }} />
+        <div className={`progress-fill${card.status === "queued" || card.status === "running" ? " progress-live" : ""}`} style={{ width: card.progress.total ? `${Math.round((card.progress.completed / Math.max(1, card.progress.total)) * 100)}%` : "35%" }} />
       </div>
       <div className="card-foot">
         <button type="button" className="btn btn-ghost btn-sm" onClick={() => void actions.refreshMission(card.mission_id)}>Refresh status</button>
@@ -1092,8 +1114,17 @@ export function ApprovalCardView({ approval: initial, actions, onUpdated }: { ap
       ) : null}
 
       {["approved", "executed"].includes(approval.status) && approval.execution_status !== "succeeded" ? (
-        <div className="card-foot">
-          {approval.execution_error ? <div className="inline-error">{approval.execution_error}</div> : <p className="muted small">{isFollowUp ? "Sending follow-ups…" : "Working on the invitation…"}</p>}
+        <div className="card-foot" aria-busy={!approval.execution_error}>
+          {approval.execution_error ? (
+            <div className="inline-error">{approval.execution_error}</div>
+          ) : (
+            <p className="working-inline muted small" role="status" aria-live="polite">
+              <span className="spinner spinner-sm" aria-hidden="true" />
+              <span>{isFollowUp ? "Sending follow-ups" : "Working on the invitation"}</span>
+              <span className="working-ellipsis" aria-hidden="true"><i>.</i><i>.</i><i>.</i></span>
+              <StatusPill status={approval.execution_status} />
+            </p>
+          )}
           {["failed", "blocked"].includes(approval.execution_status) ? (
             <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void act(() => api.post<ApprovalView>(`/api/approvals/${approval.id}/retry`, {}))}>
               Retry

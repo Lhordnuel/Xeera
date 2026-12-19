@@ -10,3 +10,5 @@ coverage/
 .secrets/
 
 supabase/.temp/
+
+.wrangler/
