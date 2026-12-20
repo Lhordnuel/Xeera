@@ -95,6 +95,11 @@ describe("job board sourcing helpers", () => {
       url: "https://example.com/jobs?q=engineer",
       snippet: "Browse jobs near you.",
     })).toBe(true);
+    expect(isLikelyJobSearchPage({
+      title: "Remote Full Time Engineering & Technology Jobs",
+      url: "https://www.jobberman.com/jobs/engineering-technology/remote/full-time",
+      snippet: "Find full time engineering jobs in Nigeria.",
+    })).toBe(true);
 
     // Real single listings and company careers pages still pass.
     expect(isLikelyJobSearchPage({
@@ -106,6 +111,11 @@ describe("job board sourcing helpers", () => {
       title: "Careers at BrightSmile Software",
       url: "https://brightsmile.example.test/careers",
       snippet: "BrightSmile Software is hiring Sales Closers.",
+    })).toBe(false);
+    expect(isLikelyJobSearchPage({
+      title: "Full-Stack Software Engineer at SabiRecruit | Jobberman",
+      url: "https://www.jobberman.com/listings/full-stack-software-engineer-testing-evaluation-n9ww2e",
+      snippet: "SabiRecruit is hiring a Full-Stack Software Engineer.",
     })).toBe(false);
   });
 
@@ -206,6 +216,10 @@ describe("job board sourcing helpers", () => {
     expect(isBoardListingUrl(greenhouse, "https://job-boards.greenhouse.io/embed/job_board?for=waymo")).toBe(false);
     expect(isBoardListingUrl(lever, "https://jobs.lever.co/valdera/9a2e6d63-6fff-4126-8114-21fb6e50ccd0")).toBe(true);
     expect(isBoardListingUrl(lever, "https://jobs.lever.co/valdera")).toBe(false);
+    const jobberman = JOB_BOARDS.find((board) => board.id === "jobberman")!;
+    expect(isBoardListingUrl(jobberman, "https://www.jobberman.com/listings/full-stack-software-engineer-testing-evaluation-n9ww2e")).toBe(true);
+    expect(isBoardListingUrl(jobberman, "https://www.jobberman.com/jobs/engineering-technology/remote/full-time")).toBe(false);
+    expect(isBoardListingUrl(jobberman, "https://www.jobberman.com/jobs/1")).toBe(false);
 
     expect(isLikelyJobSearchPage({
       title: "Open roles — Waymo careers",

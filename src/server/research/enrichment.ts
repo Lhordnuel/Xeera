@@ -35,7 +35,8 @@ const THIRD_PARTY_HOSTS = [
   "monster.com", "smartrecruiters.com", "workday.com", "myworkdayjobs.com", "recruiterbox.com", "bamboohr.com",
   "teamtailor.com", "personio.com", "jobvite.com", "icims.com", "breezy.hr", "jobscore.com",
   "twitter.com", "x.com", "facebook.com", "instagram.com", "youtube.com", "crunchbase.com", "wikipedia.org",
-  "github.com", "medium.com", "reddit.com",
+  "github.com", "medium.com", "reddit.com", "growjo.com", "jobright.ai", "rocketreach.co", "zoominfo.com",
+  "apollo.io", "signalhire.com", "lusha.com",
 ];
 
 function hostOf(url: string | null | undefined): string | null {
@@ -262,8 +263,6 @@ export function parseLeadFromSearchResult(result: SearchResult, company: string 
   const title = cleanLeadTitle(result.title ?? "");
   const snippet = String(result.snippet ?? "").replace(/\s+/g, " ").trim();
   if (!title) return null;
-  const combined = `${title} ${snippet}`;
-  if (company && !companyNamesMatch(combined, company)) return null;
 
   let segments = title.split(/\s+[-–—|·•]\s+/).map((segment) => segment.trim()).filter(Boolean);
   if (segments.length === 1) {
@@ -283,6 +282,10 @@ export function parseLeadFromSearchResult(result: SearchResult, company: string 
     role = snippetParts.find((part) => part.length <= 90 && roleRelevance(part) > 0) ?? null;
   }
   if (!role) return null;
+  // Company evidence must come from the role/snippet, never the person's own
+  // name: a surname like "Tailor" must not match a company called Tailor.
+  const context = `${segments.slice(1).join(" ")} ${snippet}`;
+  if (company && !companyNamesMatch(context, company)) return null;
   return { name, role: role.slice(0, 100) };
 }
 
@@ -452,7 +455,8 @@ async function hunterEnrichment(
     const url = new URL(`${base}/domain-search`);
     url.searchParams.set("domain", input.domain);
     url.searchParams.set("api_key", cfg.apiKey);
-    url.searchParams.set("limit", String(Math.min(100, Math.max(10, config.maxContacts * 4))));
+    // Hunter's default page size is 10 emails. Asking for more (e.g. limit=20)
+    // returns HTTP 400 pagination_error on Free/starter plans, so use the default.
     const response = await fetchImpl(url.toString(), {
       method: "GET",
       headers: { Accept: "application/json" },

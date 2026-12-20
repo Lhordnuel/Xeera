@@ -623,6 +623,14 @@ export class TalentService {
     const pageText = page.text ?? "";
     if (pageText.replace(/\s+/g, " ").trim().length < 40) return { rejection: "thin" };
     const parsed = parseFetchedBoardListing(candidate.result, candidate.board, page, brief.location || intakeLocation);
+    // The fetched page itself must still be a single vacancy, not a category
+    // index that happened to return HTTP 200 (e.g. Jobberman /jobs/<category>).
+    if (
+      isLikelyJobSearchPage({ title: page.title ?? parsed.title, url: page.final_url ?? url })
+      || isLikelyJobSearchPage({ title: parsed.title, url })
+    ) {
+      return { rejection: "index" };
+    }
     if (isMissingListing({ title: page.title ?? parsed.title, text: pageText })) return { rejection: "missing" };
     if (isClosedListing({ title: `${page.title ?? ""} ${parsed.title}`, snippet: pageText.slice(0, 2000) })) {
       return { rejection: "closed" };

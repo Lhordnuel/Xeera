@@ -77,7 +77,7 @@ const BOARD_RESULTS: Record<string, Array<{ title: string; url: string; content:
     { title: "Not a board listing", url: "https://example.com/job/999", content: "Should be rejected because it is not a job-board host.", score: 0.5 },
   ],
   "site:jobberman.com": [
-    { title: "Senior Account Executive at Lagos Health Tech", url: "https://www.jobberman.com/jobs/3001", content: "Senior Account Executive. Lagos, Nigeria. B2B Sales.", score: 0.8 },
+    { title: "Senior Account Executive at Lagos Health Tech", url: "https://www.jobberman.com/listings/senior-account-executive-lagos-health-tech-3001", content: "Senior Account Executive. Lagos, Nigeria. B2B Sales.", score: 0.8 },
   ],
   "site:greenhouse.io": [
     { title: "Senior Account Executive at Acme Dental", url: "https://boards.greenhouse.io/acmedental/jobs/4001", content: "Senior Account Executive. Remote. B2B Sales and CRM.", score: 0.8 },
@@ -130,7 +130,7 @@ const BOARD_PAGES: Record<string, { title: string; paragraphs: string[] }> = {
       "Requirements: experience with B2B Sales and CRM in a quota-carrying role.",
     ],
   },
-  "https://www.jobberman.com/jobs/3001": {
+  "https://www.jobberman.com/listings/senior-account-executive-lagos-health-tech-3001": {
     title: "Senior Account Executive at Lagos Health Tech",
     paragraphs: [
       "Senior Account Executive at Lagos Health Tech. Lagos, Nigeria.",

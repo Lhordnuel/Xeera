@@ -277,6 +277,8 @@ describe("company + outreach enrichment", () => {
       if (url.pathname === "/v2/domain-search") {
         expect(url.searchParams.get("domain")).toBe("brightsmile.co.uk");
         expect(url.searchParams.get("api_key")).toBe("hunter-key");
+        // Never request more than Hunter's default page size (Free plans 400 above 10).
+        expect(Number(url.searchParams.get("limit") ?? "10")).toBeLessThanOrEqual(10);
         if (hunterFails) {
           json(res, 500, { errors: [{ details: "down" }] });
           return;
@@ -685,6 +687,15 @@ describe("company + outreach enrichment", () => {
       result("Sign in | LinkedIn", "https://www.linkedin.com/in/sarah-blacklock"),
       "BrightSmile Software",
     )).toBeNull();
+    // A person's surname matching the company name is not company evidence.
+    expect(parseLeadFromSearchResult(
+      result("MOHAMAD ALIM TAILOR - Senior Recruitment Specialist | LinkedIn", "https://www.linkedin.com/in/mohamad-alim-tailor", "Senior Recruitment Specialist"),
+      "Tailor",
+    )).toBeNull();
+    expect(parseLeadFromSearchResult(
+      result("MOHAMAD ALIM TAILOR - Senior Recruitment Specialist at Tailor | LinkedIn", "https://www.linkedin.com/in/mohamad-alim-tailor"),
+      "Tailor",
+    )).toEqual({ name: "MOHAMAD ALIM TAILOR", role: "Senior Recruitment Specialist at Tailor" });
   });
 
   it("normalises Sprout Data firmographics and ignores unrelated search hits", async () => {

@@ -143,8 +143,8 @@ export function isBoardListingUrl(board: JobBoard, url: string | null | undefine
     return segments.length >= 2 && segments[0].toLowerCase() === "jobs" && /\d/.test(segments[1]);
   }
   if (board.id === "jobberman") {
-    if (segments.length < 2) return false;
-    return !/^(?:job-search|search|companies|career-advice|career-advice)$/i.test(segments[0]);
+    // Jobberman vacancies live at /listings/<slug>; /jobs/... are category/search indexes.
+    return segments.length >= 2 && segments[0].toLowerCase() === "listings";
   }
   return segments.length >= 2;
 }
@@ -291,7 +291,7 @@ function locationFromText(text: string, intakeLocation: string | null): string |
 }
 
 const SEARCH_PAGE_TITLE_RE =
-  /\b(?:top|best|latest|new|find|browse|search|all|explore)\b[^.!?]{0,50}\b(?:jobs|roles|openings|vacancies|careers)\b|\b(?:jobs|roles|openings|vacancies)\s+(?:in|near|at|hiring|by)\b|\bjob search\b|\bsearch results?\b|\bno results? found\b|\bjob board\b/i;
+  /\b(?:top|best|latest|new|find|browse|search|all|explore)\b[^.!?]{0,50}\b(?:jobs|roles|openings|vacancies|careers)\b|\b(?:jobs|roles|openings|vacancies)\s+(?:in|near|at|hiring|by)\b|\bjob search\b|\bsearch results?\b|\bno results? found\b|\bjob board\b|\b(?:jobs|vacancies|openings)\s*$/i;
 
 const SEARCH_PAGE_SNIPPET_RE =
   /\bjob title,?\s*company or keyword\b|\bno results? found\b|\bfull(?:y)? remote\s*hybrid\s*on[- ]?site\b|\bpost a job\b|\bupload your (?:resume|cv)\b|\b(?:create|set) (?:a )?job alert\b|\bsign in to (?:apply|view)\b/i;
