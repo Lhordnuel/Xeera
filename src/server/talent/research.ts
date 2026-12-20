@@ -716,6 +716,7 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
       company: job.company,
       jobUrl: job.url,
       citations,
+      jobDescription: job.description ?? job.snippet ?? null,
       fetchImpl: input.enrichmentFetchImpl,
       searchProvider: provider,
     });

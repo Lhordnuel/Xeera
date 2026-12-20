@@ -123,6 +123,12 @@ describe("enrichment configuration", () => {
       jobUrl: "https://www.linkedin.com/jobs/view/123",
       citations: [],
     })).toBeNull();
+    expect(deriveCompanyDomain({
+      company: "Tailor",
+      jobUrl: "https://jobs.ashbyhq.com/tailor/08796053",
+      citations: [{ id: "c1", url: "https://growjo.com/company/Tailor", title: "Tailor", quote: "q", fetched_at: "2026-12-17T00:00:00.000Z", source_kind: "web_page" }],
+      jobDescription: "[![Tailor](https://cdn.example/logo.png)](https://www.tailor.tech/)\nBack to Tailor's Job Listings",
+    })).toBe("tailor.tech");
   });
 });
 
@@ -871,6 +877,34 @@ describe("company + outreach enrichment", () => {
     expect(result.providers_used).toEqual(["web_search"]);
     expect(result.decision_makers?.map((contact) => contact.name)).toEqual(["Sarah Blacklock"]);
     expect(result.notices.join(" ")).toMatch(/Sprout Data people search failed: Sprout Data HTTP 402/i);
+  });
+
+  it("does not attach a same-named company on a different domain", async () => {
+    const origin = await listen((req, res, body) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/v1/entities/companies") {
+        json(res, 200, { results: [{ id: "tailor.tech", found: false, matches: [] }] });
+        return;
+      }
+      if (url.pathname === "/v1/search") {
+        json(res, 200, {
+          results: body?.category === "person"
+            ? []
+            : [{ account_name: "Tailor", domain: "tailorexec.com.br", employee_count: 1833, industry: "Business Services · HR & Staffing" }],
+        });
+        return;
+      }
+      json(res, 404, {});
+    });
+    const result = (await enrichCompanyResearch({
+      config: baseEnrichment({ sprouts: { apiKey: "sprout-key", baseUrl: origin } }),
+      company: "Tailor",
+      jobUrl: "https://jobs.ashbyhq.com/tailor/08796053",
+      jobDescription: "[![Tailor](https://cdn.example/logo.png)](https://www.tailor.tech/)",
+      citations: [],
+    }))!;
+    expect(result.company).toBeNull();
+    expect(result.notices.join(" ")).toMatch(/Sprout Data had no company record/i);
   });
 
   it("caps suggested contacts at XEERA_ENRICHMENT_MAX_CONTACTS", async () => {

@@ -74,8 +74,8 @@ function compactRecord(value: unknown): Record<string, any> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, any>) : {};
 }
 
-/** Best-effort company domain from the job URL or cited research pages. */
-export function deriveCompanyDomain(input: { company: string | null; jobUrl: string | null; citations: Citation[] }): string | null {
+/** Best-effort company domain from the job URL, cited pages or links in the listing text. */
+export function deriveCompanyDomain(input: { company: string | null; jobUrl: string | null; citations: Citation[]; jobDescription?: string | null }): string | null {
   const hosts: string[] = [];
   const push = (url: string | null | undefined) => {
     const host = hostOf(url);
@@ -83,6 +83,13 @@ export function deriveCompanyDomain(input: { company: string | null; jobUrl: str
   };
   push(input.jobUrl);
   for (const citation of input.citations) push(citation.url);
+  if (input.jobDescription) {
+    // Fetched ATS pages often link to the company's own site in their markdown
+    // (e.g. [![Logo](...)](https://www.tailor.tech/)); use that to identify the domain.
+    for (const match of String(input.jobDescription).matchAll(/https?:\/\/[^\s)"'<>\]]+/gi)) {
+      push(match[0].replace(/[.,;:]+$/, ""));
+    }
+  }
   if (!hosts.length) return null;
   const companySlug = input.company ? slugOf(input.company) : "";
   if (companySlug.length >= 3) {
@@ -409,10 +416,19 @@ async function sproutCompanyEnrichment(
       // company we asked about, so an unrelated top hit is never attached.
       const search = await post("/v1/search", { category: "company", query: input.company, limit: 3, mode: "fast" });
       const rows = Array.isArray(search?.results) ? search.results : [];
-      const row = rows.find((item: any) =>
-        item && typeof item === "object"
-        && companyNamesMatch(firstString(item.account_name, item.name, item.legal_name), input.company),
-      );
+      const expectedDomain = input.domain?.toLowerCase().replace(/^www\./, "") ?? null;
+      const row = rows.find((item: any) => {
+        if (!item || typeof item !== "object") return false;
+        if (!companyNamesMatch(firstString(item.account_name, item.name, item.legal_name), input.company)) return false;
+        if (!expectedDomain) return true;
+        // With a known domain, a same-named company elsewhere is a different company.
+        const rowDomain = (
+          firstString(item.domain, item.primary_domain, item.website_domain)?.toLowerCase().replace(/^www\./, "")
+          ?? hostOf(firstString(item.website))
+          ?? ""
+        );
+        return rowDomain === expectedDomain;
+      });
       if (row) record = compactRecord(row);
     }
     if (!record || Object.keys(record).length === 0) {
@@ -749,6 +765,8 @@ export async function enrichCompanyResearch(input: {
   company: string | null;
   jobUrl: string | null;
   citations: Citation[];
+  /** Listing text; links inside it help identify the company's real domain. */
+  jobDescription?: string | null;
   fetchImpl?: FetchLike;
   /** Configured web search provider, used only when no hiring lead is found yet. */
   searchProvider?: SearchProvider | null;
@@ -758,7 +776,12 @@ export async function enrichCompanyResearch(input: {
   const fetchImpl = input.fetchImpl ?? fetch;
   const notices: string[] = [];
   const used = new Set<string>();
-  const domain = deriveCompanyDomain({ company: input.company, jobUrl: input.jobUrl, citations: input.citations });
+  const domain = deriveCompanyDomain({
+    company: input.company,
+    jobUrl: input.jobUrl,
+    citations: input.citations,
+    jobDescription: input.jobDescription ?? null,
+  });
 
   let firmographics = await sproutCompanyEnrichment(input.config, { company: input.company, domain }, fetchImpl, notices, used);
   const hunter = await hunterEnrichment(input.config, { company: input.company, domain: firmographics?.domain ?? domain }, fetchImpl, notices, used);
