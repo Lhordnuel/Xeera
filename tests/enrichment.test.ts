@@ -698,7 +698,7 @@ describe("company + outreach enrichment", () => {
         return;
       }
       if (url.pathname === "/v1/search") {
-        json(res, 200, { results: searchRows });
+        json(res, 200, { results: body?.category === "person" ? [] : searchRows });
         return;
       }
       json(res, 404, {});
@@ -729,9 +729,14 @@ describe("company + outreach enrichment", () => {
       jobUrl: "https://brightsmile.co.uk/careers/1",
       citations: [],
     }));
-    expect(calls.map((call) => call.path)).toEqual(["/v1/entities/companies", "/v1/search"]);
+    const companySearches = calls.filter((call) => call.path === "/v1/search" && call.body?.category === "company");
+    const peopleSearches = calls.filter((call) => call.path === "/v1/search" && call.body?.category === "person");
+    expect(calls[0].path).toBe("/v1/entities/companies");
     expect(calls[0].body).toEqual({ by: "domain", ids: ["brightsmile.co.uk"] });
-    expect(calls[1].body).toMatchObject({ category: "company", query: "BrightSmile Software", mode: "fast" });
+    expect(companySearches).toHaveLength(1);
+    expect(companySearches[0].body).toMatchObject({ category: "company", query: "BrightSmile Software", mode: "fast" });
+    expect(peopleSearches).toHaveLength(1);
+    expect(peopleSearches[0].body).toMatchObject({ category: "person", mode: "fast", include_domains: ["brightsmile.co.uk"] });
     expect(result!.company).toMatchObject({
       name: "BrightSmile Software",
       domain: "brightsmile.co.uk",
@@ -755,6 +760,106 @@ describe("company + outreach enrichment", () => {
     expect(none!.company).toBeNull();
     expect(none!.providers_used).toEqual([]);
     expect(none!.notices.join(" ")).toMatch(/Sprout Data had no company record/i);
+  });
+
+  it("falls back to Sprout Data people search when Hunter and Monid find no hiring lead", async () => {
+    const calls: Array<{ path: string; body: any }> = [];
+    const origin = await listen((req, res, body) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/v1/entities/companies") {
+        json(res, 200, { results: [] });
+        return;
+      }
+      if (url.pathname === "/v2/domain-search") {
+        json(res, 503, { errors: [{ details: "Hunter unavailable" }] });
+        return;
+      }
+      if (url.pathname === "/v1/run") {
+        json(res, 500, { error: "Monid unavailable" });
+        return;
+      }
+      if (url.pathname === "/v1/search") {
+        expect(req.headers["x-api-key"]).toBe("sprout-key");
+        if (body?.category === "company") {
+          json(res, 200, { results: [] });
+          return;
+        }
+        calls.push({ path: url.pathname, body });
+        json(res, 200, {
+          results: [
+            { contact_name: "Dev One", title: "Software Engineer", account_name: "BrightSmile Software", linkedin_url: "https://www.linkedin.com/in/dev-one" },
+            { contact_name: "Unrelated Person", title: "Recruiter", account_name: "Unrelated Corp", linkedin_url: "https://www.linkedin.com/in/unrelated" },
+            { contact_name: "Sarah Blacklock", title: "Talent Lead", account_name: "BrightSmile Software", linkedin_url: "https://www.linkedin.com/in/sarah-blacklock", location: "London, United Kingdom" },
+          ],
+        });
+        return;
+      }
+      json(res, 404, {});
+    });
+
+    const result = (await enrichCompanyResearch({
+      config: baseEnrichment({
+        sprouts: { apiKey: "sprout-key", baseUrl: origin },
+        hunter: { apiKey: "hunter-key", baseUrl: `${origin}/v2` },
+        monid: { apiKey: "monid-key", baseUrl: origin },
+      }),
+      company: "BrightSmile Software",
+      jobUrl: "https://brightsmile.co.uk/careers/account-executive",
+      citations: [],
+    }))!;
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body).toMatchObject({ category: "person", mode: "fast", include_domains: ["brightsmile.co.uk"] });
+    expect(calls[0].body.fields).toEqual(expect.arrayContaining(["contact_name", "title", "linkedin_url", "account_name"]));
+    expect(result.providers_used).toEqual(["sprouts"]);
+    expect(result.contacts.map((contact) => contact.name)).toEqual(["Sarah Blacklock"]);
+    expect(result.contacts[0]).toMatchObject({
+      name: "Sarah Blacklock",
+      role: "Talent Lead",
+      company: "BrightSmile Software",
+      email: null,
+      email_status: "not_found",
+      linkedin_url: "https://www.linkedin.com/in/sarah-blacklock",
+      source: "sprouts",
+    });
+    expect(result.contacts[0].caveat).toMatch(/verify before sending/i);
+    expect(result.decision_makers?.map((contact) => contact.name)).toEqual(["Sarah Blacklock"]);
+    expect(result.notices.join(" ")).toMatch(/Hunter enrichment failed/i);
+    expect(result.notices.join(" ")).toMatch(/Monid people search failed/i);
+    expect(result.notices.join(" ")).not.toMatch(/No public hiring decision-maker/i);
+  });
+
+  it("falls through to web search when Sprout Data people search fails", async () => {
+    const origin = await listen((req, res) => {
+      json(res, 402, { code: "credits.insufficient", detail: "This workspace has $0.00 available" });
+    });
+    let searched = 0;
+    const result = (await enrichCompanyResearch({
+      config: baseEnrichment({ sprouts: { apiKey: "sprout-key", baseUrl: origin } }),
+      company: "BrightSmile Software",
+      jobUrl: "https://brightsmile.co.uk/careers/account-executive",
+      citations: [],
+      searchProvider: {
+        name: "web_search",
+        async search(): Promise<SearchResult[]> {
+          searched += 1;
+          return [
+            {
+              title: "Sarah Blacklock - Talent Lead at BrightSmile Software | LinkedIn",
+              url: "https://www.linkedin.com/in/sarah-blacklock",
+              snippet: "BrightSmile Software · London",
+              score: 0.9,
+              published_at: null,
+            },
+          ];
+        },
+      },
+    }))!;
+
+    expect(searched).toBeGreaterThan(0);
+    expect(result.providers_used).toEqual(["web_search"]);
+    expect(result.decision_makers?.map((contact) => contact.name)).toEqual(["Sarah Blacklock"]);
+    expect(result.notices.join(" ")).toMatch(/Sprout Data people search failed: Sprout Data HTTP 402/i);
   });
 
   it("caps suggested contacts at XEERA_ENRICHMENT_MAX_CONTACTS", async () => {

@@ -18,9 +18,9 @@ import type { PageFetchFallback, SearchProvider } from "./provider";
  * - Firecrawl   (FIRECRAWL_API_KEY) — search + scrape fallback (see provider.ts).
  *
  * Lead finding falls back automatically: if Hunter fails or yields no hiring
- * contact, Monid people search runs; if that also fails or finds nobody
- * relevant, the configured web search provider is queried for public
- * professional profiles. Every adapter is optional and fails soft: a provider
+ * contact, Monid people search runs; then Sprout Data people search; then the
+ * configured web search provider is queried for public professional profiles.
+ * Every adapter is optional and fails soft: a provider
  * error becomes a notice, never a fabricated claim. Suggested contacts are
  * public professional data, never consent, and Xeera never contacts anyone
  * automatically.
@@ -284,6 +284,86 @@ export function parseLeadFromSearchResult(result: SearchResult, company: string 
   }
   if (!role) return null;
   return { name, role: role.slice(0, 100) };
+}
+
+// ---------------------------------------------------------------------------
+// Sprout Data — people search fallback for public hiring contacts
+// ---------------------------------------------------------------------------
+
+async function sproutPeopleEnrichment(
+  config: EnrichmentConfig,
+  input: { company: string | null; domain: string | null },
+  existing: OutreachContact[],
+  fetchImpl: FetchLike,
+  notices: string[],
+  used: Set<string>,
+): Promise<OutreachContact[]> {
+  const cfg = config.sprouts;
+  if (!cfg.apiKey) return [];
+  const company = input.company?.trim() ?? null;
+  if (!company && !input.domain) return [];
+  const base = cfg.baseUrl.replace(/\/+$/, "");
+  const limit = Math.min(25, Math.max(5, config.maxContacts * 2));
+  try {
+    const body: Record<string, unknown> = {
+      category: "person",
+      mode: "fast",
+      query: company
+        ? `talent acquisition, recruiting or hiring manager at ${company}`
+        : "talent acquisition, recruiting or hiring manager",
+      fields: ["contact_name", "title", "linkedin_url", "account_name", "location", "seniority"],
+      limit,
+    };
+    if (input.domain) body.include_domains = [input.domain];
+    const response = await fetchImpl(`${base}/v1/search`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-API-Key": cfg.apiKey },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(config.timeoutMs),
+    });
+    if (!response.ok) throw new Error(`Sprout Data HTTP ${response.status}`);
+    const payload = await response.json();
+    const rows = Array.isArray(payload?.results) ? payload.results : [];
+    const seen = new Set(existing.flatMap(contactKeys));
+    const leads: OutreachContact[] = [];
+    for (const row of rows) {
+      if (leads.length >= config.maxContacts) break;
+      if (!row || typeof row !== "object") continue;
+      const name = firstString(row.contact_name, row.full_name, row.name);
+      const role = firstString(row.title, row.job_title, row.position);
+      if (!name || !role || roleRelevance(role) <= 0) continue;
+      const rowCompany = firstString(row.account_name, row.company_name, row.company);
+      if (company && rowCompany && !companyNamesMatch(rowCompany, company)) continue;
+      // Without a domain filter or a matching company on the row, there is no
+      // credible evidence the person works at the company we asked about.
+      if (company && !rowCompany && !input.domain) continue;
+      const rawLinkedin = normalizeProfileUrl(firstString(row.linkedin_url, row.linkedin));
+      const linkedin = rawLinkedin && /linkedin\.com\//i.test(rawLinkedin) ? rawLinkedin : null;
+      const nameKey = `nm:${normalizeName(name)}`;
+      const key = linkedin ? `li:${linkedin.toLowerCase().replace(/\/+$/, "")}` : nameKey;
+      if (seen.has(key) || seen.has(nameKey)) continue;
+      seen.add(key);
+      seen.add(nameKey);
+      leads.push({
+        name,
+        role,
+        company: rowCompany ?? company,
+        email: null,
+        email_status: "not_found",
+        email_confidence: null,
+        linkedin_url: linkedin,
+        phone: null,
+        source: "sprouts",
+        source_url: linkedin ?? `https://sproutsdata.ai`,
+        caveat: "Public professional profile suggested by Sprout Data people search. No email found yet — verify before sending. Xeera never contacts anyone automatically.",
+      });
+    }
+    if (leads.length) used.add("sprouts");
+    return leads;
+  } catch (error) {
+    notices.push(`Sprout Data people search failed: ${error instanceof Error ? error.message : "request failed"}.`);
+    return [];
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -658,9 +738,7 @@ async function webSearchLeads(
  * Enrich company research with firmographics and suggested outreach contacts.
  * Returns null when no enrichment provider is configured.
  *
- * Lead finding falls back automatically: Hunter → Monid people search →
- * configured web search provider, stopping as soon as a hiring-relevant lead
- * is found. Provider failures become notices and never abort the chain.
+ * Lead finding falls back automatically: Hunter → Monid people search → Sprout Data people search (`POST /v1/search` category `person`, scoped by company domain) → configured web search provider, stopping as soon as a hiring-relevant lead is found. Provider failures become notices and never abort the chain.
  */
 export async function enrichCompanyResearch(input: {
   config: EnrichmentConfig;
@@ -699,7 +777,21 @@ export async function enrichCompanyResearch(input: {
     used,
   );
 
-  // Last-resort fallback: both contact databases failed or had no hiring lead.
+  // Next fallback: Sprout Data people search (paid per row, so only when the
+  // free/cheaper sources above produced no hiring lead).
+  if (!hasHiringContact(contacts)) {
+    const sproutLeads = await sproutPeopleEnrichment(
+      input.config,
+      { company: input.company, domain: firmographics?.domain ?? domain },
+      contacts,
+      fetchImpl,
+      notices,
+      used,
+    );
+    contacts = [...contacts, ...sproutLeads];
+  }
+
+  // Last-resort fallback: contact databases failed or had no hiring lead.
   if (!hasHiringContact(contacts) && input.searchProvider) {
     const webLeads = await webSearchLeads(
       { company: input.company },
