@@ -192,10 +192,16 @@ export function buildTalentVerificationReport(input: {
       kind: "profile",
     });
   }
-  if (!profile.verified_profile || profile.verified_profile.is_public !== true) {
+  const verifiedProfile = profile.verified_profile;
+  const verifiedSlug = verifiedProfile?.slug?.trim() || null;
+  const verifiedProfileShareable = Boolean(
+    verifiedSlug && verifiedProfile?.is_public === true && verifiedProfile?.share_with_recruiters === true,
+  );
+  const verifiedProfileUrl = verifiedProfileShareable && verifiedSlug ? `${app}/v/${encodeURIComponent(verifiedSlug)}` : null;
+  if (!verifiedProfileShareable) {
     verification_steps.push({
       title: "Publish your verified profile",
-      why: "Make your verified profile visible so Vaultio can share your evidence-backed profile with recruiters when you choose.",
+      why: "Make your verified profile public and allow sharing with recruiters so Xeera can attach your Vaultio Verified profile link to every pitch.",
       action_label: "Review verified profile settings",
       url: `${app}/profile`,
       kind: "profile",
@@ -250,6 +256,9 @@ export function buildTalentVerificationReport(input: {
       website: profile.website,
       is_verified: Boolean(profile.is_verified),
       verified_profile_public: profile.verified_profile?.is_public ?? null,
+      verified_profile_url: verifiedProfileUrl,
+      verified_profile_slug: verifiedSlug,
+      share_with_recruiters: profile.verified_profile?.share_with_recruiters ?? null,
       target_roles: [...new Set([
         ...(profile.verified_profile?.target_roles ?? []),
         ...(profile.verified_profile?.recommended_target_roles ?? []),

@@ -30,6 +30,148 @@ export const PRIMARY_JOB_BOARDS = JOB_BOARDS.slice(0, 6);
 const SITE_LABEL_RE =
   /\s*(?:[|•·]|[-–—]\s*)?\s*(Wellfound|AngelList Talent|Y Combinator|Work at a Startup|Jobberman|Greenhouse|Lever|Ashby|Workable|Remote OK|We Work Remotely|LinkedIn Jobs?)\b.*$/i;
 
+const ENTITY_MAP: Record<string, string> = {
+  amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " ", rsquo: "’", lsquo: "‘",
+  ldquo: "“", rdquo: "”", hellip: "…", mdash: "—", ndash: "–",
+};
+
+function decodeBasicEntities(value: string): string {
+  return value
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : " ";
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : " ";
+    })
+    .replace(/&([a-z]+);/gi, (match, name) => ENTITY_MAP[String(name).toLowerCase()] ?? match);
+}
+
+/**
+ * Firecrawl/Tavily snippets for job boards can be raw markdown or HTML:
+ * "## Role [Apply for this job](url) [[Company Logo]](url) ### Requirements".
+ * Strip all of that so the shortlist shows readable listing text.
+ */
+export function cleanBoardSnippet(value: string | null | undefined, max = 320): string {
+  if (!value) return "";
+  let text = String(value);
+  text = text.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, " ");
+  text = text.replace(/<br\s*\/?>|<\/(?:p|div|li|h[1-6]|tr)>/gi, "\n");
+  text = text.replace(/<[^>]+>/g, " ");
+  text = decodeBasicEntities(text);
+  // Markdown images/links: keep the readable label, drop the URLs (including nested [[Logo]](url)).
+  text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+  // Nested markdown links from scraped HTML: [[Logo]](url) → Logo.
+  text = text.replace(/\[\[([^\[\]]+)\]\]\([^)]*\)/g, "$1");
+  for (let pass = 0; pass < 3; pass += 1) text = text.replace(/\[([^\[\]]*)\]\([^)]*\)/g, "$1");
+  text = text.replace(/\[([^\[\]]+)\]/g, "$1");
+  text = text.replace(/\[\s*\]/g, " ");
+  // Markdown headings (including glued ones like "text ### Next section"), emphasis, code, quotes, bullets and rules.
+  text = text.replace(/(^|\s)#{1,6}\s+/g, "$1");
+  text = text.replace(/^[ \t]*[-*_]{3,}[ \t]*$/gm, " ");
+  text = text.replace(/^[ \t]*(?:[>•*\-–—]+|\d+[.)])[ \t]+/gm, "");
+  text = text.replace(/[*_`~]+/g, "");
+  // Boilerplate that job-board pages glue onto the snippet.
+  text = text.replace(/\b(?:apply for this job|apply now|easy apply|save job|equal opportunity employer(?: statement)?|role description|job description|about us|who we are|powered by [a-z]+)\b:?/gi, " ");
+  text = text
+    .replace(/\s*\n+\s*/g, " ")
+    .replace(/[ \t\u00a0]+/g, " ")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .trim();
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max);
+  const lastSpace = cut.lastIndexOf(" ");
+  return `${(lastSpace > max * 0.6 ? cut.slice(0, lastSpace) : cut).replace(/[,.;:\s]+$/, "")}…`;
+}
+
+const TITLE_PREFIX_RE =
+  /^(?:job application for|job opening for|apply (?:for|to) (?:the )?|jobs? at|careers? at|hiring:?|now hiring:?|we(?:'|’)re hiring:?)\s+/i;
+
+/** Clean a job-board result title: strip markdown, board suffixes and "Job Application for…" prefixes. */
+export function cleanListingTitle(title: string | null | undefined): string {
+  let clean = cleanBoardSnippet(title, 180).replace(SITE_LABEL_RE, "").trim();
+  clean = clean.replace(TITLE_PREFIX_RE, "").trim();
+  clean = clean.replace(/\s*[—–-]\s*[^—–-]{1,40}\bcareers?\b\s*$/i, "").trim();
+  return clean.replace(/^[-–—|•·\s]+|[-–—|•·\s]+$/g, "") || "Untitled listing";
+}
+
+function pathSegments(url: string | null | undefined): string[] {
+  if (!url) return [];
+  try {
+    return new URL(url).pathname.split("/").filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * True when a board URL points at one specific vacancy, not a board or careers
+ * index ("Open roles", "View all jobs", a company's Greenhouse job board, …).
+ */
+export function isBoardListingUrl(board: JobBoard, url: string | null | undefined): boolean {
+  if (!url) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  const host = parsed.hostname.toLowerCase();
+  const hasQueryId = /[?&](?:gh_jid|job_id|jobId|id|jid)=/i.test(parsed.search);
+  if (board.id === "greenhouse") {
+    const jobIndex = segments.findIndex((segment) => segment.toLowerCase() === "jobs");
+    if (jobIndex >= 0 && segments[jobIndex + 1] && /\d/.test(segments[jobIndex + 1])) return true;
+    return /\/embed\/job_app\b/i.test(parsed.pathname) && hasQueryId;
+  }
+  if (board.id === "lever") {
+    if (host.endsWith("api.lever.co")) return false;
+    // jobs.lever.co/<company>/<posting-id>[/apply]
+    return segments.length >= 2 && !/^(?:apply|search|jobs)$/i.test(segments[0]);
+  }
+  if (board.id === "ashby") {
+    return segments.length >= 2 && !/^(?:jobs?|search)$/i.test(segments[0]);
+  }
+  if (board.id === "wellfound") {
+    const jobIndex = segments.findIndex((segment) => segment.toLowerCase() === "jobs");
+    return jobIndex >= 0 && Boolean(segments[jobIndex + 1]) && !/^(?:search|location|role|remote|skills?)$/i.test(segments[jobIndex + 1]);
+  }
+  if (board.id === "yc") {
+    return segments.length >= 2 && segments[0].toLowerCase() === "jobs" && /\d/.test(segments[1]);
+  }
+  if (board.id === "jobberman") {
+    if (segments.length < 2) return false;
+    return !/^(?:job-search|search|companies|career-advice|career-advice)$/i.test(segments[0]);
+  }
+  return segments.length >= 2;
+}
+
+const BOARD_INDEX_TITLE_RE =
+  /^(?:open (?:roles?|positions?|jobs?|vacancies)\b|current openings?\b|all (?:open )?(?:roles?|jobs?|positions?)\b|view (?:all )?(?:jobs|roles|openings)\b|join (?:us|our team)\b|life at\b|work (?:with|at) us\b|careers?\b|job openings?\b|search (?:jobs|results?)\b|browse jobs?\b)/i;
+
+const CLOSED_LISTING_RE =
+  /\b(?:no longer open|no longer available|no longer accepting|no longer active|position (?:has been|is|was) filled|role (?:has been|is|was) filled|job (?:has )?expired|listing (?:has )?expired|applications? (?:are |is )?closed|this (?:job|role|position|listing) is (?:closed|expired|filled)|posting is closed|job (?:is )?not found|vacancy is closed)\b/i;
+
+/** True when a listing/snippet says the vacancy is closed, filled or expired. */
+export function isClosedListing(input: { title?: string | null; snippet?: string | null }): boolean {
+  return CLOSED_LISTING_RE.test(`${input.title ?? ""} ${input.snippet ?? ""}`);
+}
+
+const GENERIC_COMPANY_SLUGS = new Set(["jobs", "job", "careers", "career", "embed", "job-boards", "boards", "apply", "en", "us", "www"]);
+
+/** Fallback company name from a Greenhouse/Lever/Ashby listing URL when the title/snippet lacks one. */
+function companyFromBoardUrl(board: JobBoard, url: string | null | undefined): string | null {
+  if (!url || !["greenhouse", "lever", "ashby"].includes(board.id)) return null;
+  const slug = (pathSegments(url)[0] ?? "").replace(/^@/, "");
+  if (!slug || GENERIC_COMPANY_SLUGS.has(slug.toLowerCase()) || /\d/.test(slug)) return null;
+  return slug
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => (part.length <= 3 && part === part.toUpperCase() ? part : part[0].toUpperCase() + part.slice(1)))
+    .join(" ");
+}
+
 const COMPANY_STOP_WORDS = new Set([
   "the", "a", "an", "and", "or", "for", "with", "our", "this", "that", "job", "jobs", "role", "roles",
   "remote", "hybrid", "onsite", "senior", "junior", "staff", "lead", "principal", "head", "manager",
@@ -118,6 +260,13 @@ const SEARCH_PAGE_URL_RE =
 export function isLikelyJobSearchPage(input: { title?: string | null; snippet?: string | null; url?: string | null }): boolean {
   const title = cleanText(input.title);
   const snippet = cleanText(input.snippet);
+  // Known job boards: only single-vacancy URLs count. Board/careers index
+  // pages ("Open roles — Waymo careers", boards.greenhouse.io/waymo) are not jobs.
+  const board = boardForUrl(input.url);
+  if (board) {
+    if (!isBoardListingUrl(board, input.url)) return true;
+    if (title && BOARD_INDEX_TITLE_RE.test(cleanListingTitle(title))) return true;
+  }
   if (title && SEARCH_PAGE_TITLE_RE.test(title)) return true;
   if (snippet && SEARCH_PAGE_SNIPPET_RE.test(snippet)) return true;
   if (input.url && SEARCH_PAGE_URL_RE.test(input.url)) return true;
@@ -138,11 +287,12 @@ export function parseBoardListing(
   board: JobBoard,
   intakeLocation: string | null = null,
 ): ParsedBoardJob {
-  const fromTitle = companyFromTitle(result.title || "Untitled listing");
-  const snippet = cleanText(result.snippet).slice(0, 500);
-  const company = fromTitle.company ?? companyFromSnippet(snippet);
+  const cleanedTitle = cleanListingTitle(result.title || "Untitled listing");
+  const fromTitle = companyFromTitle(cleanedTitle);
+  const snippet = cleanBoardSnippet(result.snippet, 320).slice(0, 500);
+  const company = fromTitle.company ?? companyFromSnippet(snippet) ?? companyFromBoardUrl(board, result.url);
   const title = fromTitle.title.replace(/^(?:job|role|hiring)\s*[:\-–—]\s*/i, "").trim() || "Untitled listing";
-  const location = locationFromText(`${result.title} ${snippet}`, intakeLocation);
+  const location = locationFromText(`${cleanedTitle} ${snippet}`, intakeLocation);
   return { title, company, location, snippet, board };
 }
 
@@ -156,8 +306,19 @@ export function boardForUrl(url: string | null | undefined): JobBoard | null {
   }
 }
 
+function quotedTerm(value: string): string {
+  const clean = value.replace(/["“”]+/g, " ").replace(/\s+/g, " ").trim();
+  return clean.includes(" ") ? `"${clean}"` : clean;
+}
+
 export function buildBoardQuery(board: JobBoard, role: string, location: string, remote: boolean): string {
-  const parts = [`site:${board.host}`, role, location, remote ? "remote" : "", "job"].filter(Boolean);
+  const parts = [
+    `site:${board.host}`,
+    quotedTerm(role),
+    location ? quotedTerm(location) : "",
+    remote ? "remote" : "",
+    "job",
+  ].filter(Boolean);
   return parts.join(" ").replace(/\s+/g, " ").trim().slice(0, 300);
 }
 

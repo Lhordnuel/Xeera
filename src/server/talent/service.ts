@@ -29,6 +29,7 @@ import { newId, nowIso } from "../crypto";
 import type { XeeraDb } from "../db";
 import { parseJson } from "../db";
 import { IntegrationError, IntegrationStore } from "../integrations/store";
+import { writePitchWithModel } from "../model/pitch";
 import { pageFetchFallbacks } from "../research/enrichment";
 import { createSearchProvider, type SearchProvider } from "../research/provider";
 import { fetchPage, SearchProviderError } from "../research/provider";
@@ -44,6 +45,9 @@ import {
   boardForUrl,
   buildBoardQuery,
   buildFallbackJobQuery,
+  cleanBoardSnippet,
+  cleanListingTitle,
+  isClosedListing,
   isLikelyJobSearchPage,
   normalizeListingUrl,
   parseBoardListing,
@@ -65,9 +69,9 @@ import {
   publicOpportunityFromJob,
   type PublicOpportunity,
 } from "./opportunities";
-import { buildPitchDraft, PITCH_DELIVERY_NOTE, renderPitchExport } from "./pitch";
+import { applyPitchCopy, buildPitchDraft, PITCH_DELIVERY_NOTE, renderPitchExport, stripProfileFooter } from "./pitch";
 import { buildTalentVerificationReport } from "./report";
-import { budgetText, buildCompanyResearch } from "./research";
+import { budgetText, buildCompanyResearch, mentionsSkill } from "./research";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -458,8 +462,8 @@ export class TalentService {
     }
     const text = `${job.title} ${job.company ?? ""} ${job.location ?? ""} ${job.snippet ?? ""} ${job.description ?? ""} ${job.required_skills.join(" ")}`.toLowerCase();
     const roleWords = terms.role.toLowerCase().split(/[^a-z0-9+#]+/).filter((word) => word.length >= 3);
-    score += roleWords.filter((word) => text.includes(word)).length * 7;
-    score += terms.skills.filter((skill) => skill.length >= 2 && text.includes(skill.toLowerCase())).length * 5;
+    score += roleWords.filter((word) => mentionsSkill(text, word)).length * 7;
+    score += terms.skills.filter((skill) => skill.length >= 2 && mentionsSkill(text, skill)).length * 5;
     if (terms.location && text.includes(terms.location.toLowerCase())) score += 6;
     if (terms.remote && /\bremote\b/i.test(text)) score += 4;
     if (job.company) score += 2;
@@ -592,6 +596,8 @@ export class TalentService {
       const boardCounts = new Map<string, number>();
       const seenBoardUrls = new Set<string>();
       let boardErrors = 0;
+      let filteredNotVacancies = 0;
+      let filteredClosed = 0;
       for (const board of PRIMARY_JOB_BOARDS) {
         const boardQuery = buildBoardQuery(board, terms.role, terms.location, terms.remote);
         try {
@@ -600,11 +606,15 @@ export class TalentService {
             const boardMatch = boardForUrl(result.url);
             const urlKey = normalizeListingUrl(result.url);
             if (!boardMatch || !urlKey || seenBoardUrls.has(urlKey)) continue;
-            if (isLikelyJobSearchPage(result)) continue;
+            // Careers indexes ("Open roles — Waymo careers") and closed roles
+            // ("The job you are looking for is no longer open") are not leads.
+            if (isLikelyJobSearchPage(result)) { filteredNotVacancies += 1; continue; }
+            if (isClosedListing(result)) { filteredClosed += 1; continue; }
             seenBoardUrls.add(urlKey);
             const parsed = parseBoardListing(result, boardMatch, terms.location || null);
+            if (parsed.title === "Untitled listing" && !parsed.company) { filteredNotVacancies += 1; continue; }
             const text = `${parsed.title} ${parsed.company ?? ""} ${parsed.snippet}`.toLowerCase();
-            const matchedSkills = terms.skills.filter((skill) => text.includes(skill.toLowerCase())).slice(0, 5);
+            const matchedSkills = terms.skills.filter((skill) => mentionsSkill(text, skill)).slice(0, 5);
             const reasons = [`Found on ${boardMatch.label}`];
             if (matchedSkills.length) reasons.push(`Matches ${matchedSkills.join(", ")}`);
             if (terms.location && text.includes(terms.location.toLowerCase())) reasons.push(`Location: ${terms.location}`);
@@ -651,7 +661,9 @@ export class TalentService {
           const knownUrls = new Set(jobs.map((job) => job.url).filter((url): url is string => Boolean(url)));
           for (const result of results) {
             if (!result.url || knownUrls.has(result.url)) continue;
-            if (isLikelyJobSearchPage(result)) continue;
+            if (isLikelyJobSearchPage(result) || isClosedListing(result)) continue;
+            const title = cleanListingTitle(result.title || "");
+            if (title === "Untitled listing") continue;
             knownUrls.add(result.url);
             jobs.push({
               id: newId(),
@@ -659,12 +671,12 @@ export class TalentService {
               source: "web_search",
               source_label: `${provider.name} web search`,
               vaultio_job_id: null,
-              title: result.title || "Untitled listing",
+              title,
               company: null,
               location: null,
               url: result.url,
               description: null,
-              snippet: result.snippet || null,
+              snippet: cleanBoardSnippet(result.snippet, 320) || null,
               salary: null,
               job_type: null,
               required_skills: [],
@@ -695,8 +707,12 @@ export class TalentService {
           .sort((a, b) => b[1] - a[1])
           .map(([label, count]) => `${label}: ${count}`)
           .join(", ");
+        const filteredTotal = filteredNotVacancies + filteredClosed;
+        const filterNote = filteredTotal
+          ? ` Filtered out ${filteredTotal} page(s) that were careers indexes or closed roles.`
+          : "";
         webMessage = boardSummary
-          ? `Checked ${PRIMARY_JOB_BOARDS.length} job boards via ${provider.name} — ${boardSummary}.${boardErrors ? ` ${boardErrors} board search(es) failed.` : ""}`
+          ? `Checked ${PRIMARY_JOB_BOARDS.length} job boards via ${provider.name} — ${boardSummary}.${filterNote}${boardErrors ? ` ${boardErrors} board search(es) failed.` : ""}`
           : `Web search added ${webCount} unverified listing(s).`;
       }
     }
@@ -874,10 +890,22 @@ export class TalentService {
           maxChars: this.config.search.maxPageChars,
           ...pageFetchFallbacks(this.config.enrichment),
         });
-        const text = page.text.replace(/\s+/g, " ").trim();
-        if (text.length >= 80) {
+        // Keep line breaks from the fetched listing: flattening headings and
+        // sentences into one blob makes requirement quotes unreadable.
+        const text = page.text
+          .replace(/\r\n?/g, "\n")
+          .split("\n")
+          .map((line) => line.replace(/[ \t\u00a0]+/g, " ").trim())
+          .filter(Boolean)
+          .join("\n")
+          .trim();
+        if (isClosedListing({ title: page.title, snippet: text.slice(0, 2000) })) {
+          // The board page says the role is closed/filled — don't quote it as a live listing.
+          job.listing_kind = job.listing_kind ?? "search_result";
+          extraNotices.push("The listing page says this role is closed or no longer open, so the research only uses the search snippet. Confirm the vacancy is still live before applying.");
+        } else if (text.length >= 80) {
           job.description = text.slice(0, 6000);
-          job.snippet = text.slice(0, 240);
+          job.snippet = text.replace(/\s+/g, " ").slice(0, 240);
           job.retrieved_at = page.fetched_at;
           job.listing_kind = "web_page";
           await this.db.run(`UPDATE sourced_jobs SET job = ? WHERE id = ? AND organization_id = ?`, JSON.stringify(job), job.id, organizationId);
@@ -1863,16 +1891,30 @@ export class TalentService {
 
     const focusPlan = focusMatch?.solution_plan ? parseJson<FocusSolutionPlan | null>(focusMatch.solution_plan, null) : null;
     const talentDirection = focusPlan?.refinements?.length ? focusPlan.refinements.join("; ") : null;
+    const talentName = talentReport.talent.full_name ?? "there";
+    const basePitch = buildPitchDraft({
+      organizationId,
+      userId,
+      research,
+      talentReport,
+      intake,
+      talentName,
+      talentDirection,
+    });
+    // With a model configured, rewrite the email copy as a tailored pitch
+    // grounded in the same evidence and citations; keep the deterministic
+    // draft when no model is configured or the copy fails the grounding checks.
+    const modelCopy = await writePitchWithModel({
+      config: this.config,
+      pitch: basePitch,
+      research,
+      talentReport,
+      intake,
+      talentName,
+      talentDirection,
+    });
     const pitch: PitchDraft = {
-      ...buildPitchDraft({
-        organizationId,
-        userId,
-        research,
-        talentReport,
-        intake,
-        talentName: talentReport.talent.full_name ?? "there",
-        talentDirection,
-      }),
+      ...(modelCopy ? applyPitchCopy(basePitch, modelCopy) : basePitch),
       focus_company: Boolean(focusMatch),
       weekly_pitch_count: nextCount,
       weekly_pitch_cap: WEEKLY_PITCH_CAP,
@@ -2010,22 +2052,83 @@ export class TalentService {
     const row = await this.requirePitchRow(organizationId, pitchId);
     const timestamp = nowIso();
     const draft = parseJson<PitchDraft>(row.draft, {} as PitchDraft);
-    const updated: PitchDraft = { ...draft, status: "changes_requested", feedback: clean, approved_at: null, approved_by: null, updated_at: timestamp };
+
+    // Rework the email with the model from the same grounded inputs when one
+    // is configured. If no model is available (or its copy fails the grounding
+    // checks) the existing draft stays intact and the request is recorded so
+    // the talent can edit it by hand.
+    let reworked: PitchDraft | null = null;
+    if (this.config.model.provider !== "deterministic" && row.research_report_id) {
+      try {
+        const research = await this.getResearch(organizationId, row.research_report_id);
+        const intake = await this.getIntake(organizationId, userId);
+        const talentReport = await this.latestReport(organizationId);
+        const lastLine = [...draft.body.split(/\r?\n/)].reverse().map((line) => line.trim()).find(Boolean) ?? "";
+        const talentName = talentReport?.talent.full_name?.trim() || lastLine || "there";
+        const base = buildPitchDraft({
+          id: draft.id,
+          organizationId,
+          userId,
+          research,
+          talentReport,
+          intake,
+          talentName,
+          talentDirection: draft.talent_direction ?? null,
+        });
+        const copy = await writePitchWithModel({
+          config: this.config,
+          pitch: base,
+          research,
+          talentReport,
+          intake,
+          talentName,
+          talentDirection: draft.talent_direction ?? null,
+          previousDraft: { subject: draft.subject, body: stripProfileFooter(draft.body) },
+          requestedChanges: clean,
+        });
+        if (copy) {
+          const applied = applyPitchCopy(draft, copy);
+          reworked = {
+            ...applied,
+            status: "draft",
+            feedback: null,
+            approved_at: null,
+            approved_by: null,
+            updated_at: timestamp,
+          };
+        }
+      } catch (error) {
+        console.warn("[xeera] pitch revision failed; keeping the existing draft:", error instanceof Error ? error.message : error);
+      }
+    }
+
+    const updated: PitchDraft = reworked ?? {
+      ...draft,
+      status: "changes_requested",
+      feedback: clean,
+      approved_at: null,
+      approved_by: null,
+      updated_at: timestamp,
+    };
     await this.db.transaction(async () => {
       await this.db.run(
-        `UPDATE pitch_drafts SET status = 'changes_requested', draft = ?, updated_at = ? WHERE id = ? AND organization_id = ?`,
+        `UPDATE pitch_drafts SET status = ?, draft = ?, updated_at = ? WHERE id = ? AND organization_id = ?`,
+        updated.status,
         JSON.stringify(updated),
         timestamp,
         row.id,
         organizationId,
       );
-      await this.ledger(organizationId, userId, "pitch.changes_requested", row.id, "succeeded", { feedback_length: clean.length });
+      await this.ledger(organizationId, userId, "pitch.changes_requested", row.id, "succeeded", {
+        feedback_length: clean.length,
+        revised: Boolean(reworked),
+      });
     });
     await this.activity.record({
       organizationId,
       userId,
       kind: "talent.pitch_changes_requested",
-      title: "Changes requested on pitch draft",
+      title: reworked ? "Pitch draft reworked with requested changes" : "Changes requested on pitch draft",
       detail: clean.slice(0, 300),
       status: "info",
       refs: { pitch_id: row.id },

@@ -505,8 +505,23 @@ describe("talent flow through chat", () => {
     expect(pitch.delivery_note).toMatch(/not sent by Xeera/i);
     expect(pitch.body).toContain("B2B Sales — proven by Vaultio Verified assessment");
     expect(pitch.body).toContain("CRM — partial evidence — not yet fully verified");
-    expect(pitch.body).toContain(listingCitation.url);
-    expect(pitch.body).toMatch(/Xeera has not sent this pitch/i);
+    // The email body is clean (no URLs, caveats or "not sent" notes); grounding lives on the draft.
+    expect(pitch.body).not.toContain(listingCitation.url);
+    expect(pitch.body).not.toMatch(/Xeera has not sent this pitch/i);
+    expect(pitch.citations_used.some((citation: any) => citation.url === listingCitation.url)).toBe(true);
+    expect(pitch.problem).toBeTruthy();
+    expect(pitch.approach).toBeTruthy();
+    // The Vaultio Verified profile is attached: link footer in the email + structured attachment on the draft.
+    expect(pitch.attachment).toMatchObject({
+      kind: "vaultio_verified_profile",
+      url: "https://vaultio.tech/v/maya-chen",
+      name: "Maya Chen",
+      headline: "Account Executive",
+      verified_skills: [expect.objectContaining({ skill: "B2B Sales", score: 88, grade: "A" })],
+      partial_skills: ["CRM"],
+    });
+    expect(pitch.body).toContain("Vaultio Verified profile: https://vaultio.tech/v/maya-chen");
+    expect(pitch.body).toContain("Verified on Vaultio: B2B Sales — 88/100, grade A");
     expect(pitch.evidence_used.map((item: any) => item.skill)).toEqual(["B2B Sales", "CRM"]);
     expect(pitch.citations_used.length).toBeGreaterThan(0);
 
@@ -535,7 +550,8 @@ describe("talent flow through chat", () => {
     expect(textExport.status).toBe(200);
     expect(textExport.body.data).toMatchObject({ format: "text", delivery: "draft_ready_not_sent", sent_by_xeera: false });
     expect(textExport.body.data.content).toMatch(/^Subject: Application for Senior Account Executive/);
-    expect(textExport.body.data.content).toMatch(/not sent by Xeera/i);
+    expect(textExport.body.data.content).not.toMatch(/not sent by Xeera/i);
+    expect(textExport.body.data.delivery_note).toMatch(/not sent by Xeera/i);
     expect(textExport.body.data.filename).toMatch(/^xeera-pitch-.*\.txt$/);
 
     const markdownExport = await env.json(`/api/talent/pitches/${pitch.id}/export?format=markdown`, { cookie: maya });

@@ -5,6 +5,10 @@ import {
   boardForUrl,
   buildBoardQuery,
   buildFallbackJobQuery,
+  cleanBoardSnippet,
+  cleanListingTitle,
+  isBoardListingUrl,
+  isClosedListing,
   isLikelyJobSearchPage,
   normalizeListingUrl,
   parseBoardListing,
@@ -149,5 +153,66 @@ describe("job board sourcing helpers", () => {
       null,
     );
     expect(empty).toMatchObject({ title: "Untitled listing", company: null, location: null, snippet: "" });
+  });
+
+  it("cleans Firecrawl markdown/HTML junk out of titles and snippets", () => {
+    const greenhouse = JOB_BOARDS.find((board) => board.id === "greenhouse")!;
+    const raw = "## Senior Software Engineer (Full-Stack) [Apply for this job](https://boards.greenhouse.io/valdera/jobs/1) ### Role Description Build product features with TypeScript and React. [[Valdera Logo]](https://cdn.example/logo.png) Equal Opportunity Employer Statement";
+    const cleaned = cleanBoardSnippet(raw);
+    expect(cleaned).not.toMatch(/##|\[|\]\(|https?:\/\/|Apply for this job|Equal Opportunity/i);
+    expect(cleaned).toContain("Senior Software Engineer (Full-Stack)");
+    expect(cleaned).toContain("Build product features with TypeScript and React.");
+    expect(cleanBoardSnippet("The job you are looking for is no longer open. [[Gusto, Inc. Logo]](https://cdn.example/logo.png)")).toBe("The job you are looking for is no longer open. Gusto, Inc. Logo");
+
+    expect(cleanListingTitle("Job Application for Staff Software Engineer, Solo — Gusto")).toBe("Staff Software Engineer, Solo — Gusto");
+    expect(cleanListingTitle("Senior Account Executive at BrightSmile Software | Wellfound")).toBe("Senior Account Executive at BrightSmile Software");
+    expect(cleanListingTitle("Open roles — Waymo careers")).toBe("Open roles");
+
+    const parsed = parseBoardListing(
+      {
+        title: "Job Application for Staff Software Engineer, Solo — Gusto",
+        url: "https://boards.greenhouse.io/gusto/jobs/9002",
+        snippet: "## Job Application for Staff Software Engineer, Solo [Apply for this job](https://boards.greenhouse.io/gusto/jobs/9002) Gusto is hiring a full-stack engineer to build payroll products with TypeScript.",
+        score: 0.7,
+        published_at: null,
+      },
+      greenhouse,
+      null,
+    );
+    expect(parsed.title).toBe("Staff Software Engineer, Solo");
+    expect(parsed.company).toBe("Gusto");
+    expect(parsed.snippet).not.toMatch(/##|\[|\]\(|https?:\/\//);
+    expect(parsed.snippet).toContain("Gusto is hiring a full-stack engineer");
+  });
+
+  it("rejects board index pages and closed roles before they reach the shortlist", () => {
+    const greenhouse = JOB_BOARDS.find((board) => board.id === "greenhouse")!;
+    const lever = JOB_BOARDS.find((board) => board.id === "lever")!;
+    expect(isBoardListingUrl(greenhouse, "https://boards.greenhouse.io/acme/jobs/1")).toBe(true);
+    expect(isBoardListingUrl(greenhouse, "https://job-boards.greenhouse.io/acme/jobs/1234567")).toBe(true);
+    expect(isBoardListingUrl(greenhouse, "https://boards.greenhouse.io/waymo")).toBe(false);
+    expect(isBoardListingUrl(greenhouse, "https://job-boards.greenhouse.io/embed/job_board?for=waymo")).toBe(false);
+    expect(isBoardListingUrl(lever, "https://jobs.lever.co/valdera/9a2e6d63-6fff-4126-8114-21fb6e50ccd0")).toBe(true);
+    expect(isBoardListingUrl(lever, "https://jobs.lever.co/valdera")).toBe(false);
+
+    expect(isLikelyJobSearchPage({
+      title: "Open roles — Waymo careers",
+      url: "https://boards.greenhouse.io/waymo",
+      snippet: "## Open Roles ### City - San Francisco",
+    })).toBe(true);
+    expect(isLikelyJobSearchPage({
+      title: "Open roles",
+      url: "https://boards.greenhouse.io/waymo/jobs/12345",
+      snippet: "Open roles at Waymo.",
+    })).toBe(true);
+    expect(isLikelyJobSearchPage({
+      title: "Senior Software Engineer (Full-Stack)",
+      url: "https://jobs.lever.co/valdera/9a2e6d63-6fff-4126-8114-21fb6e50ccd0",
+      snippet: "Build product features with TypeScript and React.",
+    })).toBe(false);
+
+    expect(isClosedListing({ title: "Staff Software Engineer, Solo", snippet: "The job you are looking for is no longer open." })).toBe(true);
+    expect(isClosedListing({ title: "Senior Software Engineer", snippet: "This position has been filled." })).toBe(true);
+    expect(isClosedListing({ title: "Senior Software Engineer", snippet: "Build product features with TypeScript and React." })).toBe(false);
   });
 });

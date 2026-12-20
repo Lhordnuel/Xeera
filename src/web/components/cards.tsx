@@ -353,25 +353,53 @@ export function ResearchCardView({ card, actions }: { card: { type: "company_res
     : report.web_research_status === "not_configured"
       ? "Web research not configured"
       : `Web research: ${report.web_research_status.replace(/_/g, " ")}`;
+  const needs = report.solution_angle.job_needs.filter((need) => need && need.text?.trim());
+  const evidence = report.solution_angle.evidence_basis;
+  const strongEvidence = evidence.filter((item) => item.status === "proven" || item.status === "partial");
+  const otherEvidence = evidence.filter((item) => item.status !== "proven" && item.status !== "partial");
   return (
-    <section className="card">
+    <section className="card research-card">
       <header className="card-head">
         <span className="card-kicker">Company research</span>
         <span className="card-meta">{webLabel}</span>
       </header>
-      <h3 className="card-title">{report.job.title}{report.job.company ? ` · ${report.job.company}` : ""}</h3>
-      <p className="muted small">{[report.job.location, report.job.source?.replace(/_/g, " ")].filter(Boolean).join(" · ")}</p>
+      <div className="card-heading">
+        <h3 className="card-title">{report.job.title}{report.job.company ? ` · ${report.job.company}` : ""}</h3>
+        <p className="muted small">{[report.job.location, report.job.source?.replace(/_/g, " ")].filter(Boolean).join(" · ")}</p>
+      </div>
 
       <div className="card-block angle">
-        <h4>Solution angle</h4>
+        <h4>Your angle</h4>
         <p>{report.solution_angle.summary}</p>
       </div>
 
-      {report.solution_angle.evidence_basis.length > 0 ? (
+      {needs.length > 0 ? (
         <div className="card-block">
-          <h4>Your evidence basis</h4>
-          <ul className="skill-list">
-            {report.solution_angle.evidence_basis.map((item) => (
+          <h4>What the role needs</h4>
+          <ul className="need-list">
+            {needs.slice(0, 4).map((need, index) => {
+              const quote = need.quote?.trim() ?? "";
+              const showQuote = quote.length >= 20 && quote.length <= 260 && quote.toLowerCase() !== need.text.trim().toLowerCase();
+              return (
+                <li key={index}>
+                  <span className="need-text">{need.text}</span>
+                  {showQuote ? (
+                    <span className="need-quote">“{quote}” <span className="cite-ref">[{citeNumber.get(need.citation_id) ?? "?"}]</span></span>
+                  ) : (
+                    <span className="cite-ref">[{citeNumber.get(need.citation_id) ?? "?"}]</span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ) : null}
+
+      {strongEvidence.length > 0 ? (
+        <div className="card-block">
+          <h4>Your evidence</h4>
+          <ul className="skill-list compact">
+            {strongEvidence.map((item) => (
               <li key={item.skill}>
                 <StatusPill status={item.status} />
                 <div>
@@ -384,136 +412,146 @@ export function ResearchCardView({ card, actions }: { card: { type: "company_res
         </div>
       ) : null}
 
-      {report.solution_angle.job_needs.length > 0 ? (
-        <div className="card-block">
-          <h4>What the listing asks for</h4>
-          <ul className="plain-list">
-            {report.solution_angle.job_needs.map((need, index) => (
-              <li key={index}><b>{need.text}</b> — “{need.quote}” <span className="cite-ref">[{citeNumber.get(need.citation_id) ?? "?"}]</span></li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
-
-      {report.sections.map((section, sectionIndex) => (
-        <details key={sectionIndex} className="card-block details">
-          <summary><h4>{section.heading}</h4></summary>
-          <ul className="claim-list">
-            {section.claims.map((claim) => (
-              <li key={claim.id}>
-                <span>{claim.text}</span>
-                <span className="cite-refs">
-                  {claim.citation_ids.map((id) => <span key={id} className="cite-ref">[{citeNumber.get(id) ?? "?"}]</span>)}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </details>
-      ))}
-
-      {report.enrichment ? (
-        <details className="card-block details">
-          <summary>
-            <h4>
-              Company profile &amp; suggested contacts
-              {report.enrichment.providers_used.length > 0 ? ` · via ${report.enrichment.providers_used.join(", ")}` : ""}
-            </h4>
-          </summary>
-          {report.enrichment.company ? (
-            <ul className="plain-list">
-              {report.enrichment.company.name ? <li><b>{report.enrichment.company.name}</b>{report.enrichment.company.domain ? ` · ${report.enrichment.company.domain}` : ""}</li> : null}
-              {report.enrichment.company.industry ? <li>Industry: {report.enrichment.company.industry}</li> : null}
-              {report.enrichment.company.employee_count ? <li>Employees: {report.enrichment.company.employee_count}</li> : null}
-              {report.enrichment.company.founded_year ? <li>Founded: {report.enrichment.company.founded_year}</li> : null}
-              {report.enrichment.company.headquarters ? <li>Headquarters: {report.enrichment.company.headquarters}</li> : null}
-              {report.enrichment.company.description ? <li>{report.enrichment.company.description}</li> : null}
-              {report.enrichment.company.website || report.enrichment.company.linkedin_url ? (
-                <li>
-                  {report.enrichment.company.website ? <a href={report.enrichment.company.website} target="_blank" rel="noreferrer">Website</a> : null}
-                  {report.enrichment.company.website && report.enrichment.company.linkedin_url ? " · " : ""}
-                  {report.enrichment.company.linkedin_url ? <a href={report.enrichment.company.linkedin_url} target="_blank" rel="noreferrer">LinkedIn</a> : null}
-                </li>
-              ) : null}
-              {report.enrichment.company.sources.map((source, index) => (
-                <li key={index} className="muted small">
-                  Source: {source.provider}
-                  {source.url ? <> · <a href={source.url} target="_blank" rel="noreferrer">{source.url}</a></> : null} · fetched {formatWhen(source.fetched_at)}
-                </li>
-              ))}
-            </ul>
-          ) : null}
-          {(report.enrichment.decision_makers ?? []).length > 0 ? (
+      <details className="card-block details">
+        <summary>
+          <h4>Sources &amp; research details</h4>
+          <span className="details-meta">{report.citations.length} source{report.citations.length === 1 ? "" : "s"}</span>
+        </summary>
+        <div className="grounding-body">
+          {otherEvidence.length > 0 ? (
             <div className="card-block">
-              <h4>Top people to pitch</h4>
-              <ul className="claim-list">
-                {(report.enrichment.decision_makers ?? []).map((contact, index) => (
-                  <li key={index}>
-                    <span>
-                      <b>{contact.name ?? "Unnamed contact"}</b>
-                      {contact.role ? ` — ${contact.role}` : ""}
-                      {contact.email ? <> · {contact.email}</> : contact.linkedin_url ? <> · <a href={contact.linkedin_url} target="_blank" rel="noreferrer">profile</a></> : null}
-                      <div className="muted small">{contact.caveat}</div>
-                    </span>
+              <h4>Not yet verified</h4>
+              <ul className="skill-list compact">
+                {otherEvidence.map((item) => (
+                  <li key={item.skill}>
+                    <StatusPill status={item.status} />
+                    <div>
+                      <div className="skill-name">{item.skill}</div>
+                      <div className="skill-note">{item.note}</div>
+                    </div>
                   </li>
                 ))}
               </ul>
             </div>
           ) : null}
-          {report.enrichment.contacts.length > 0 ? (
-            <ul className="claim-list">
-              {report.enrichment.contacts.map((contact, index) => (
-                <li key={index}>
-                  <span>
-                    <b>{contact.name ?? "Unnamed contact"}</b>
-                    {contact.role ? ` — ${contact.role}` : ""}
-                    {contact.company ? ` · ${contact.company}` : ""}
-                    {contact.email ? <> · {contact.email} <em>({contact.email_status}{contact.email_confidence !== null ? `, ${contact.email_confidence}%` : ""})</em></> : " · no email found"}
-                    {contact.linkedin_url ? <> · <a href={contact.linkedin_url} target="_blank" rel="noreferrer">profile</a></> : null}
-                    <div className="muted small">{contact.caveat}</div>
-                  </span>
-                </li>
-              ))}
-            </ul>
+
+          {report.sections.map((section, sectionIndex) => (
+            <div key={sectionIndex} className="card-block">
+              <h4>{section.heading}</h4>
+              <ul className="claim-list">
+                {section.claims.map((claim) => (
+                  <li key={claim.id}>
+                    <span>{claim.text}</span>
+                    <span className="cite-refs">
+                      {claim.citation_ids.map((id) => <span key={id} className="cite-ref">[{citeNumber.get(id) ?? "?"}]</span>)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+
+          {report.enrichment ? (
+            <div className="card-block">
+              <h4>Company profile &amp; suggested contacts{report.enrichment.providers_used.length > 0 ? ` · via ${report.enrichment.providers_used.join(", ")}` : ""}</h4>
+              {report.enrichment.company ? (
+                <ul className="plain-list">
+                  {report.enrichment.company.name ? <li><b>{report.enrichment.company.name}</b>{report.enrichment.company.domain ? ` · ${report.enrichment.company.domain}` : ""}</li> : null}
+                  {report.enrichment.company.industry ? <li>Industry: {report.enrichment.company.industry}</li> : null}
+                  {report.enrichment.company.employee_count ? <li>Employees: {report.enrichment.company.employee_count}</li> : null}
+                  {report.enrichment.company.founded_year ? <li>Founded: {report.enrichment.company.founded_year}</li> : null}
+                  {report.enrichment.company.headquarters ? <li>Headquarters: {report.enrichment.company.headquarters}</li> : null}
+                  {report.enrichment.company.description ? <li>{report.enrichment.company.description}</li> : null}
+                  {report.enrichment.company.website || report.enrichment.company.linkedin_url ? (
+                    <li>
+                      {report.enrichment.company.website ? <a href={report.enrichment.company.website} target="_blank" rel="noreferrer">Website</a> : null}
+                      {report.enrichment.company.website && report.enrichment.company.linkedin_url ? " · " : ""}
+                      {report.enrichment.company.linkedin_url ? <a href={report.enrichment.company.linkedin_url} target="_blank" rel="noreferrer">LinkedIn</a> : null}
+                    </li>
+                  ) : null}
+                  {report.enrichment.company.sources.map((source, index) => (
+                    <li key={index} className="muted small">
+                      Source: {source.provider}
+                      {source.url ? <> · <a href={source.url} target="_blank" rel="noreferrer">{source.url}</a></> : null} · fetched {formatWhen(source.fetched_at)}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              {(report.enrichment.decision_makers ?? []).length > 0 ? (
+                <div className="card-block">
+                  <h4>Top people to pitch</h4>
+                  <ul className="claim-list">
+                    {(report.enrichment.decision_makers ?? []).map((contact, index) => (
+                      <li key={index}>
+                        <span>
+                          <b>{contact.name ?? "Unnamed contact"}</b>
+                          {contact.role ? ` — ${contact.role}` : ""}
+                          {contact.email ? <> · {contact.email}</> : contact.linkedin_url ? <> · <a href={contact.linkedin_url} target="_blank" rel="noreferrer">profile</a></> : null}
+                          <div className="muted small">{contact.caveat}</div>
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              {report.enrichment.contacts.length > 0 ? (
+                <ul className="claim-list">
+                  {report.enrichment.contacts.map((contact, index) => (
+                    <li key={index}>
+                      <span>
+                        <b>{contact.name ?? "Unnamed contact"}</b>
+                        {contact.role ? ` — ${contact.role}` : ""}
+                        {contact.company ? ` · ${contact.company}` : ""}
+                        {contact.email ? <> · {contact.email} <em>({contact.email_status}{contact.email_confidence !== null ? `, ${contact.email_confidence}%` : ""})</em></> : " · no email found"}
+                        {contact.linkedin_url ? <> · <a href={contact.linkedin_url} target="_blank" rel="noreferrer">profile</a></> : null}
+                        <div className="muted small">{contact.caveat}</div>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              {report.enrichment.notices.map((notice, index) => <p key={index} className="muted small">{notice}</p>)}
+              <p className="muted small">{report.enrichment.disclosure}</p>
+            </div>
           ) : null}
-          {report.enrichment.notices.map((notice, index) => <p key={index} className="muted small">{notice}</p>)}
-          <p className="muted small">{report.enrichment.disclosure}</p>
-        </details>
-      ) : null}
 
-      {report.citations.length > 0 ? (
-        <details className="card-block details">
-          <summary><h4>Citations ({report.citations.length})</h4></summary>
-          <ol className="citation-list">
-            {report.citations.map((citation) => (
-              <li key={citation.id}>
-                <a href={citation.url} target="_blank" rel="noreferrer">{citation.title ?? citation.url}</a>
-                <blockquote>“{citation.quote}”</blockquote>
-                <div className="muted small">{citation.url} · fetched {formatWhen(citation.fetched_at)}</div>
-              </li>
-            ))}
-          </ol>
-        </details>
-      ) : null}
+          {report.citations.length > 0 ? (
+            <div className="card-block">
+              <h4>Citations ({report.citations.length})</h4>
+              <ol className="citation-list">
+                {report.citations.map((citation) => (
+                  <li key={citation.id}>
+                    <a href={citation.url} target="_blank" rel="noreferrer">{citation.title ?? citation.url}</a>
+                    <blockquote>“{citation.quote}”</blockquote>
+                    <div className="muted small">{citation.url} · fetched {formatWhen(citation.fetched_at)}</div>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          ) : null}
 
-      {report.unknowns.length > 0 ? (
-        <details className="card-block details">
-          <summary><h4>Not verified / unknowns</h4></summary>
-          <ul className="plain-list">{report.unknowns.map((item, index) => <li key={index}>{item}</li>)}</ul>
-        </details>
-      ) : null}
+          {report.unknowns.length > 0 ? (
+            <div className="card-block">
+              <h4>Not verified / unknowns</h4>
+              <ul className="plain-list">{report.unknowns.map((item, index) => <li key={index}>{item}</li>)}</ul>
+            </div>
+          ) : null}
 
-      {report.solution_angle.cautions.length > 0 ? (
-        <details className="card-block details">
-          <summary><h4>Caveats</h4></summary>
-          <ul className="plain-list">{report.solution_angle.cautions.map((item, index) => <li key={index}>{item}</li>)}</ul>
-        </details>
-      ) : null}
+          {report.solution_angle.cautions.length > 0 ? (
+            <div className="card-block">
+              <h4>Caveats</h4>
+              <ul className="plain-list">{report.solution_angle.cautions.map((item, index) => <li key={index}>{item}</li>)}</ul>
+            </div>
+          ) : null}
 
-      {report.notices.length > 0 ? (
-        <div className="card-block notices">{report.notices.map((notice, index) => <p key={index} className="muted small">{notice}</p>)}</div>
-      ) : null}
+          {report.notices.length > 0 ? (
+            <div className="card-block notices">{report.notices.map((notice, index) => <p key={index} className="muted small">{notice}</p>)}</div>
+          ) : null}
 
-      <p className="muted small disclosure">{report.disclosure}</p>
+          <p className="muted small disclosure">{report.disclosure}</p>
+        </div>
+      </details>
+
       <div className="card-foot">
         <button type="button" className="btn btn-primary btn-sm" disabled={actions.busy} onClick={() => void actions.send({ content: "Draft my pitch", action: "draft_pitch" })}>Draft my pitch</button>
       </div>
@@ -524,6 +562,7 @@ export function ResearchCardView({ card, actions }: { card: { type: "company_res
 export function PitchCardView({ pitch: initialPitch, actions }: { pitch: PitchDraft; actions: CardActions }) {
   const [pitch, setPitch] = useState<PitchDraft>(initialPitch);
   const [feedback, setFeedback] = useState("");
+  const [changesOpen, setChangesOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
@@ -537,6 +576,8 @@ export function PitchCardView({ pitch: initialPitch, actions }: { pitch: PitchDr
 
   const approved = pitch.status === "approved";
   const canApprove = pitch.status === "draft" || pitch.status === "changes_requested";
+  const recipientDrafts = pitch.recipient_drafts ?? [];
+  const hasGrounding = pitch.evidence_used.length > 0 || pitch.citations_used.length > 0 || pitch.caveats.length > 0;
 
   function startEditing() {
     setEditSubject(pitch.subject);
@@ -569,9 +610,11 @@ export function PitchCardView({ pitch: initialPitch, actions }: { pitch: PitchDr
     setBusy(true); setError(null);
     try {
       const updated = await api.post<PitchDraft>(`/api/talent/pitches/${pitch.id}/request-changes`, { feedback: feedback.trim() });
+      const reworked = updated.body !== pitch.body || updated.subject !== pitch.subject;
       setPitch(updated);
       setFeedback("");
-      actions.toast("info", "Changes noted. The draft is still not sent by Xeera.");
+      setChangesOpen(false);
+      actions.toast("info", reworked ? "Draft reworked — still not sent by Xeera." : "Changes noted. The draft is still not sent by Xeera.");
     } catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
   }
 
@@ -619,15 +662,29 @@ export function PitchCardView({ pitch: initialPitch, actions }: { pitch: PitchDr
   }
 
   return (
-    <section className="card">
+    <section className="card pitch-card">
       <header className="card-head">
         <span className="card-kicker">Pitch draft</span>
         <StatusPill status={pitch.status} />
       </header>
-      <div className="delivery-banner">
-        <b>Draft ready — not sent by Xeera.</b>
-        <span>{pitch.delivery_note}</span>
-      </div>
+
+      {pitch.problem || pitch.approach ? (
+        <div className="pitch-brief">
+          {pitch.problem ? (
+            <div className="pitch-brief-item">
+              <span className="pitch-brief-label">The problem</span>
+              <p>{pitch.problem}</p>
+            </div>
+          ) : null}
+          {pitch.approach ? (
+            <div className="pitch-brief-item">
+              <span className="pitch-brief-label">Your angle</span>
+              <p>{pitch.approach}</p>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {editing ? (
         <div className="pitch-approve">
           <label className="field">
@@ -636,110 +693,181 @@ export function PitchCardView({ pitch: initialPitch, actions }: { pitch: PitchDr
           </label>
           <label className="field">
             <span>Body</span>
-            <textarea className="input" rows={10} value={editBody} disabled={busy} onChange={(event) => setEditBody(event.target.value)} />
+            <textarea className="input" rows={12} value={editBody} disabled={busy} onChange={(event) => setEditBody(event.target.value)} />
           </label>
           <div className="pitch-actions">
-            <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void saveEdit()}>Save draft</button>
-            <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => { setEditing(false); setError(null); }}>Cancel</button>
+            <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void saveEdit()}>Save draft</button>
+            <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => { setEditing(false); setError(null); }}>Cancel</button>
           </div>
         </div>
       ) : (
-        <>
-          <div className="pitch-subject">{pitch.subject}</div>
-          <pre className="pitch-body">{pitch.body}</pre>
-        </>
+        <div className="pitch-email">
+          <div className="pitch-email-head">
+            <span className="pitch-email-label">Subject</span>
+            <span className="pitch-subject">{pitch.subject}</span>
+          </div>
+          <div className="pitch-body">{pitch.body}</div>
+        </div>
       )}
 
-      {(pitch.recipient_drafts ?? []).length > 0 ? (
-        <details className="card-block details" open>
-          <summary><h4>Personalised drafts for {pitch.recipient_drafts!.length} people to pitch</h4></summary>
-          <ul className="plain-list">
-            {pitch.recipient_drafts!.map((draft, index) => (
-              <li key={index}>
-                <b>{draft.recipient.name ?? "Unnamed contact"}</b>
-                {draft.recipient.role ? ` — ${draft.recipient.role}` : ""}
-                {draft.recipient.email ? ` · ${draft.recipient.email}` : draft.recipient.linkedin_url ? <> · <a href={draft.recipient.linkedin_url} target="_blank" rel="noreferrer">profile</a></> : null}
-                <div>
-                  <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void copyRecipientDraft(draft.subject, draft.body)}>Copy this draft</button>
-                </div>
-                <div className="muted small">{draft.recipient.caveat}</div>
-              </li>
-            ))}
-          </ul>
-        </details>
-      ) : null}
-
-      {pitch.evidence_used.length > 0 ? (
-        <div className="card-block">
-          <h4>Evidence used</h4>
-          <ul className="skill-list">
-            {pitch.evidence_used.map((item) => (
-              <li key={item.skill}>
-                <StatusPill status={item.status} />
-                <div>
-                  <div className="skill-name">{item.skill}</div>
-                  <div className="skill-note">{item.note}</div>
-                </div>
-              </li>
-            ))}
-          </ul>
+      {pitch.attachment ? (
+        <div className={`pitch-attachment${pitch.attachment.url ? "" : " pitch-attachment-missing"}`}>
+          <div className="pitch-attachment-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M21.44 11.05 12.25 20.24a6 6 0 0 1-8.49-8.49l8.57-8.57a4 4 0 0 1 5.66 5.66l-8.58 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+            </svg>
+          </div>
+          <div className="pitch-attachment-body">
+            <div className="pitch-attachment-title">
+              <span>Attached · {pitch.attachment.label}</span>
+              {pitch.attachment.url ? (
+                <a href={pitch.attachment.url} target="_blank" rel="noreferrer">View profile ↗</a>
+              ) : (
+                <span className="muted small">No public link yet</span>
+              )}
+            </div>
+            <div className="pitch-attachment-name">
+              {pitch.attachment.name ?? "Candidate"}{pitch.attachment.headline ? ` — ${pitch.attachment.headline}` : ""}
+            </div>
+            {pitch.attachment.verified_skills.length || pitch.attachment.partial_skills.length ? (
+              <div className="pitch-attachment-skills">
+                {pitch.attachment.verified_skills.slice(0, 4).map((item) => (
+                  <span key={item.skill} className="attach-skill attach-skill-verified">
+                    {item.skill}{item.score !== null ? ` · ${item.score}/100${item.grade ? ` ${item.grade}` : ""}` : ""}
+                  </span>
+                ))}
+                {pitch.attachment.partial_skills.slice(0, 3).map((skill) => (
+                  <span key={skill} className="attach-skill attach-skill-partial">{skill} · partial</span>
+                ))}
+              </div>
+            ) : null}
+            {!pitch.attachment.url && pitch.attachment.note ? (
+              <div className="pitch-attachment-hint">{pitch.attachment.note}</div>
+            ) : null}
+          </div>
         </div>
       ) : null}
 
-      {pitch.citations_used.length > 0 ? (
-        <details className="card-block details">
-          <summary><h4>Citations used ({pitch.citations_used.length})</h4></summary>
-          <ol className="citation-list">
-            {pitch.citations_used.map((citation) => (
-              <li key={citation.id}>
-                <a href={citation.url} target="_blank" rel="noreferrer">{citation.title ?? citation.url}</a>
-                <blockquote>“{citation.quote}”</blockquote>
-                <div className="muted small">{citation.url} · fetched {formatWhen(citation.fetched_at)}</div>
-              </li>
-            ))}
-          </ol>
-        </details>
-      ) : null}
-
-      {pitch.caveats.length > 0 ? (
-        <details className="card-block details">
-          <summary><h4>Caveats ({pitch.caveats.length})</h4></summary>
-          <ul className="plain-list">{pitch.caveats.map((caveat, index) => <li key={index}>{caveat}</li>)}</ul>
-        </details>
-      ) : null}
-
+      <p className="pitch-note">{pitch.delivery_note}</p>
       {pitch.status === "changes_requested" && pitch.feedback ? (
-        <p className="muted small">Requested changes: “{pitch.feedback}”</p>
+        <p className="pitch-feedback">Requested changes: “{pitch.feedback}”</p>
       ) : null}
       {error ? <div className="inline-error">{error}</div> : null}
 
       {canApprove && !editing ? (
-        <div className="pitch-approve">
-          <textarea
-            className="input"
-            rows={2}
-            placeholder="Optional: tell Xeera what to change…"
-            value={feedback}
-            onChange={(event) => setFeedback(event.target.value)}
-            disabled={busy}
-          />
+        changesOpen ? (
+          <div className="pitch-changes">
+            <textarea
+              className="input"
+              rows={2}
+              placeholder="What should Xeera change? e.g. shorter, lead with the integration work…"
+              value={feedback}
+              onChange={(event) => setFeedback(event.target.value)}
+              disabled={busy}
+            />
+            <div className="pitch-actions">
+              <button type="button" className="btn btn-primary btn-sm" disabled={busy || feedback.trim().length < 3} onClick={() => void requestChanges()}>Update draft</button>
+              <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => { setChangesOpen(false); setError(null); }}>Cancel</button>
+            </div>
+          </div>
+        ) : (
           <div className="pitch-actions">
             <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void approve()}>Approve draft</button>
-            <button type="button" className="btn btn-ghost" disabled={busy || feedback.trim().length < 3} onClick={() => void requestChanges()}>Request changes</button>
-            <button type="button" className="btn btn-ghost" disabled={busy} onClick={startEditing}>Edit draft</button>
+            <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={startEditing}>Edit</button>
+            <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setChangesOpen(true)}>Ask Xeera to rework</button>
           </div>
-        </div>
+        )
       ) : null}
 
       {approved ? (
-        <div className="pitch-actions">
-          <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void copyDraft()}>Copy</button>
-          <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void download("text")}>Download .txt</button>
-          <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void download("markdown")}>Download .md</button>
-          <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void openMailApp()}>Open in mail app ↗</button>
+        <div className="pitch-export">
+          <div className="pitch-actions">
+            <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void copyDraft()}>Copy email</button>
+            <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void openMailApp()}>Open in mail app ↗</button>
+          </div>
+          <div className="pitch-export-links">
+            <button type="button" className="link-btn" disabled={busy} onClick={() => void download("text")}>Download .txt</button>
+            <button type="button" className="link-btn" disabled={busy} onClick={() => void download("markdown")}>Download .md</button>
+          </div>
+          <p className="muted small">Approved {formatWhen(pitch.approved_at)}. Xeera still hasn't sent anything — sending is up to you.</p>
         </div>
       ) : null}
-      {approved ? <p className="muted small">Approved {formatWhen(pitch.approved_at)}. Xeera still hasn't sent anything — sending is up to you.</p> : null}
+
+      {hasGrounding ? (
+        <details className="card-block details">
+          <summary>
+            <h4>Why this is grounded</h4>
+            <span className="details-meta">{pitch.citations_used.length} source{pitch.citations_used.length === 1 ? "" : "s"}</span>
+          </summary>
+          <div className="grounding-body">
+            {pitch.evidence_used.length > 0 ? (
+              <div className="card-block">
+                <h4>Evidence used</h4>
+                <ul className="skill-list compact">
+                  {pitch.evidence_used.map((item) => (
+                    <li key={item.skill}>
+                      <StatusPill status={item.status} />
+                      <div>
+                        <div className="skill-name">{item.skill}</div>
+                        <div className="skill-note">{item.note}</div>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+
+            {pitch.citations_used.length > 0 ? (
+              <div className="card-block">
+                <h4>Sources ({pitch.citations_used.length})</h4>
+                <ol className="citation-list">
+                  {pitch.citations_used.map((citation) => (
+                    <li key={citation.id}>
+                      <a href={citation.url} target="_blank" rel="noreferrer">{citation.title ?? citation.url}</a>
+                      <blockquote>“{citation.quote}”</blockquote>
+                      <div className="muted small">{citation.url} · fetched {formatWhen(citation.fetched_at)}</div>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            ) : null}
+
+            {pitch.caveats.length > 0 ? (
+              <div className="card-block">
+                <h4>Before you send</h4>
+                <ul className="plain-list">{pitch.caveats.map((caveat, index) => <li key={index}>{caveat}</li>)}</ul>
+              </div>
+            ) : null}
+          </div>
+        </details>
+      ) : null}
+
+      {recipientDrafts.length > 0 ? (
+        <details className="card-block details">
+          <summary>
+            <h4>Personalised versions for {recipientDrafts.length} {recipientDrafts.length === 1 ? "person" : "people"}</h4>
+          </summary>
+          <div className="grounding-body">
+            <ul className="recipient-list">
+              {recipientDrafts.map((draft, index) => (
+                <li key={index}>
+                  <div className="recipient-head">
+                    <div>
+                      <b>{draft.recipient.name ?? "Unnamed contact"}</b>
+                      {draft.recipient.role ? <span className="muted"> — {draft.recipient.role}</span> : null}
+                      <div className="muted small">
+                        {draft.recipient.email ?? (draft.recipient.linkedin_url ? <a href={draft.recipient.linkedin_url} target="_blank" rel="noreferrer">profile</a> : "No public email found")}
+                      </div>
+                    </div>
+                    <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void copyRecipientDraft(draft.subject, draft.body)}>Copy draft</button>
+                  </div>
+                  <div className="muted small">{draft.recipient.caveat}</div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </details>
+      ) : null}
     </section>
   );
 }

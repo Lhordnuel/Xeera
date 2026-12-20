@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Citation, CompanyResearchReport, OutreachContact } from "../src/shared/domain";
+import type { Citation, CompanyResearchReport, OutreachContact, TalentVerificationReport } from "../src/shared/domain";
 import { emptyIntake } from "../src/server/talent/intake";
 import { buildPitchDraft, renderPitchExport } from "../src/server/talent/pitch";
 
@@ -110,12 +110,21 @@ describe("pitch recipient drafts", () => {
     expect(pitch.recipient_drafts![0].subject).toBe(pitch.subject);
     // The main draft stays addressed to the hiring team; recipient versions only change the greeting.
     expect(pitch.body.startsWith("Hi BrightSmile Software hiring team,")).toBe(true);
+    // The email body is a real email (problem → approach → honest evidence → next step):
+    // sources, caveats and the "not sent" status live on the draft, never pasted into the email.
+    expect(pitch.problem).toBeTruthy();
+    expect(pitch.approach).toBeTruthy();
+    expect(pitch.body).toContain("I'm Maya Chen. I've been looking closely at the Senior Account Executive role at BrightSmile Software");
+    expect(pitch.body).toContain("B2B Sales");
+    expect(pitch.body).not.toMatch(/https?:\/\//);
+    expect(pitch.body).not.toMatch(/Sources behind|Draft ready|not sent by Xeera|Recipient suggestions|Before sending/i);
+    expect(pitch.body).not.toContain("Experience with B2B Sales and CRM is essential.");
+    expect(pitch.citations_used.some((item) => item.url === "https://brightsmile.example.test/careers")).toBe(true);
+    expect(pitch.delivery_note).toMatch(/not sent by Xeera/i);
     for (const draft of pitch.recipient_drafts!) {
-      expect(draft.body).toContain("I'm Maya Chen, and I'd like to apply for the Senior Account Executive role at BrightSmile Software.");
-      expect(draft.body).toContain("Sources behind these notes:");
-      expect(draft.body).toContain("https://brightsmile.example.test/careers");
-      expect(draft.body).toContain("not sent by Xeera");
-      expect(draft.body).toContain("Recipient suggestions are public profiles, not consent");
+      expect(draft.body).toContain("I'm Maya Chen. I've been looking closely at the Senior Account Executive role at BrightSmile Software");
+      expect(draft.body).not.toMatch(/https?:\/\//);
+      expect(draft.body).not.toContain("not sent by Xeera");
     }
     expect(pitch.caveats.join(" ")).toMatch(/Recipient suggestions are public profiles, not consent/);
     expect(pitch.sent_by_xeera).toBe(false);
@@ -154,5 +163,79 @@ describe("pitch recipient drafts", () => {
     });
     expect(unnamed.recipient_drafts).toHaveLength(1);
     expect(unnamed.recipient_drafts![0].body.startsWith("Hi BrightSmile Software hiring team,")).toBe(true);
+  });
+
+  it("attaches the public Vaultio Verified profile to the email and draft", () => {
+    const talentReport: TalentVerificationReport = {
+      id: "report-1",
+      organization_id: "org-1",
+      generated_at: "2026-12-19T00:00:00.000Z",
+      talent: {
+        id: "talent-1",
+        full_name: "Maya Chen",
+        profession: "Account Executive",
+        bio: null,
+        years_of_experience: 6,
+        country: "United Kingdom",
+        github_url: null,
+        linkedin_url: null,
+        website: null,
+        is_verified: true,
+        verified_profile_public: true,
+        verified_profile_url: "https://vaultio.tech/v/maya-chen",
+        verified_profile_slug: "maya-chen",
+        share_with_recruiters: true,
+        target_roles: ["Senior Account Executive"],
+        profile_skills: ["B2B Sales", "CRM"],
+      },
+      verified_skills: [
+        { skill: "B2B Sales", status: "proven", summary: "Vaultio Verified assessment met the bar for B2B Sales.", source: "Vaultio Verified skill assessment", assessed_at: "2026-12-05T12:00:00.000Z" },
+        { skill: "CRM", status: "partial", summary: "Portfolio project shows some CRM work.", source: "Vaultio evidence", assessed_at: null },
+      ],
+      assessment_checks: [
+        { id: "check-1", skill_names: ["B2B Sales"], role_title: "Senior Sales Closer", status: "completed", overall_score: 88, grade: "A", completed_at: "2026-12-05T12:00:00.000Z", expires_at: "2027-12-05T12:00:00.000Z", expired: false, summary: "Score 88 · grade A." },
+      ],
+      online_presence: null,
+      strengths: [],
+      gaps: [],
+      verification_steps: [],
+      notices: [],
+      sources_consulted: [],
+      evidence_schema: "vaultio.talent_evidence.v1",
+    };
+    const pitch = buildPitchDraft({
+      organizationId: "org-1",
+      userId: "user-1",
+      research: makeResearch([]),
+      talentReport,
+      intake: emptyIntake(),
+      talentName: "Maya Chen",
+    });
+    expect(pitch.attachment).toMatchObject({
+      kind: "vaultio_verified_profile",
+      label: "Vaultio Verified profile",
+      url: "https://vaultio.tech/v/maya-chen",
+      name: "Maya Chen",
+      headline: "Account Executive",
+      verified_skills: [{ skill: "B2B Sales", score: 88, grade: "A" }],
+      partial_skills: ["CRM"],
+      note: null,
+    });
+    // Footer sits after the signature; the rest of the email stays free of URLs.
+    expect(pitch.body).toMatch(/Best,\nMaya Chen\n\nVaultio Verified profile: https:\/\/vaultio\.tech\/v\/maya-chen\nVerified on Vaultio: B2B Sales — 88\/100, grade A\nIn progress: CRM$/);
+    expect(pitch.body.replace(/\n\nVaultio Verified profile:[\s\S]*$/, "")).not.toMatch(/https?:\/\//);
+
+    // No public/shareable profile → no link in the email, and a caveat explains why.
+    const privatePitch = buildPitchDraft({
+      organizationId: "org-1",
+      userId: "user-1",
+      research: makeResearch([]),
+      talentReport: { ...talentReport, talent: { ...talentReport.talent, verified_profile_url: null, verified_profile_public: false, share_with_recruiters: false } },
+      intake: emptyIntake(),
+      talentName: "Maya Chen",
+    });
+    expect(privatePitch.attachment?.url).toBeNull();
+    expect(privatePitch.body).not.toMatch(/https?:\/\//);
+    expect(privatePitch.caveats.join(" ")).toMatch(/No public Vaultio Verified profile link is attached yet/i);
   });
 });

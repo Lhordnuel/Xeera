@@ -73,6 +73,11 @@ const BOARD_RESULTS: Record<string, Array<{ title: string; url: string; content:
   "site:greenhouse.io": [
     { title: "Senior Account Executive at Acme Dental", url: "https://boards.greenhouse.io/acmedental/jobs/4001", content: "Senior Account Executive. Remote. B2B Sales and CRM.", score: 0.8 },
     { title: "Account Executive at Brite Labs", url: "https://boards.greenhouse.io/britelabs/jobs/4002", content: "Account Executive. Remote. CRM.", score: 0.75 },
+    // Junk Firecrawl returns for job-board queries: a careers index and a closed role.
+    { title: "Open roles — Waymo careers", url: "https://boards.greenhouse.io/waymo", content: "## Open Roles ### City - San Francisco", score: 0.7 },
+    { title: "Job Application for Staff Software Engineer, Solo — Gusto", url: "https://boards.greenhouse.io/gusto/jobs/9001", content: "The job you are looking for is no longer open. [[Gusto, Inc. Logo]](https://cdn.example/logo.png)", score: 0.7 },
+    // A real live Greenhouse listing with messy markdown: kept, cleaned.
+    { title: "Job Application for Senior Account Executive — Gusto", url: "https://boards.greenhouse.io/gusto/jobs/9002", content: "## Job Application for Senior Account Executive [Apply for this job](https://boards.greenhouse.io/gusto/jobs/9002) ### About Us Gusto is hiring a Senior Account Executive to own the full sales cycle for clinic software. B2B Sales and CRM.", score: 0.72 },
   ],
   "site:lever.co": [
     { title: "Senior Account Executive at Coppice Care", url: "https://jobs.lever.co/coppicecare/5001", content: "Senior Account Executive. Remote. B2B Sales.", score: 0.8 },
@@ -385,8 +390,12 @@ describe("cited company research with a configured web provider", () => {
     expect(pitch.sent_by_xeera).toBe(false);
     expect(pitch.delivery).toBe("draft_ready_not_sent");
     expect(pitch.citations_used.some((citation: any) => /\/about$/.test(citation.url) && citation.quote && citation.fetched_at)).toBe(true);
-    expect(pitch.body).toContain(webCitations[0].url);
-    expect(pitch.body).toMatch(/not sent by Xeera/i);
+    expect(pitch.citations_used.some((citation: any) => citation.url === webCitations[0].url)).toBe(true);
+    // The only URL in the email is the attached Vaultio Verified profile link.
+    expect(pitch.body.replace(/\n\nVaultio Verified profile:[\s\S]*$/, "")).not.toMatch(/https?:\/\//);
+    expect(pitch.body).toContain("Vaultio Verified profile: https://vaultio.tech/v/maya-chen");
+    expect(pitch.body).not.toMatch(/not sent by Xeera/i);
+    expect(pitch.delivery_note).toMatch(/not sent by Xeera/i);
     const approved = await env.json(`/api/talent/pitches/${pitch.id}/approve`, { method: "POST", cookie: maya });
     expect(approved.body.data.status).toBe("approved");
     const exported = await env.json(`/api/talent/pitches/${pitch.id}/export?format=json`, { cookie: maya });
@@ -468,11 +477,20 @@ describe("cited company research with a configured web provider", () => {
 
     expect(run.scope).toBe("web");
     expect(run.web_status).toBe("ok");
-    expect(run.web_count).toBe(9); // 10 results minus the non-board example.com URL
+    // 13 board results: minus the non-board example.com URL, minus the careers
+    // index and the closed Gusto role → 10 live single-vacancy leads.
+    expect(run.web_count).toBe(10);
     expect(run.web_message).toMatch(/Checked 6 job boards via tavily/i);
     expect(run.web_message).toMatch(/Wellfound/i);
+    expect(run.web_message).toMatch(/Filtered out 2 page\(s\) that were careers indexes or closed roles/i);
     expect(run.jobs).toHaveLength(3); // across the net surfaces the top 3 fits
-    expect(run.notes.join(" ")).toMatch(/Shortlisted the top 3 of 9 candidate listing\(s\)/);
+    expect(run.notes.join(" ")).toMatch(/Shortlisted the top 3 of 10 candidate listing\(s\)/);
+    expect(run.jobs.some((job: any) => /^Open roles/i.test(job.title))).toBe(false);
+    expect(run.jobs.some((job: any) => /no longer open/i.test(job.snippet ?? ""))).toBe(false);
+    for (const job of run.jobs) {
+      expect(String(job.title)).not.toMatch(/^Job Application for/i);
+      expect(String(job.snippet ?? "")).not.toMatch(/##|\[.*\]\(|https?:\/\//);
+    }
     expect(run.jobs.every((job: any) => typeof job.fit_score === "number")).toBe(true);
     expect(run.jobs.map((job: any) => job.fit_score)).toEqual([...run.jobs.map((job: any) => job.fit_score)].sort((a, b) => b - a));
 
@@ -499,7 +517,7 @@ describe("cited company research with a configured web provider", () => {
     const jobsMessage = jobsResponse.body.data.messages.at(-1).content;
     expect(jobsMessage).toMatch(/\*\*top 3\*\* fits/i);
     expect(jobsMessage).toMatch(/all job boards and the wider web/i);
-    expect(jobsMessage).toMatch(/Job boards & web \(unverified leads\): 9/);
+    expect(jobsMessage).toMatch(/Job boards & web \(unverified leads\): 10/);
   });
 
   it("separates quoted review and social evidence and balances fetches across categories", async () => {

@@ -568,6 +568,18 @@ const FOCUS_SWAP_RE = /\b(?:swap|replace|change|switch)\b[^.!?]{0,40}\b(?:focus\
 const FOCUS_SOLUTION_RE = /\b(?:solution|approach|outreach\s+angle|game\s+plan|how\s+(?:do|should)\s+i\s+(?:pitch|approach|reach|win))\b[^.!?]{0,40}\b(?:focus|compan(?:y|ies)|#\s*[1-3]|(?:number|no\.?)\s*[1-3]|for\s+[1-3])\b|\bfocus\s*#?\s*[1-3]\b[^.!?]{0,30}\b(?:solution|approach|plan)\b|\bsolution\s+for\s+focus\s*#?\s*[1-3]\b/i;
 const FOCUS_SHOW_RE = /\b(?:weekly\s+focus|focus\s+compan(?:y|ies)|my\s+focus|this\s+week'?s?\s+focus|this\s+week'?s?\s+(?:3|three|companies|plan|picks?)|plan\s+my\s+week|focus\s+for\s+(?:the|this)\s+week|who\s+are\s+my\s+(?:3|three)|(?:3|three)\s+compan(?:y|ies)\s+for\s+(?:this|the)\s+week|show\s+(?:me\s+)?(?:my\s+)?focus|open\s+focus|propose\s+(?:this\s+week'?s?\s+)?(?:3|three|focus))\b/i;
 
+/** Plain one-line preview for the conversation list (no markdown noise). */
+function previewText(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const clean = value
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/^\s*(?:[#>]+|[-*•])\s*/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return clean || null;
+}
+
 function parseFocusPosition(content: string): number | null {
   const match = /\b(?:focus\s*(?:compan(?:y|ies))?\s*#?\s*|#\s*|compan(?:y|ies)\s*#?\s*|slot\s*#?\s*|number\s*|no\.?\s*)([1-3])\b/i.exec(content);
   if (match) return Number(match[1]);
@@ -1954,7 +1966,11 @@ export class ChatService {
           return;
         }
         const pitch = await this.talent.requestPitchChanges(organizationId, userId, latest.id, changes[1]);
-        await this.assistant(conversation.id, this.pitchIntro(pitch), [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(pitch)] });
+        const revised = pitch.body !== latest.body || pitch.subject !== latest.subject;
+        const intro = revised
+          ? "Reworked — here's the updated draft with your direction. **Not sent by Xeera** — approve it when it reads right, or reply “changes: …” again."
+          : this.pitchIntro(pitch);
+        await this.assistant(conversation.id, intro, revised ? [] : [{ label: "Open pitch", kind: "open_pitch" }], { cards: [this.pitchCard(pitch)] });
         return;
       }
 
@@ -2045,9 +2061,8 @@ export class ChatService {
       if (action === "open_research") {
         const latest = await this.talent.latestResearch(organizationId);
         if (latest) {
-          await this.assistant(conversation.id, `Here's your latest company research for **${latest.job.title}**${latest.job.company ? ` at ${latest.job.company}` : ""}.`, [
-            { label: "Draft pitch", kind: "draft_pitch" },
-          ], { cards: [this.researchCard(latest)] });
+          // The research card carries its own "Draft my pitch" button.
+          await this.assistant(conversation.id, `Here's your latest company research for **${latest.job.title}**${latest.job.company ? ` at ${latest.job.company}` : ""}.`, [], { cards: [this.researchCard(latest)] });
           return;
         }
       }
@@ -2353,39 +2368,19 @@ export class ChatService {
   }
 
   private async postResearch(conversationId: string, research: CompanyResearchReport): Promise<void> {
-    const webLine = research.web_research_status === "completed"
-      ? `Web research: completed via ${research.search_provider} — ${research.citations.filter((c) => c.source_kind === "web_page").length} quoted passage(s) from fetched public pages.`
-      : research.web_research_status === "not_configured"
-        ? "Web research provider is not configured, so company claims are limited to the job listing."
-        : `Web research: ${research.web_research_status}.`;
-    const reviewSection = research.sections.find((section) => /customer|employee|review/i.test(section.heading));
-    const socialSection = research.sections.find((section) => /social|publicly|community/i.test(section.heading));
     const decisionMakers = research.enrichment?.decision_makers ?? [];
+    const webLine = research.web_research_status === "completed"
+      ? `${research.citations.filter((citation) => citation.source_kind === "web_page").length} quoted passage(s) from fetched public pages, all cited.`
+      : research.web_research_status === "not_configured"
+        ? "Web research isn't configured, so this is limited to the job listing."
+        : "Web research was only partial — any gaps are flagged in the sources.";
     const text = [
-      `Company research is ready for **${research.job.title}**${research.job.company ? ` at ${research.job.company}` : ""}.`,
-      webLine,
-      `${research.citations.length} citation(s) across ${research.sections.length} section(s). Every company claim is a verbatim quote with URL and fetch time; unknowns are listed honestly.`,
-      reviewSection
-        ? `**Ratings & reviews:** ${reviewSection.claims.length} quoted passage(s) from fetched review pages — only what the pages actually say.`
-        : "**Ratings & reviews:** no fetched review page was available, so I'm not making up a rating.",
-      socialSection
-        ? `**Social & community:** ${socialSection.claims.length} quoted public post(s) from fetched pages.`
-        : "**Social & community:** no fetched public post was available, so there's no social sentiment claim.",
-      ...(research.enrichment
-        ? [research.enrichment.providers_used.length || research.enrichment.contacts.length
-            ? `Outreach enrichment via ${research.enrichment.providers_used.join(", ") || "configured providers"}: ${research.enrichment.contacts.length} suggested contact(s) and ${research.enrichment.company ? "a company profile" : "no company profile"}. Suggested contacts are public professional data, not consent — nothing is sent automatically.`
-            : "Enrichment providers were configured but returned no company profile or contacts."]
-        : []),
-      decisionMakers.length
-        ? `**People to pitch (${decisionMakers.length}):** ${decisionMakers.map((person) => `${person.name ?? "Unnamed"}${person.role ? ` — ${person.role}` : ""}`).join("; ")}.`
-        : null,
-      `**Solution angle:** ${research.solution_angle.summary}`,
-      "Next: I can draft your pitch using only your Vaultio-labelled evidence and these citations.",
-    ].filter(Boolean).join("\n\n");
-    await this.assistant(conversationId, text, [
-      { label: "Draft pitch", kind: "draft_pitch" },
-      { label: "Open research", kind: "open_research" },
-    ], { cards: [this.researchCard(research)] });
+      `I researched **${research.job.title}**${research.job.company ? ` at ${research.job.company}` : ""}.`,
+      `The card below pulls out what the role needs and how your verified evidence lines up. ${webLine}${decisionMakers.length ? ` I also found ${decisionMakers.length} suggested ${decisionMakers.length === 1 ? "person" : "people"} to pitch.` : ""}`,
+    ].join("\n\n");
+    // The research card carries its own "Draft my pitch" button and sources,
+    // so no duplicate action chips are stacked underneath it.
+    await this.assistant(conversationId, text, [], { cards: [this.researchCard(research)] });
   }
 
   private async talentResearchOpportunity(
@@ -2553,10 +2548,9 @@ export class ChatService {
       ...(options.timezone_offset_minutes !== undefined ? { timezone_offset_minutes: options.timezone_offset_minutes } : {}),
     });
     const warning = pitch.focus_warning ? `${pitch.focus_warning}\n\n` : "";
-    await this.assistant(conversationId, `${warning}${this.pitchIntro(pitch)}`, [
-      { label: "Open pitch", kind: "open_pitch" },
-      { label: "Show this week's focus", kind: "open_focus", prompt: "Show this week's focus" },
-    ], {
+    // The pitch card carries every action (approve, edit, rework, copy/export),
+    // so no duplicate chips are stacked underneath it.
+    await this.assistant(conversationId, `${warning}${this.pitchIntro(pitch)}`, [], {
       cards: [this.pitchCard(pitch)],
     });
   }
@@ -2571,7 +2565,7 @@ export class ChatService {
     if (pitch.status === "changes_requested") {
       return `I've noted your requested changes: “${pitch.feedback ?? ""}”. The draft below is still **not sent by Xeera**. Approve it when it looks right, or reply “changes: …” with more edits.`;
     }
-    return `Your pitch draft is ready — **draft ready, not sent by Xeera**. It uses only your Vaultio-labelled evidence and the cited research.${recipientNote} Review it, then approve it in the card (or reply “approve”), or reply “changes: …” with edits. Nothing leaves Xeera without your approval — and even then, Xeera never sends it.`;
+    return `Your pitch draft is ready — **draft ready, not sent by Xeera**. It's built only from your Vaultio-labelled evidence and the cited research.${recipientNote} Review it below, then approve it to copy or export — or reply “changes: …” and I'll rework it.`;
   }
 
   private async respondTalentFailure(organizationId: string, conversationId: string, error: unknown): Promise<void> {
@@ -2690,7 +2684,7 @@ export class ChatService {
       title: row.title,
       created_at: row.created_at,
       updated_at: row.updated_at,
-      last_message: row.last_message ?? null,
+      last_message: previewText(row.last_message),
     };
   }
 }

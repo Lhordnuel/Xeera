@@ -820,6 +820,10 @@ export interface TalentVerificationReport {
     website: string | null;
     is_verified: boolean;
     verified_profile_public: boolean | null;
+    /** Public Vaultio Verified profile link (only when public and shared with recruiters). */
+    verified_profile_url?: string | null;
+    verified_profile_slug?: string | null;
+    share_with_recruiters?: boolean | null;
     target_roles: string[];
     profile_skills: string[];
   };
@@ -1041,6 +1045,19 @@ export interface CompanyResearchReport {
   model: { provider: string; model: string; used_for: string };
 }
 
+export interface PitchAttachment {
+  kind: "vaultio_verified_profile";
+  label: string;
+  /** Public share link (https://vaultio.tech/v/<slug>); null until the candidate publishes it. */
+  url: string | null;
+  name: string | null;
+  headline: string | null;
+  /** Proven skills, with assessment score/grade when Vaultio provides one. */
+  verified_skills: Array<{ skill: string; score: number | null; grade: string | null; note: string }>;
+  partial_skills: string[];
+  note: string | null;
+}
+
 export interface PitchDraft {
   id: string;
   organization_id: string;
@@ -1060,7 +1077,18 @@ export interface PitchDraft {
     source: string | null;
   };
   subject: string;
+  /** The email body only — safe to paste into a mail app as-is. */
   body: string;
+  /** One-sentence read of the problem the pitch answers (grounded in the listing/research). */
+  problem?: string | null;
+  /** One-sentence summary of the approach the pitch proposes. */
+  approach?: string | null;
+  /** The candidate's own direction from the focus solution chat, when one exists. */
+  talent_direction?: string | null;
+  /** Which writer produced the email copy (deterministic template or a model). */
+  model?: { provider: string; model: string; used_for: string } | null;
+  /** The Vaultio Verified profile attached to the pitch (footer in the email + card attachment). */
+  attachment?: PitchAttachment | null;
   evidence_used: Array<{ skill: string; status: EvidenceStatus; note: string }>;
   citations_used: Array<{ id: string; url: string; title: string | null; quote: string; fetched_at: string }>;
   /** Public decision makers to send the pitch to, when enrichment found them. */

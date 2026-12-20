@@ -42,22 +42,88 @@ export function isPageNoise(text: string): boolean {
   return false;
 }
 
-function splitSentences(text: string): string[] {
-  return text
-    .split(/\n+|(?<=[.!?])\s+/)
-    .map((part) => part.trim())
-    .filter((part) => part.length >= 25 && part.length <= 420 && !isPageNoise(part));
+/** Buttons, headings and apply chrome that job boards glue into the listing text. */
+const LISTING_CHROME_RE =
+  /^(?:apply (?:for this job|now|today|here|now)|easy apply|save (?:this )?job|share(?: this job)?|back to (?:jobs|search|all jobs)|report (?:this )?(?:job|listing)|job details|view (?:all )?jobs|similar jobs|related jobs|show more|read more|see more|learn more|next|previous|submit|send application|autofill with resume|powered by [a-z]+|apply with [a-z]+)$/i;
+
+const SECTION_HEADING_RE =
+  /^(?:about (?:us|the role|the team|the company|the job|the position|this role|this job)|who we are|what we do|the role|your role|the opportunity|overview|responsibilities|what you(?:'|’)?ll do|what you will do|what you(?:'|’)?ll be doing|requirements|qualifications|what we(?:'|’)?re looking for|what we are looking for|who you are|what you bring|must[- ]have(?:s)?|nice to have|bonus points|benefits|perks|why join(?: us)?|how to apply|compensation|salary range|equal opportunity(?: employer)?(?: statement)?|our stack|tech stack|role description|job description|the team|our team|about you)\s*:?$/i;
+
+/** Job boards often glue section headings onto the same line ("Apply for this job About Us Every product…"). */
+const GLUED_HEADING_RE =
+  /\s+(Apply (?:for this job|now|today)|Easy Apply|About (?:Us|the role|the team|the company|the position|this role)|Who we are|What we do|The role|Your role|Responsibilities|What you(?:'|’)?ll do|What you will do|Requirements|Qualifications|What we(?:'|’)?re looking for|Who you are|What you bring|Must[- ]have|Nice to have|Bonus points|Benefits|Perks|Why join(?: us)?|How to apply|Our (?:stack|tech stack|mission)|Equal Opportunity(?: Employer)?(?: Statement)?)\b[:\s]*/gi;
+
+/** A role header line such as "Senior Engineer San Francisco, CA Engineering / Full-time / Hybrid". */
+function isListingMetaLine(line: string): boolean {
+  if (line.length > 200 || /[.!?]$/.test(line)) return false;
+  const hasEmployment = /\b(?:full[- ]time|part[- ]time|contract(?:or)?|internship|intern|hybrid|on[- ]?site|remote)\b/i.test(line);
+  const hasRoleWord = /\b(?:engineering|design|product|sales|marketing|operations|finance|data|full[- ]stack|back[- ]end|front[- ]end|software|engineer|developer|manager|analyst|science|research)\b/i.test(line);
+  return hasEmployment && hasRoleWord;
 }
 
-/** Keep only readable listing lines/sentences; drops scraped navigation soup. */
+/**
+ * Break a job listing into clean, readable units (sentences / bullet lines).
+ * Preserves line structure from fetched pages instead of flattening everything
+ * into one blob, drops apply chrome and headings, and splits glued headings.
+ */
+export function listingUnits(raw: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const lines = (raw ?? "").replace(/\r\n?/g, "\n").split("\n");
+  for (const rawLine of lines) {
+    const spaced = rawLine.replace(/[ \t\u00a0]+/g, " ").trim();
+    if (!spaced) continue;
+    const withBreaks = spaced.replace(GLUED_HEADING_RE, "\n$1\n");
+    for (const piece of withBreaks.split("\n")) {
+      const line = piece.replace(/^[\s•·▪◦‣*–—-]+/, "").replace(/\s+/g, " ").trim();
+      if (!line || line === "•") continue;
+      if (LISTING_CHROME_RE.test(line) || SECTION_HEADING_RE.test(line) || isListingMetaLine(line) || isPageNoise(line)) continue;
+      for (const sentence of line.split(/(?<=[.!?])\s+/)) {
+        const clean = sentence.replace(/^[\s•·▪◦‣*–—-]+/, "").replace(/\s+/g, " ").trim();
+        if (clean.length < 20 || clean.length > 600) continue;
+        if (LISTING_CHROME_RE.test(clean) || SECTION_HEADING_RE.test(clean) || isPageNoise(clean)) continue;
+        const key = clean.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(clean);
+      }
+    }
+  }
+  return out;
+}
+
+const REQUIREMENT_CUE_RE =
+  /\b(?:experience (?:with|in|building|designing|leading|shipping)|proficien(?:t|cy) (?:with|in)|strong (?:experience|background|knowledge|skills?|fundamentals)|expertise (?:with|in)|knowledge of|familiar(?:ity)? with|you(?:'|’)?ll (?:build|design|develop|own|lead|work|ship|create|partner)|you will (?:build|design|develop|own|lead|work|ship|create|partner)|responsib(?:le|ilities) for|must[- ]have|required|requirements|hands[- ]on experience|working with|build(?:ing)? (?:and|&) (?:ship|maintain|scale)|design(?:ing)? (?:and|&) (?:build|ship|implement)|develop(?:ing)? (?:and|&)|proven|track record|ability to|deep (?:knowledge|understanding) of)\b/i;
+
+/** Sentences that describe the company's mission/culture rather than what the role needs. */
+const ABOUT_FLUFF_RE =
+  /\b(?:our mission|we believe|founded in|headquartered|world'?s|every physical product|customers (?:trust|love|rely)|leading (?:provider|platform)|is a (?:platform|marketplace|company) (?:that|for|built)|equal opportunity|we are an equal)\b/i;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Whole-word mention check so "Git" does not match "digital". */
+export function mentionsSkill(text: string, skill: string): boolean {
+  const clean = skill.trim();
+  if (!clean) return false;
+  return new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(clean)}(?![A-Za-z0-9])`, "i").test(text);
+}
+
+function scoreRequirementUnit(unit: string, skills: string[]): number {
+  let score = 0;
+  for (const skill of skills) if (mentionsSkill(unit, skill)) score += 2;
+  if (REQUIREMENT_CUE_RE.test(unit)) score += 2;
+  if (ABOUT_FLUFF_RE.test(unit)) score -= 3;
+  const words = unit.split(/\s+/).length;
+  if (words > 55) score -= 2;
+  if (words < 6) score -= 1;
+  return score;
+}
+
+/** Keep only readable listing lines/sentences, one per line; drops scraped navigation soup. */
 function cleanListingText(raw: string): string {
-  return raw
-    .split(/\n+|(?<=[.!?])\s+/)
-    .map((part) => part.trim())
-    .filter((part) => part.length >= 20 && part.length <= 600 && !isPageNoise(part))
-    .join(" ")
-    .replace(/\s+/g, " ")
-    .trim();
+  return listingUnits(raw).join("\n").trim();
 }
 
 function clipText(value: string, max: number): string {
@@ -252,8 +318,9 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
   const sources: ResearchSource[] = [];
   const sections: ResearchSection[] = [];
 
-  const description = cleanListingText(job.description ?? "");
-  const listingText = description || cleanListingText(job.snippet ?? "");
+  const listingUnitsRaw = listingUnits(job.description ?? job.snippet ?? "");
+  const listingText = listingUnitsRaw.join("\n").slice(0, 6000);
+  const listingSentences = listingUnitsRaw.filter((unit) => unit.length >= 25 && unit.length <= 420);
 
   // --- 1. Job listing citation (Vaultio-sourced listing text)
   let listingCitation: Citation | null = null;
@@ -271,11 +338,13 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
     citations.push(listingCitation);
   }
 
-  // --- 2. Listing section
-  const listingSentences = splitSentences(listingText);
+  // --- 2. Listing section: lead with requirement-bearing lines, not "About us" copy.
+  const rankedListing = listingSentences
+    .map((unit, index) => ({ unit, index, score: scoreRequirementUnit(unit, job.required_skills) }))
+    .sort((a, b) => b.score - a.score || a.index - b.index);
   const listingClaims: ResearchClaim[] = [];
   if (listingCitation) {
-    const sentences = listingSentences.slice(0, 4);
+    const sentences = rankedListing.slice(0, 4).map((item) => item.unit);
     for (const sentence of sentences) {
       if (!listingText.includes(sentence)) continue;
       listingClaims.push({
@@ -485,18 +554,30 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
 
   const job_needs: SolutionAngle["job_needs"] = [];
   if (listingCitation) {
+    const usedQuotes = new Set<string>();
     for (const skill of job.required_skills.slice(0, 3)) {
-      if (!skill.trim() || isPageNoise(skill)) continue;
-      const sentence = listingSentences.find((part) => part.toLowerCase().includes(skill.toLowerCase()));
+      const cleanSkill = normalizeText(skill);
+      if (!cleanSkill || isPageNoise(cleanSkill)) continue;
+      // Prefer the best requirement-bearing sentence that names the skill as a
+      // whole word (so "Git" never matches "digital" or an About-us blob).
+      const matches = rankedListing.filter((item) => mentionsSkill(item.unit, cleanSkill));
+      // Don't repeat the same listing sentence under several skills; the
+      // first need keeps the quote and the rest fall back to the skill name.
+      const pick = matches.find((item) => !usedQuotes.has(item.unit)) ?? null;
+      if (pick) usedQuotes.add(pick.unit);
       job_needs.push({
-        text: clipText(skill, 80),
-        quote: clipText(sentence ?? skill, 320),
+        text: clipText(cleanSkill, 80),
+        quote: clipText(pick?.unit ?? cleanSkill, 320),
         citation_id: listingCitation.id,
       });
     }
     if (job_needs.length === 0) {
-      for (const sentence of listingSentences.slice(0, 2)) {
-        job_needs.push({ text: clipText(sentence, 140), quote: clipText(sentence, 320), citation_id: listingCitation.id });
+      for (const item of rankedListing.slice(0, 2)) {
+        job_needs.push({
+          text: clipText(item.unit, 140),
+          quote: clipText(item.unit, 320),
+          citation_id: listingCitation.id,
+        });
       }
     }
   }

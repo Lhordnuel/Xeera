@@ -52,6 +52,17 @@ type Panel =
 
 const WORKING_FALLBACKS = ["Thinking it through", "Working on it", "On it"];
 
+/** One-line plain preview for the conversation list: strip markdown syntax. */
+function plainPreview(text: string | null | undefined): string {
+  if (!text) return "";
+  return text
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/^\s*(?:[#>]+|[-*•])\s*/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /** Contextual status text while Xeera is actually doing something. */
 function workingLabelFor(text: string): string | null {
   if (/\bvaultio\s+jobs?\b|\bcheck\s+vaultio\b/i.test(text)) return "Scanning your Vaultio jobs";
@@ -842,7 +853,7 @@ export function ChatView({
           }}
         >
           <span className="chat-sidebar-item-title">{title.slice(0, 60)}</span>
-          {conversation.last_message ? <span className="chat-sidebar-item-preview">{conversation.last_message.slice(0, 80)}</span> : null}
+          {conversation.last_message ? <span className="chat-sidebar-item-preview">{plainPreview(conversation.last_message).slice(0, 80)}</span> : null}
         </button>
         <button
           type="button"

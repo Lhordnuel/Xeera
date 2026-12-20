@@ -364,23 +364,53 @@ actually exists, never from a requested flag.
    and the wider web as `web_result_unverified` leads (no Vaultio call), and
    either curates a shortlist before persisting in `job_sourcing_runs` /
    `sourced_jobs` with the chosen `scope`: across the net returns the top 3 fits,
-   Vaultio up to 5 (`all` marks legacy pre-choice runs).
+   Vaultio up to 5 (`all` marks legacy pre-choice runs). Web leads are cleaned
+   before they can reach the shortlist: Firecrawl markdown/HTML is stripped
+   (`cleanBoardSnippet`, `cleanListingTitle`, including "Job Application for…"
+   prefixes), only single-vacancy board URLs are accepted (`isBoardListingUrl`
+   rejects careers indexes like `boards.greenhouse.io/waymo` or "Open roles —
+   Waymo careers"), closed roles ("The job you are looking for is no longer
+   open") are dropped (`isClosedListing`), and fit scoring matches skills/role
+   words as whole words (so "Git" never matches "digital").
 5. **Company research** (`research.ts` + `research/provider.ts`): for web leads
-   the listing page is fetched and stored as the listing text (falling back to
-   the search snippet, labelled `search_result`). The pluggable provider
-   (Tavily / Brave / Serper) supplies candidate URLs; up to four pages are
-   fetched through the SSRF-guarded fetcher (`http(s)` only, private hosts
-   refused, redirects re-checked, size/time capped). Only verbatim sentences
-   from fetched pages or the listing become claims, each tied to a citation
-   `{ url, title, quote, fetched_at, source_kind }`. Unknowns and caveats are
-   explicit; with no provider the report says `not_configured` and makes no
-   company claims beyond the listing. The solution angle uses only the latest
-   verified report's evidence labels.
-6. **Pitch draft** (`pitch.ts`): deterministic template combining the
-   Vaultio-labelled evidence, cited job needs and research angle. The talent
-   can edit the draft (`PATCH`), request changes, or approve it. Export is
-   blocked until approval and always labelled `draft_ready_not_sent` with
-   `sent_by_xeera: false` (text / markdown / JSON / recipient-less `mailto:`).
+   the listing page is fetched and stored as the listing text with its line
+   structure kept (falling back to the search snippet, labelled `search_result`).
+   `listingUnits()` splits glued job-board headings, drops apply chrome and
+   About-us fluff, and picks requirement-bearing sentences for job needs
+   (skills are matched as whole words, so "Git" never matches "digital"). The
+   pluggable provider (Tavily / Brave / Serper) supplies candidate URLs; up to
+   four pages are fetched through the SSRF-guarded fetcher (`http(s)` only,
+   private hosts refused, redirects re-checked, size/time capped). Only verbatim
+   sentences from fetched pages or the listing become claims, each tied to a
+   citation `{ url, title, quote, fetched_at, source_kind }`. Unknowns and
+   caveats are explicit; with no provider the report says `not_configured` and
+   makes no company claims beyond the listing. The solution angle uses only the
+   latest verified report's evidence labels.
+6. **Pitch draft** (`pitch.ts` + `model/pitch.ts`): `buildPitchDraft` builds a
+   grounded deterministic draft (problem → first move → honestly labelled
+   evidence → next step). With a model configured, `writePitchWithModel`
+   rewrites the email copy as a tailored pitch from the cleaned listing, cited
+   research and Vaultio-labelled evidence, written at senior/staff-operator
+   level: a sharp observation about the team's real problem, a concrete
+   solution/first-90-days point of view, honest proof, and a low-friction next
+   step that makes the reader curious about the candidate. Output is
+   schema-checked and grounding-checked (no URLs, caveats, generic openers,
+   clichés or upgrades of partial/unverified skills) before `applyPitchCopy`
+   swaps it in — otherwise the deterministic draft stays. Every pitch attaches
+   the candidate's **Vaultio Verified profile**: `report.ts` stores the public
+   share link (`${vaultioAppBaseUrl}/v/<slug>`) only when the profile is public
+   AND `share_with_recruiters` is true; the email gets a plain footer (`Vaultio
+   Verified profile: <url>` + verified/partial summary) and the draft carries a
+   structured `attachment` (name, headline, proven skills with assessment score
+   and grade, partial skills) rendered as an attachment card. Without a public
+   profile the footer is omitted and a caveat tells the candidate to publish it.
+   The email `body` is otherwise only the email; evidence used, sources, caveats
+   and recipient drafts live on the draft object and the card's folded "Why this
+   is grounded" section. Requesting changes reworks the copy with the model
+   (recorded only when no model is available). The talent can edit the draft
+   (`PATCH`) or approve it. Export is blocked until approval and always labelled
+   `draft_ready_not_sent` with `sent_by_xeera: false` (text / markdown / JSON /
+   recipient-less `mailto:`).
 7. **Ready**: approved pitch; the card offers copy/download/mailto and the
    status remains honest — Xeera has no mailbox access.
 
