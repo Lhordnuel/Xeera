@@ -36,8 +36,23 @@ const THIRD_PARTY_HOSTS = [
   "teamtailor.com", "personio.com", "jobvite.com", "icims.com", "breezy.hr", "jobscore.com",
   "twitter.com", "x.com", "facebook.com", "instagram.com", "youtube.com", "crunchbase.com", "wikipedia.org",
   "github.com", "medium.com", "reddit.com", "growjo.com", "jobright.ai", "rocketreach.co", "zoominfo.com",
-  "apollo.io", "signalhire.com", "lusha.com",
+  "apollo.io", "signalhire.com", "lusha.com", "workatastartup.com", "amazonaws.com", "cloudfront.net",
 ];
+
+const MULTI_PART_SUFFIXES = new Set([
+  "co.uk", "org.uk", "ac.uk", "com.au", "net.au", "org.au", "co.nz", "co.jp", "com.br", "com.mx",
+  "com.ar", "com.ng", "co.za", "co.in", "com.sg", "com.hk", "com.tr", "co.kr", "com.cn", "com.tw",
+  "co.id", "com.ph", "com.my", "co.th", "com.vn", "com.pk", "com.eg", "co.ke", "com.gh",
+]);
+
+/** Registrable root domain: careers.tailor.tech → tailor.tech; brightsmile.co.uk stays intact. */
+function rootDomain(host: string): string {
+  const labels = host.toLowerCase().replace(/^www\./, "").split(".").filter(Boolean);
+  if (labels.length <= 2) return labels.join(".");
+  const lastTwo = labels.slice(-2).join(".");
+  if (MULTI_PART_SUFFIXES.has(lastTwo) && labels.length >= 3) return labels.slice(-3).join(".");
+  return lastTwo;
+}
 
 function hostOf(url: string | null | undefined): string | null {
   if (!url) return null;
@@ -77,30 +92,37 @@ function compactRecord(value: unknown): Record<string, any> {
 /** Best-effort company domain from the job URL, cited pages or links in the listing text. */
 export function deriveCompanyDomain(input: { company: string | null; jobUrl: string | null; citations: Citation[]; jobDescription?: string | null }): string | null {
   const hosts: string[] = [];
-  const push = (url: string | null | undefined) => {
+  const textHosts: string[] = [];
+  const push = (target: string[], url: string | null | undefined) => {
     const host = hostOf(url);
-    if (host && !isThirdPartyHost(host) && !hosts.includes(host)) hosts.push(host);
+    if (!host || isThirdPartyHost(host)) return;
+    const root = rootDomain(host);
+    if (root && !target.includes(root)) target.push(root);
   };
-  push(input.jobUrl);
-  for (const citation of input.citations) push(citation.url);
+  push(hosts, input.jobUrl);
+  for (const citation of input.citations) push(hosts, citation.url);
   if (input.jobDescription) {
     // Fetched ATS pages often link to the company's own site in their markdown
-    // (e.g. [![Logo](...)](https://www.tailor.tech/)); use that to identify the domain.
+    // (e.g. [![Logo](...)](https://careers.tailor.tech/)); use that to identify the domain.
     for (const match of String(input.jobDescription).matchAll(/https?:\/\/[^\s)"'<>\]]+/gi)) {
-      push(match[0].replace(/[.,;:]+$/, ""));
+      push(textHosts, match[0].replace(/[.,;:]+$/, ""));
     }
   }
-  if (!hosts.length) return null;
   const companySlug = input.company ? slugOf(input.company) : "";
   if (companySlug.length >= 3) {
     const prefix = companySlug.slice(0, Math.min(6, companySlug.length));
-    const match = hosts.find((host) => {
-      const label = slugOf(host.split(".")[0]);
-      return label.length >= 3 && (label.includes(prefix) || companySlug.includes(label.slice(0, Math.min(6, label.length))));
-    });
+    const matches = (host: string) => {
+      const root = host.split(".")[0] ?? "";
+      const labels = host.split(".").map(slugOf).filter((label) => label.length >= 3);
+      return (root.length >= 3 && (root.includes(prefix) || companySlug.includes(root.slice(0, Math.min(6, root.length)))))
+        || labels.some((label) => label.includes(prefix) || companySlug.includes(label.slice(0, Math.min(6, label.length))));
+    };
+    const match = hosts.find(matches) ?? textHosts.find(matches);
     if (match) return match;
   }
-  return hosts[0];
+  // Text links are only trusted when they match the company name; otherwise
+  // stick to the job URL/citations so a random CDN or tech link is never used.
+  return hosts[0] ?? null;
 }
 
 export function configuredEnrichmentProviders(config: EnrichmentConfig): string[] {

@@ -125,10 +125,17 @@ describe("enrichment configuration", () => {
     })).toBeNull();
     expect(deriveCompanyDomain({
       company: "Tailor",
-      jobUrl: "https://jobs.ashbyhq.com/tailor/08796053",
+      jobUrl: "https://www.workatastartup.com/jobs/99383",
       citations: [{ id: "c1", url: "https://growjo.com/company/Tailor", title: "Tailor", quote: "q", fetched_at: "2026-12-17T00:00:00.000Z", source_kind: "web_page" }],
-      jobDescription: "[![Tailor](https://cdn.example/logo.png)](https://www.tailor.tech/)\nBack to Tailor's Job Listings",
+      jobDescription: "![Tailor logo](https://bookface-images.s3.amazonaws.com/logo.png)\n[Tailor](https://www.workatastartup.com/companies/tailor)\n[Careers](https://careers.tailor.tech/)\nhttp://node.js/",
     })).toBe("tailor.tech");
+    // A text link that doesn't match the company name is never used as the domain.
+    expect(deriveCompanyDomain({
+      company: "Tailor",
+      jobUrl: "https://www.linkedin.com/jobs/view/123",
+      citations: [],
+      jobDescription: "Built with https://example.com/tools and http://node.js/",
+    })).toBeNull();
   });
 });
 
