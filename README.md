@@ -107,7 +107,11 @@ snapshots, its own workflow state, approvals and audit trail locally (SQLite).
    providers (Sprout Data firmographics, Hunter and Monid.ai suggested public
    contacts, Firecrawl/Monid page-fetch fallbacks) attach a company profile,
    suggested outreach contacts, and up to three public decision-makers likely to
-   hire; pitch drafts include personalised versions for those recipients. Every
+   hire; pitch drafts include personalised versions for those recipients. Lead
+   finding falls back automatically: if Hunter fails or returns no hiring
+   contact, Monid people search runs; if that also fails or finds nobody
+   relevant, the configured web search provider is queried for public LinkedIn
+   profiles with a hiring/people role (no email, clearly caveated). Every
    key is optional and fails soft; suggested contacts are public professional
    data or provider suggestions, never consent, and nothing is sent
    automatically.

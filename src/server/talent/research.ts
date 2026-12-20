@@ -717,6 +717,7 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
       jobUrl: job.url,
       citations,
       fetchImpl: input.enrichmentFetchImpl,
+      searchProvider: provider,
     });
     if (enrichment) {
       for (const notice of enrichment.notices) notices.push(notice);

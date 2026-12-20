@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { Citation, SearchResult, SourcedJob } from "../src/shared/domain";
 import type { XeeraConfig } from "../src/server/config";
 import { detectEnrichment } from "../src/server/config";
-import { deriveCompanyDomain, enrichCompanyResearch, pageFetchFallbacks } from "../src/server/research/enrichment";
+import { deriveCompanyDomain, enrichCompanyResearch, pageFetchFallbacks, parseLeadFromSearchResult } from "../src/server/research/enrichment";
 import { createSearchProvider, fetchPage, type SearchProvider } from "../src/server/research/provider";
 import { buildCompanyResearch } from "../src/server/talent/research";
 
@@ -237,12 +237,12 @@ describe("Firecrawl + Monid search and page fetch adapters", () => {
 
 describe("company + outreach enrichment", () => {
   it("returns null when no enrichment provider is configured", async () => {
-    const result = await enrichCompanyResearch({
+    const result = (await enrichCompanyResearch({
       config: baseEnrichment(),
       company: "BrightSmile Software",
       jobUrl: "https://brightsmile.co.uk/careers/1",
       citations: [],
-    });
+    }));
     expect(result).toBeNull();
   });
 
@@ -300,12 +300,12 @@ describe("company + outreach enrichment", () => {
       sprouts: { apiKey: "sprout-key", baseUrl: origin },
       hunter: { apiKey: "hunter-key", baseUrl: `${origin}/v2` },
     });
-    const result = await enrichCompanyResearch({
+    const result = (await enrichCompanyResearch({
       config,
       company: "BrightSmile Software",
       jobUrl: "https://brightsmile.co.uk/careers/account-executive",
       citations: [],
-    })!;
+    }))!;
 
     expect(result).not.toBeNull();
     expect(result!.providers_configured).toEqual(["sprouts", "hunter"]);
@@ -366,12 +366,12 @@ describe("company + outreach enrichment", () => {
       }
       json(res, 404, {});
     });
-    const result = await enrichCompanyResearch({
+    const result = (await enrichCompanyResearch({
       config: baseEnrichment({ hunter: { apiKey: "hunter-key", baseUrl: `${origin}/v2` } }),
       company: "BrightSmile Software",
       jobUrl: "https://brightsmile.co.uk/careers/account-executive",
       citations: [],
-    });
+    }));
     expect(result!.contacts).toHaveLength(2);
     expect(result!.decision_makers).toEqual([]);
     expect(result!.notices.join(" ")).toMatch(/No public hiring decision-maker was found/i);
@@ -414,12 +414,12 @@ describe("company + outreach enrichment", () => {
     });
 
     const config = baseEnrichment({ monid: { apiKey: "monid-key", baseUrl: origin } });
-    const result = await enrichCompanyResearch({
+    const result = (await enrichCompanyResearch({
       config,
       company: "BrightSmile Software",
       jobUrl: "https://brightsmile.co.uk/careers/account-executive",
       citations: [],
-    });
+    }));
     expect(result!.providers_configured).toEqual(["monid"]);
     expect(result!.providers_used).toEqual(["monid"]);
     expect(result!.contacts).toHaveLength(1);
@@ -436,6 +436,255 @@ describe("company + outreach enrichment", () => {
     expect(runs.map((run) => run.endpoint)).toEqual(["/free/people/search-by-description", "/free/people/enrich"]);
     expect(runs.every((run) => run.provider === "sft")).toBe(true);
     expect(runs[1].input.body).toEqual({ firstName: "Sarah", lastName: "Blacklock", companyDomain: "brightsmile.co.uk" });
+  });
+
+  it("falls back from Hunter to Monid automatically when Hunter fails", async () => {
+    const runs: string[] = [];
+    const origin = await listen((req, res, body) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/v2/domain-search") {
+        json(res, 503, { errors: [{ details: "Hunter unavailable" }] });
+        return;
+      }
+      if (url.pathname === "/v1/run" && req.method === "POST") {
+        runs.push(body.endpoint);
+        if (body.endpoint === "/free/people/search-by-description") {
+          json(res, 200, {
+            status: "COMPLETED",
+            output: {
+              people: [
+                { name: "Sarah Blacklock", title: "Talent Lead", company: "BrightSmile Software", linkedinUrl: "https://www.linkedin.com/in/sarah-blacklock" },
+              ],
+            },
+          });
+          return;
+        }
+        if (body.endpoint === "/free/people/enrich") {
+          json(res, 200, { status: "COMPLETED", output: { email: "sarah@brightsmile.co.uk", verified: true, confidence: 88 } });
+          return;
+        }
+      }
+      json(res, 404, {});
+    });
+
+    const result = (await enrichCompanyResearch({
+      config: baseEnrichment({
+        hunter: { apiKey: "hunter-key", baseUrl: `${origin}/v2` },
+        monid: { apiKey: "monid-key", baseUrl: origin },
+      }),
+      company: "BrightSmile Software",
+      jobUrl: "https://brightsmile.co.uk/careers/account-executive",
+      citations: [],
+    }))!;
+
+    expect(runs).toEqual(["/free/people/search-by-description", "/free/people/enrich"]);
+    expect(result.providers_used).toEqual(["monid"]);
+    expect(result.contacts).toHaveLength(1);
+    expect(result.contacts[0]).toMatchObject({
+      name: "Sarah Blacklock",
+      role: "Talent Lead",
+      email: "sarah@brightsmile.co.uk",
+      source: "monid",
+    });
+    expect(result.decision_makers?.map((contact) => contact.name)).toEqual(["Sarah Blacklock"]);
+    expect(result.notices.join(" ")).toMatch(/Hunter enrichment failed/i);
+    expect(result.notices.join(" ")).not.toMatch(/No public hiring decision-maker/i);
+  });
+
+  it("falls back to Monid people search when Hunter only returns unrelated roles", async () => {
+    const runs: string[] = [];
+    const origin = await listen((req, res, body) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/v2/domain-search") {
+        json(res, 200, {
+          data: {
+            organization: { name: "BrightSmile Software", domain: "brightsmile.co.uk" },
+            emails: [
+              { value: "dev@brightsmile.co.uk", first_name: "Dev", last_name: "One", position: "Software Engineer", confidence: 80 },
+            ],
+          },
+        });
+        return;
+      }
+      if (url.pathname === "/v1/run" && req.method === "POST") {
+        runs.push(body.endpoint);
+        if (body.endpoint === "/free/people/search-by-description") {
+          json(res, 200, {
+            status: "COMPLETED",
+            output: {
+              people: [
+                { name: "Sarah Blacklock", title: "Talent Lead", company: "BrightSmile Software", linkedinUrl: "https://www.linkedin.com/in/sarah-blacklock" },
+              ],
+            },
+          });
+          return;
+        }
+        if (body.endpoint === "/free/people/enrich") {
+          json(res, 200, { status: "COMPLETED", output: { email: "sarah@brightsmile.co.uk", verified: true, confidence: 88 } });
+          return;
+        }
+      }
+      json(res, 404, {});
+    });
+
+    const result = (await enrichCompanyResearch({
+      config: baseEnrichment({
+        hunter: { apiKey: "hunter-key", baseUrl: `${origin}/v2` },
+        monid: { apiKey: "monid-key", baseUrl: origin },
+      }),
+      company: "BrightSmile Software",
+      jobUrl: "https://brightsmile.co.uk/careers/account-executive",
+      citations: [],
+    }))!;
+
+    expect(runs[0]).toBe("/free/people/search-by-description");
+    expect(result.providers_used).toEqual(["hunter", "monid"]);
+    // The hiring lead from the fallback ranks ahead of the unrelated Hunter contact.
+    expect(result.contacts.map((contact) => contact.name)).toEqual(["Sarah Blacklock", "Dev One"]);
+    expect(result.decision_makers?.map((contact) => contact.name)).toEqual(["Sarah Blacklock"]);
+  });
+
+  it("falls back to the configured web search provider when Hunter and Monid both fail", async () => {
+    const origin = await listen((req, res) => {
+      json(res, 500, { error: "provider down" });
+    });
+    const queries: string[] = [];
+    const searchProvider: SearchProvider = {
+      name: "web_search",
+      async search(query: string): Promise<SearchResult[]> {
+        queries.push(query);
+        return [
+          { title: "About BrightSmile", url: "https://brightsmile.co.uk/about", snippet: "Dental practice software.", score: 0.9, published_at: null },
+          { title: "Alex Other - Recruiter at Unrelated Corp | LinkedIn", url: "https://www.linkedin.com/in/alex-other", snippet: "Recruiter at Unrelated Corp", score: 0.8, published_at: null },
+          { title: "Dev One - Software Engineer at BrightSmile Software | LinkedIn", url: "https://www.linkedin.com/in/dev-one", snippet: "Software Engineer at BrightSmile Software", score: 0.8, published_at: null },
+          { title: "Sarah Blacklock - Talent Lead at BrightSmile Software | LinkedIn", url: "https://www.linkedin.com/in/sarah-blacklock", snippet: "BrightSmile Software · London", score: 0.95, published_at: null },
+        ];
+      },
+    };
+
+    const result = (await enrichCompanyResearch({
+      config: baseEnrichment({
+        hunter: { apiKey: "hunter-key", baseUrl: `${origin}/v2` },
+        monid: { apiKey: "monid-key", baseUrl: origin },
+      }),
+      company: "BrightSmile Software",
+      jobUrl: "https://brightsmile.co.uk/careers/account-executive",
+      citations: [],
+      searchProvider,
+    }))!;
+
+    expect(queries.length).toBeGreaterThan(0);
+    expect(queries[0]).toContain("BrightSmile Software");
+    expect(queries[0]).toContain("site:linkedin.com/in");
+    expect(result.providers_used).toEqual(["web_search"]);
+    expect(result.contacts).toHaveLength(1);
+    expect(result.contacts[0]).toMatchObject({
+      name: "Sarah Blacklock",
+      role: "Talent Lead at BrightSmile Software",
+      company: "BrightSmile Software",
+      email: null,
+      email_status: "not_found",
+      linkedin_url: "https://www.linkedin.com/in/sarah-blacklock",
+      source: "web_search",
+    });
+    expect(result.contacts[0].caveat).toMatch(/verify before sending/i);
+    expect(result.decision_makers?.map((contact) => contact.name)).toEqual(["Sarah Blacklock"]);
+    expect(result.notices.join(" ")).toMatch(/Hunter enrichment failed/i);
+    expect(result.notices.join(" ")).toMatch(/Monid people search failed/i);
+    expect(result.notices.join(" ")).not.toMatch(/No public hiring decision-maker/i);
+
+    // A failing web search also degrades softly.
+    const broken = (await enrichCompanyResearch({
+      config: baseEnrichment({
+        hunter: { apiKey: "hunter-key", baseUrl: `${origin}/v2` },
+      }),
+      company: "BrightSmile Software",
+      jobUrl: "https://brightsmile.co.uk/careers/account-executive",
+      citations: [],
+      searchProvider: {
+        name: "web_search",
+        async search(): Promise<SearchResult[]> {
+          throw new Error("search quota exceeded");
+        },
+      },
+    }))!;
+    expect(broken.contacts).toEqual([]);
+    expect(broken.decision_makers).toEqual([]);
+    expect(broken.notices.join(" ")).toMatch(/Web search lead fallback failed: search quota exceeded/i);
+    expect(broken.notices.join(" ")).toMatch(/No public hiring decision-maker was found/i);
+  });
+
+  it("skips the web search fallback when Hunter already found a hiring lead", async () => {
+    const origin = await listen((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/v2/domain-search") {
+        json(res, 200, {
+          data: {
+            organization: { name: "BrightSmile Software", domain: "brightsmile.co.uk" },
+            emails: [
+              { value: "jane@brightsmile.co.uk", first_name: "Jane", last_name: "Doe", position: "Head of Talent Acquisition", confidence: 92 },
+            ],
+          },
+        });
+        return;
+      }
+      json(res, 404, {});
+    });
+    let searched = 0;
+    const result = (await enrichCompanyResearch({
+      config: baseEnrichment({ hunter: { apiKey: "hunter-key", baseUrl: `${origin}/v2` } }),
+      company: "BrightSmile Software",
+      jobUrl: "https://brightsmile.co.uk/careers/account-executive",
+      citations: [],
+      searchProvider: {
+        name: "web_search",
+        async search(): Promise<SearchResult[]> {
+          searched += 1;
+          return [];
+        },
+      },
+    }))!;
+    expect(searched).toBe(0);
+    expect(result.providers_used).toEqual(["hunter"]);
+    expect(result.decision_makers?.map((contact) => contact.name)).toEqual(["Jane Doe"]);
+  });
+
+  it("parses only credible LinkedIn hiring leads from search results", () => {
+    const result = (title: string, url: string, snippet = ""): SearchResult => ({ title, url, snippet, score: 0.9, published_at: null });
+    expect(parseLeadFromSearchResult(
+      result("Sarah Blacklock - Talent Lead at BrightSmile Software | LinkedIn", "https://www.linkedin.com/in/sarah-blacklock"),
+      "BrightSmile Software",
+    )).toEqual({ name: "Sarah Blacklock", role: "Talent Lead at BrightSmile Software" });
+    expect(parseLeadFromSearchResult(
+      result("Jane Doe Talent Lead at BrightSmile Software", "https://uk.linkedin.com/in/jane-doe"),
+      "BrightSmile Software",
+    )).toEqual({ name: "Jane Doe", role: "Talent Lead at BrightSmile Software" });
+    expect(parseLeadFromSearchResult(
+      result("Sam Lee | LinkedIn", "https://www.linkedin.com/in/sam-lee", "Recruiter at BrightSmile Software · London"),
+      "BrightSmile Software",
+    )).toEqual({ name: "Sam Lee", role: "Recruiter at BrightSmile Software" });
+
+    // Wrong company, non-profile URL, missing role or missing company context are rejected.
+    expect(parseLeadFromSearchResult(
+      result("Sarah Blacklock - Talent Lead at Unrelated Corp | LinkedIn", "https://www.linkedin.com/in/sarah-blacklock"),
+      "BrightSmile Software",
+    )).toBeNull();
+    expect(parseLeadFromSearchResult(
+      result("Sarah Blacklock - Talent Lead at BrightSmile Software | LinkedIn", "https://brightsmile.co.uk/team"),
+      "BrightSmile Software",
+    )).toBeNull();
+    expect(parseLeadFromSearchResult(
+      result("Dev One - Software Engineer at BrightSmile Software | LinkedIn", "https://www.linkedin.com/in/dev-one"),
+      "BrightSmile Software",
+    )).toBeNull();
+    expect(parseLeadFromSearchResult(
+      result("Sarah Blacklock - Talent Lead | LinkedIn", "https://www.linkedin.com/in/sarah-blacklock"),
+      "BrightSmile Software",
+    )).toBeNull();
+    expect(parseLeadFromSearchResult(
+      result("Sign in | LinkedIn", "https://www.linkedin.com/in/sarah-blacklock"),
+      "BrightSmile Software",
+    )).toBeNull();
   });
 
   it("normalises Sprout Data firmographics and ignores unrelated search hits", async () => {
@@ -474,12 +723,12 @@ describe("company + outreach enrichment", () => {
         short_description: "Dental practice software.",
       },
     ];
-    const result = await enrichCompanyResearch({
+    const result = (await enrichCompanyResearch({
       config,
       company: "BrightSmile Software",
       jobUrl: "https://brightsmile.co.uk/careers/1",
       citations: [],
-    });
+    }));
     expect(calls.map((call) => call.path)).toEqual(["/v1/entities/companies", "/v1/search"]);
     expect(calls[0].body).toEqual({ by: "domain", ids: ["brightsmile.co.uk"] });
     expect(calls[1].body).toMatchObject({ category: "company", query: "BrightSmile Software", mode: "fast" });
@@ -528,12 +777,12 @@ describe("company + outreach enrichment", () => {
       }
       json(res, 404, {});
     });
-    const result = await enrichCompanyResearch({
+    const result = (await enrichCompanyResearch({
       config: baseEnrichment({ maxContacts: 3, hunter: { apiKey: "hunter-key", baseUrl: `${origin}/v2` } }),
       company: "BrightSmile Software",
       jobUrl: "https://brightsmile.co.uk/careers/1",
       citations: [],
-    });
+    }));
     expect(result!.contacts).toHaveLength(3);
     expect(result!.contacts[0].role).toBe("Talent Partner");
   });

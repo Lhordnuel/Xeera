@@ -3,10 +3,11 @@ import type {
   CompanyFirmographics,
   OutreachContact,
   OutreachEnrichment,
+  SearchResult,
 } from "../../shared/domain";
 import type { XeeraConfig } from "../config";
 import { nowIso } from "../crypto";
-import type { PageFetchFallback } from "./provider";
+import type { PageFetchFallback, SearchProvider } from "./provider";
 
 /**
  * Optional enrichment providers used for company research + outreach drafting:
@@ -16,9 +17,13 @@ import type { PageFetchFallback } from "./provider";
  * - Monid.ai    (MONID_API_KEY)   — free-tier people search + LinkedIn/email enrichment.
  * - Firecrawl   (FIRECRAWL_API_KEY) — search + scrape fallback (see provider.ts).
  *
- * Every adapter is optional and fails soft: a provider error becomes a notice,
- * never a fabricated claim. Suggested contacts are public professional data,
- * never consent, and Xeera never contacts anyone automatically.
+ * Lead finding falls back automatically: if Hunter fails or yields no hiring
+ * contact, Monid people search runs; if that also fails or finds nobody
+ * relevant, the configured web search provider is queried for public
+ * professional profiles. Every adapter is optional and fails soft: a provider
+ * error becomes a notice, never a fabricated claim. Suggested contacts are
+ * public professional data, never consent, and Xeera never contacts anyone
+ * automatically.
  */
 
 type FetchLike = typeof fetch;
@@ -193,6 +198,92 @@ function roleRelevance(role: string | null): number {
     if (lower.includes(keyword)) score += 2;
   }
   return score;
+}
+
+/** A lead is only useful when someone plausibly owns hiring or people decisions. */
+function isHiringContact(contact: OutreachContact): boolean {
+  return roleRelevance(contact.role) > 0;
+}
+
+function hasHiringContact(contacts: OutreachContact[]): boolean {
+  return contacts.some(isHiringContact);
+}
+
+function contactKeys(contact: OutreachContact): string[] {
+  const keys: string[] = [];
+  if (contact.linkedin_url) keys.push(`li:${contact.linkedin_url.toLowerCase().replace(/\/+$/, "")}`);
+  if (contact.email) keys.push(`em:${contact.email.toLowerCase()}`);
+  if (contact.name) keys.push(`nm:${normalizeName(contact.name)}`);
+  return keys;
+}
+
+function isLinkedInProfileUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    return (host === "linkedin.com" || host.endsWith(".linkedin.com")) && /^\/in\/[^/]+/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+const LEAD_NAME_STOP_WORDS = new Set([
+  "linkedin", "log", "login", "sign", "signup", "join", "jobs", "job", "hiring", "recruiter",
+  "recruiting", "talent", "people", "search", "profiles", "profile", "view", "home", "feed",
+  "company", "companies", "posts", "about", "contact", "sales", "navigator", "premium",
+]);
+
+function cleanLeadTitle(value: string): string {
+  return String(value ?? "")
+    .replace(/\s+/g, " ")
+    .replace(/^\s*(?:sign\s*in|log\s*in|join(?:\s+now)?)\s*[|·•-]\s*/i, "")
+    .replace(/\s*[|·•-]\s*linkedin\s*$/i, "")
+    .trim();
+}
+
+function cleanLeadName(segment: string): string | null {
+  const base = segment.replace(/[,|].*$/, "").replace(/\s+/g, " ").trim();
+  if (!base) return null;
+  const words = base.split(" ");
+  if (words.length < 2 || words.length > 4) return null;
+  if (words.some((word) => !/^[A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ'’.-]*$/.test(word))) return null;
+  if (words.some((word) => LEAD_NAME_STOP_WORDS.has(word.toLowerCase().replace(/[^a-z]/g, "")))) return null;
+  if (roleRelevance(base) > 0) return null;
+  return base;
+}
+
+/**
+ * Parse a public LinkedIn profile from a search result into a suggested lead.
+ * Requires a credible company mention, a person-shaped name and a hiring/people
+ * role — otherwise returns null so unrelated profiles are never attached.
+ */
+export function parseLeadFromSearchResult(result: SearchResult, company: string | null): { name: string; role: string } | null {
+  if (!isLinkedInProfileUrl(result.url)) return null;
+  const title = cleanLeadTitle(result.title ?? "");
+  const snippet = String(result.snippet ?? "").replace(/\s+/g, " ").trim();
+  if (!title) return null;
+  const combined = `${title} ${snippet}`;
+  if (company && !companyNamesMatch(combined, company)) return null;
+
+  let segments = title.split(/\s+[-–—|·•]\s+/).map((segment) => segment.trim()).filter(Boolean);
+  if (segments.length === 1) {
+    // "Jane Doe Talent Lead at BrightSmile" (no separator): take the first two words as the name.
+    const words = segments[0].split(/\s+/);
+    if (words.length >= 4 && roleRelevance(words.slice(2).join(" ")) > 0) {
+      segments = [words.slice(0, 2).join(" "), words.slice(2).join(" ")];
+    }
+  }
+  if (segments.length < 1) return null;
+  const name = cleanLeadName(segments[0]);
+  if (!name) return null;
+
+  let role = segments.slice(1).find((segment) => roleRelevance(segment) > 0) ?? null;
+  if (!role) {
+    const snippetParts = snippet.split(/[|·•]|\s+[-–—]\s+/).map((part) => part.trim()).filter(Boolean);
+    role = snippetParts.find((part) => part.length <= 90 && roleRelevance(part) > 0) ?? null;
+  }
+  if (!role) return null;
+  return { name, role: role.slice(0, 100) };
 }
 
 // ---------------------------------------------------------------------------
@@ -391,9 +482,11 @@ async function monidEnrichment(
   if (!cfg.apiKey) return existing;
   const contacts = existing.map((contact) => ({ ...contact }));
   const limit = config.maxContacts;
+  const seen = new Set(contacts.flatMap(contactKeys));
 
-  // 1) No contacts yet? Use Monid's free people search by description.
-  if (contacts.length === 0 && input.company) {
+  // 1) No hiring-relevant contact yet? Fall back to Monid's free people search.
+  // Runs when Hunter failed, was not configured, or only returned unrelated roles.
+  if (!hasHiringContact(contacts) && input.company) {
     try {
       const output = await monidRun(
         config,
@@ -404,13 +497,23 @@ async function monidEnrichment(
       );
       const people = Array.isArray(output?.people) ? output.people : [];
       const companyTokens = normalizeName(input.company).split(" ").filter((token) => token.length >= 3);
+      let added = 0;
       for (const person of people) {
+        if (added >= limit) break;
         const personCompany = firstString(person?.company);
         if (personCompany && companyTokens.length && !companyTokens.some((token) => normalizeName(personCompany).includes(token))) continue;
         const linkedin = firstString(person?.linkedinUrl, person?.linkedin_url);
+        const name = firstString(person?.name);
+        const role = firstString(person?.title, person?.headline);
+        const key = linkedin
+          ? `li:${linkedin.toLowerCase().replace(/\/+$/, "")}`
+          : name
+            ? `nm:${normalizeName(name)}`
+            : null;
+        if (key && seen.has(key)) continue;
         contacts.push({
-          name: firstString(person?.name),
-          role: firstString(person?.title, person?.headline),
+          name,
+          role,
           company: personCompany ?? input.company,
           email: null,
           email_status: "not_found",
@@ -421,9 +524,11 @@ async function monidEnrichment(
           source_url: linkedin,
           caveat: "Public professional profile suggested by Monid's free people search. No email found yet — verify before sending. Xeera never contacts anyone automatically.",
         });
-        if (contacts.length >= limit) break;
+        if (key) seen.add(key);
+        if (name) seen.add(`nm:${normalizeName(name)}`);
+        added += 1;
       }
-      if (contacts.length) used.add("monid");
+      if (added > 0) used.add("monid");
     } catch (error) {
       notices.push(`Monid people search failed: ${error instanceof Error ? error.message : "request failed"}.`);
     }
@@ -487,9 +592,75 @@ async function monidEnrichment(
   return contacts.slice(0, limit);
 }
 
+// ---------------------------------------------------------------------------
+// Web search — last-resort public profile fallback for hiring leads
+// ---------------------------------------------------------------------------
+
+async function webSearchLeads(
+  input: { company: string | null },
+  searchProvider: SearchProvider,
+  existing: OutreachContact[],
+  limit: number,
+  notices: string[],
+  used: Set<string>,
+): Promise<OutreachContact[]> {
+  const company = input.company?.trim();
+  if (!company) return [];
+  const queries = [
+    `"${company}" (recruiter OR "talent acquisition" OR "hiring manager" OR "people operations") site:linkedin.com/in`,
+    `${company} hiring manager OR recruiter OR "talent acquisition" site:linkedin.com/in`,
+  ];
+  const seen = new Set(existing.flatMap(contactKeys));
+  const leads: OutreachContact[] = [];
+  let failureNoticed = false;
+  for (const query of queries) {
+    if (leads.length >= limit) break;
+    let results: SearchResult[] = [];
+    try {
+      results = await searchProvider.search(query, { maxResults: 8 });
+    } catch (error) {
+      if (!failureNoticed) {
+        notices.push(`Web search lead fallback failed: ${error instanceof Error ? error.message : "request failed"}.`);
+        failureNoticed = true;
+      }
+      continue;
+    }
+    for (const result of results) {
+      if (leads.length >= limit) break;
+      const parsed = parseLeadFromSearchResult(result, company);
+      if (!parsed) continue;
+      const linkedinUrl = result.url;
+      const key = `li:${linkedinUrl.toLowerCase().replace(/\/+$/, "")}`;
+      const nameKey = `nm:${normalizeName(parsed.name)}`;
+      if (seen.has(key) || seen.has(nameKey)) continue;
+      seen.add(key);
+      seen.add(nameKey);
+      leads.push({
+        name: parsed.name,
+        role: parsed.role,
+        company,
+        email: null,
+        email_status: "not_found",
+        email_confidence: null,
+        linkedin_url: linkedinUrl,
+        phone: null,
+        source: "web_search",
+        source_url: linkedinUrl,
+        caveat: `Public professional profile suggested by ${searchProvider.name} search results for ${company}. No email found yet — verify before sending. Xeera never contacts anyone automatically.`,
+      });
+    }
+  }
+  if (leads.length) used.add(searchProvider.name);
+  return leads;
+}
+
 /**
  * Enrich company research with firmographics and suggested outreach contacts.
  * Returns null when no enrichment provider is configured.
+ *
+ * Lead finding falls back automatically: Hunter → Monid people search →
+ * configured web search provider, stopping as soon as a hiring-relevant lead
+ * is found. Provider failures become notices and never abort the chain.
  */
 export async function enrichCompanyResearch(input: {
   config: EnrichmentConfig;
@@ -497,6 +668,8 @@ export async function enrichCompanyResearch(input: {
   jobUrl: string | null;
   citations: Citation[];
   fetchImpl?: FetchLike;
+  /** Configured web search provider, used only when no hiring lead is found yet. */
+  searchProvider?: SearchProvider | null;
 }): Promise<OutreachEnrichment | null> {
   const configured = configuredEnrichmentProviders(input.config);
   if (!configured.length) return null;
@@ -526,6 +699,19 @@ export async function enrichCompanyResearch(input: {
     used,
   );
 
+  // Last-resort fallback: both contact databases failed or had no hiring lead.
+  if (!hasHiringContact(contacts) && input.searchProvider) {
+    const webLeads = await webSearchLeads(
+      { company: input.company },
+      input.searchProvider,
+      contacts,
+      input.config.maxContacts,
+      notices,
+      used,
+    );
+    contacts = [...contacts, ...webLeads];
+  }
+
   if (!firmographics && contacts.length === 0 && notices.length === 0) {
     notices.push("Enrichment providers were configured but returned no company profile or contacts.");
   }
@@ -545,7 +731,7 @@ export async function enrichCompanyResearch(input: {
   return {
     generated_at: nowIso(),
     company: firmographics,
-    contacts: contacts.slice(0, input.config.maxContacts),
+    contacts: rankedContacts.slice(0, input.config.maxContacts),
     decision_makers,
     providers_configured: configured,
     providers_used: [...used],
