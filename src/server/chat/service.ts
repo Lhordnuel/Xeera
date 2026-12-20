@@ -1609,6 +1609,18 @@ export class ChatService {
     return { type: "company_research", report };
   }
 
+  private questionsCard(report: CompanyResearchReport): MessageCard {
+    return { type: "research_questions", research: report };
+  }
+
+  /** Research card, plus the candidate's solution questions while they are open. */
+  private researchCards(report: CompanyResearchReport): MessageCard[] {
+    const cards: MessageCard[] = [this.researchCard(report)];
+    const questions = (report.candidate_questions ?? []).filter((question) => question.question?.trim());
+    if (questions.length && report.candidate_questions_skipped !== true) cards.push(this.questionsCard(report));
+    return cards;
+  }
+
   private pitchCard(pitch: PitchDraft): MessageCard {
     return { type: "pitch", pitch };
   }
@@ -2061,8 +2073,8 @@ export class ChatService {
       if (action === "open_research") {
         const latest = await this.talent.latestResearch(organizationId);
         if (latest) {
-          // The research card carries its own "Draft my pitch" button.
-          await this.assistant(conversation.id, `Here's your latest company research for **${latest.job.title}**${latest.job.company ? ` at ${latest.job.company}` : ""}.`, [], { cards: [this.researchCard(latest)] });
+          // The research card carries the next step; questions follow while open.
+          await this.assistant(conversation.id, `Here's your latest company research for **${latest.job.title}**${latest.job.company ? ` at ${latest.job.company}` : ""}.`, [], { cards: this.researchCards(latest) });
           return;
         }
       }
@@ -2154,7 +2166,7 @@ export class ChatService {
           if (!naturalMode) {
             const research = await this.talent.latestResearch(organizationId);
             stepActions = [{ label: "Draft pitch", kind: "draft_pitch" }, ...(research ? [{ label: "Open research", kind: "open_research" as const }] : [])];
-            stepCards = research ? [this.researchCard(research)] : [this.intakeCard(view)];
+            stepCards = research ? this.researchCards(research) : [this.intakeCard(view)];
             await this.assistant(
               conversation.id,
               "I've researched the company — next I can draft your pitch using only your Vaultio-labelled evidence and the cited research. You'll approve it before anything is exportable, and I never send it myself.",
@@ -2374,13 +2386,18 @@ export class ChatService {
       : research.web_research_status === "not_configured"
         ? "Web research isn't configured, so this is limited to the job listing."
         : "Web research was only partial — any gaps are flagged in the sources.";
+    const questions = (research.candidate_questions ?? []).filter((question) => question.question?.trim());
+    const painCount = research.solution_angle.customer_pain_points?.length ?? 0;
+    const questionsLine = questions.length && research.candidate_questions_skipped !== true
+      ? `Before I draft your pitch, I have ${questions.length} question${questions.length === 1 ? "" : "s"} about how you'd ${painCount ? "solve the customer pain points cited in the reviews and community posts" : "deliver what the listing asks for"}. Answer below and I'll use your words in the pitch — or skip straight to the draft.`
+      : null;
     const text = [
       `I researched **${research.job.title}**${research.job.company ? ` at ${research.job.company}` : ""}.`,
       `The card below pulls out what the role needs and how your verified evidence lines up. ${webLine}${decisionMakers.length ? ` I also found ${decisionMakers.length} suggested ${decisionMakers.length === 1 ? "person" : "people"} to pitch.` : ""}`,
+      ...(questionsLine ? [questionsLine] : []),
     ].join("\n\n");
-    // The research card carries its own "Draft my pitch" button and sources,
-    // so no duplicate action chips are stacked underneath it.
-    await this.assistant(conversationId, text, [], { cards: [this.researchCard(research)] });
+    // Cards carry their own actions, so no duplicate action chips are stacked underneath.
+    await this.assistant(conversationId, text, [], { cards: this.researchCards(research) });
   }
 
   private async talentResearchOpportunity(

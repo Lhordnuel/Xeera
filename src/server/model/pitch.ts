@@ -52,6 +52,7 @@ export const PITCH_SYSTEM_PROMPT = [
   "- Open with a greeting, then one sharp, specific observation about the role, product or company grounded only in the listing and research provided. Name the real problem or opportunity in concrete terms. Never open with \"I'm applying for…\", \"I'd like to apply…\" or \"I'm writing to apply…\".",
   "- Immediately offer a point of view: what the candidate would do first and why — a concrete solution or first-90-days move tied to the role's core need. Sound like someone who has already thought about the team's problem before asking for anything.",
   "- Back it with the candidate's strongest relevant evidence, labelled honestly. Skills under \"proven\" may be called proven or verified. Skills under \"partial\" may be mentioned only as working knowledge or in progress. Skills under \"not_verified\" must not be presented as strengths, proven or verified.",
+  "- The research may include cited customer pain points and the candidate's own answers to Xeera's questions (candidate.solution_answers). When answers exist, build the proposed solution around those answers — they are the candidate's plan, not new credentials — and tie them to the cited pain points or listing needs. Never invent experience, metrics, employers or skills from an answer; keep every fact to the candidate/evidence/research provided.",
   "- Add one detail that makes the reader curious about how the candidate thinks — a specific sequencing choice, trade-off or principle. Never invent employers, projects, metrics, degrees, years of experience or achievements; use only the candidate facts and evidence provided.",
   "- Close with one confident, low-friction next step (for example offering to walk through the approach) and a simple sign-off with the candidate's name. A Vaultio Verified profile attachment is added automatically below the email — do not mention it, Vaultio, or any link.",
   "- 110-170 words in the body, in 3-4 short paragraphs (2-4 sentences each). Calm, direct, specific. Plain text only: no markdown, no bullet lists, no headings, no URLs, no citations, no caveats, no meta-commentary about drafts or Xeera.",
@@ -223,6 +224,10 @@ export function buildPitchPayload(args: WritePitchArgs): Record<string, unknown>
       what_matters_most: intake.preferences,
       pitch_style: intake.pitch_style,
       direction_from_candidate: args.talentDirection ?? null,
+      solution_answers: (research.candidate_questions ?? [])
+        .filter((question) => question.answer?.trim())
+        .slice(0, 3)
+        .map((question) => ({ question: question.question, why: question.why, answer: question.answer!.trim() })),
     },
     role: {
       title: pitch.job.title,
@@ -232,6 +237,11 @@ export function buildPitchPayload(args: WritePitchArgs): Record<string, unknown>
     },
     research: {
       needs: research.solution_angle.job_needs.slice(0, 5).map((need) => ({ need: need.text, listing_quote: need.quote })),
+      pain_points: (research.solution_angle.customer_pain_points ?? []).slice(0, 4).map((pain) => ({
+        pain: pain.text,
+        quote: pain.quote,
+        source: pain.source,
+      })),
       findings: researchFindings(research),
     },
     evidence: {

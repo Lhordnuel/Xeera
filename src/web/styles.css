@@ -621,6 +621,27 @@ textarea.input { resize: vertical; min-height: 44px; }
 .citation-list li { line-height: 1.45; }
 .citation-list blockquote { margin: 4px 0; padding-left: 10px; border-left: 2px solid var(--border); color: var(--muted-fg); font-style: italic; }
 
+/* Research questions: the candidate's proposed approach, asked before the pitch. */
+.questions-list { display: flex; flex-direction: column; gap: 12px; }
+.question-field { display: flex; flex-direction: column; gap: 4px; }
+.question-text { font-size: 13.5px; font-weight: 600; line-height: 1.45; }
+.question-input {
+  width: 100%;
+  resize: vertical;
+  min-height: 58px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  color: var(--fg);
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.question-input:focus { outline: none; border-color: var(--blue-strong); }
+.question-actions { padding-top: 4px; }
+.error-text { color: var(--danger-text); margin: 0; }
+
 .card-heading p { margin: 2px 0 0; }
 
 /* Pitch card: the email is the hero; status, actions and grounding stay quiet. */

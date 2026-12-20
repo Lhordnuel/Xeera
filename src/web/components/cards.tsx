@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type {
   ApprovalView,
   CompanyResearchReport,
@@ -10,6 +10,7 @@ import type {
   JobSourcingRun,
   JobsCard,
   MessageAction,
+  ResearchQuestionsCard,
   SourcedJob,
   MissionProgressCard,
   MissionView,
@@ -27,7 +28,7 @@ import { formatTime, formatWhen } from "../oauth";
 
 export interface CardActions {
   busy: boolean;
-  send: (payload: { content: string; action?: string; role_id?: string; job_id?: string; job_scope?: JobScope }) => Promise<unknown>;
+  send: (payload: { content: string; action?: string; role_id?: string; job_id?: string; job_scope?: JobScope; research_report_id?: string }) => Promise<unknown>;
   connect: () => Promise<void>;
   openSettings: () => void;
   toast: (tone: "good" | "bad" | "info", message: string) => void;
@@ -354,6 +355,7 @@ export function ResearchCardView({ card, actions }: { card: { type: "company_res
       ? "Web research not configured"
       : `Web research: ${report.web_research_status.replace(/_/g, " ")}`;
   const needs = report.solution_angle.job_needs.filter((need) => need && need.text?.trim());
+  const painPoints = report.solution_angle.customer_pain_points ?? [];
   const evidence = report.solution_angle.evidence_basis;
   const strongEvidence = evidence.filter((item) => item.status === "proven" || item.status === "partial");
   const otherEvidence = evidence.filter((item) => item.status !== "proven" && item.status !== "partial");
@@ -391,6 +393,23 @@ export function ResearchCardView({ card, actions }: { card: { type: "company_res
                 </li>
               );
             })}
+          </ul>
+        </div>
+      ) : null}
+
+      {painPoints.length > 0 ? (
+        <div className="card-block">
+          <h4>Customer pain points (cited)</h4>
+          <ul className="claim-list">
+            {painPoints.slice(0, 3).map((pain) => (
+              <li key={pain.id}>
+                <span>“{pain.quote}”</span>
+                <span className="cite-refs">
+                  <span className="muted small">{pain.source === "customer_review" ? "customer review" : "community"}</span>
+                  <span className="cite-ref">[{citeNumber.get(pain.citation_id) ?? "?"}]</span>
+                </span>
+              </li>
+            ))}
           </ul>
         </div>
       ) : null}
@@ -553,7 +572,159 @@ export function ResearchCardView({ card, actions }: { card: { type: "company_res
       </details>
 
       <div className="card-foot">
-        <button type="button" className="btn btn-primary btn-sm" disabled={actions.busy} onClick={() => void actions.send({ content: "Draft my pitch", action: "draft_pitch" })}>Draft my pitch</button>
+        {report.candidate_questions?.length && report.candidate_questions_skipped !== true && !report.candidate_questions.some((question) => question.answer?.trim()) ? (
+          <span className="muted small">Answer or skip the questions below — then Xeera will draft the pitch around your approach.</span>
+        ) : (
+          <button type="button" className="btn btn-primary btn-sm" disabled={actions.busy} onClick={() => void actions.send({ content: "Draft my pitch", action: "draft_pitch", research_report_id: report.id })}>Draft my pitch</button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+/**
+ * Xeera's questions to the candidate about how they would solve the cited
+ * company problems. Answers are saved to the research report and fed into the
+ * pitch draft; the candidate can also skip straight to the pitch.
+ */
+export function ResearchQuestionsCardView({ card, actions }: { card: ResearchQuestionsCard; actions: CardActions }) {
+  const [report, setReport] = useState<CompanyResearchReport>(card.research);
+  const [answers, setAnswers] = useState<Record<string, string>>(() => {
+    const initial: Record<string, string> = {};
+    for (const question of card.research.candidate_questions ?? []) initial[question.id] = question.answer ?? "";
+    return initial;
+  });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [savedNote, setSavedNote] = useState<string | null>(null);
+  const dirtyRef = useRef(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    api.get<CompanyResearchReport>(`/api/talent/research/${card.research.id}`).then((fresh) => {
+      if (cancelled) return;
+      setReport(fresh);
+      if (!dirtyRef.current) {
+        const next: Record<string, string> = {};
+        for (const question of fresh.candidate_questions ?? []) next[question.id] = question.answer ?? "";
+        setAnswers(next);
+      }
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [card.research.id]);
+
+  const questions = (report.candidate_questions ?? []).filter((question) => question.question?.trim());
+  if (!questions.length) return null;
+  const skipped = report.candidate_questions_skipped === true;
+  const citeNumber = new Map(report.citations.map((citation, index) => [citation.id, index + 1]));
+  const answeredCount = questions.filter((question) => (answers[question.id] ?? "").trim().length > 0).length;
+  const hasUnsaved = questions.some((question) => (answers[question.id] ?? "").trim() !== (question.answer ?? "").trim());
+  const disabled = busy || actions.busy;
+  const canSave = !disabled && !skipped && hasUnsaved && answeredCount > 0;
+
+  function setAnswer(questionId: string, value: string) {
+    dirtyRef.current = true;
+    setSavedNote(null);
+    setAnswers((prev) => ({ ...prev, [questionId]: value }));
+  }
+
+  async function save() {
+    if (!canSave) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await api.post<CompanyResearchReport>(`/api/talent/research/${report.id}/answers`, { answers });
+      setReport(updated);
+      dirtyRef.current = false;
+      const next: Record<string, string> = {};
+      for (const question of updated.candidate_questions ?? []) next[question.id] = question.answer ?? "";
+      setAnswers(next);
+      setSavedNote("Saved — I'll use your answers when I draft the pitch.");
+      actions.toast("good", "Answers saved.");
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function skip() {
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await api.post<CompanyResearchReport>(`/api/talent/research/${report.id}/answers`, { skipped: true });
+      setReport(updated);
+      dirtyRef.current = false;
+      actions.toast("info", "Questions skipped — drafting your pitch from the cited research.");
+      await actions.send({ content: "Draft my pitch", action: "draft_pitch", research_report_id: updated.id });
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function draft() {
+    void actions.send({ content: "Draft my pitch", action: "draft_pitch", research_report_id: report.id });
+  }
+
+  return (
+    <section className="card questions-card">
+      <header className="card-head">
+        <span className="card-kicker">Before your pitch</span>
+        <span className="card-meta">{answeredCount}/{questions.length} answered</span>
+      </header>
+      <div className="card-heading">
+        <h3 className="card-title">How would you solve this company's problems?</h3>
+        <p className="muted small">
+          Your answers are your own proposed approach. Xeera uses them when writing the pitch — they are not treated as new verified evidence.
+        </p>
+      </div>
+
+      {skipped ? (
+        <p className="muted small">You skipped these questions — the pitch relies on the listing and cited research.</p>
+      ) : (
+        <div className="questions-list">
+          {questions.map((question) => (
+            <label key={question.id} className="question-field">
+              <span className="question-text">{question.question}</span>
+              <span className="muted small">
+                {question.why}
+                {question.citation_id && citeNumber.has(question.citation_id) ? ` · source [${citeNumber.get(question.citation_id)}]` : ""}
+              </span>
+              <textarea
+                className="question-input"
+                value={answers[question.id] ?? ""}
+                onChange={(event) => setAnswer(question.id, event.target.value)}
+                placeholder="Your approach in a sentence or two…"
+                rows={2}
+                maxLength={1200}
+                disabled={disabled}
+              />
+            </label>
+          ))}
+        </div>
+      )}
+
+      {error ? <p className="error-text small">{error}</p> : null}
+      {savedNote ? <p className="muted small">{savedNote}</p> : null}
+
+      <div className="card-foot question-actions">
+        {!skipped ? (
+          <>
+            <button type="button" className="btn btn-primary btn-sm" disabled={!canSave} onClick={() => void save()}>
+              {busy ? "Saving…" : "Save answers"}
+            </button>
+            <button type="button" className="btn btn-ghost btn-sm" disabled={disabled} onClick={() => void skip()}>
+              Skip &amp; draft my pitch
+            </button>
+          </>
+        ) : null}
+        {skipped || answeredCount > 0 ? (
+          <button type="button" className="btn btn-ghost btn-sm" disabled={disabled} onClick={draft}>
+            Draft my pitch
+          </button>
+        ) : null}
       </div>
     </section>
   );

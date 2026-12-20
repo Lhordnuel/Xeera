@@ -1,6 +1,8 @@
 import type {
+  CandidateQuestion,
   Citation,
   CompanyResearchReport,
+  CustomerPainPoint,
   ResearchClaim,
   ResearchSection,
   ResearchSource,
@@ -284,6 +286,136 @@ function budgetText(budget: unknown): string | null {
 
 export { budgetText };
 
+// ---------------------------------------------------------------------------
+// Real customer experience: cited pain points + candidate solution questions
+// ---------------------------------------------------------------------------
+
+const CUSTOMER_REVIEW_HOSTS = [
+  "trustpilot.", "g2.com", "capterra.", "yelp.", "producthunt.com", "saasworthy.", "getapp.",
+];
+const COMMUNITY_HOSTS = [
+  "reddit.com", "news.ycombinator.com", "x.com", "twitter.com", "quora.com", "linkedin.com",
+  "medium.com", "youtube.com", "threads.net", "mastodon.", "bsky.app",
+];
+const EMPLOYEE_REVIEW_HOSTS = ["glassdoor.", "indeed.", "ambitionbox.", "levels.fyi", "comparably."];
+
+/** Sentences that read like a complaint or unmet need from a real customer/community post. */
+const PAIN_CUE_RE =
+  /\b(?:wish(?:es|ed)?|frustrat\w*|annoy\w*|pain(?:ful| point)?|struggl\w*|too (?:slow|hard|expensive|complex|complicated|many|long)|hard to|difficult to|complain\w*|complaint\w*|problem\w*|issue\w*|bug(?:s|gy)?|broken|crash(?:es|ed|ing)?|missing|lack(?:s|ing)?|confus\w*|cumbersome|clunky|unreliable|outage\w*|slow(?:er|ly)?|delay\w*|tedious|manual(?:ly)?|can'?t|cannot|doesn'?t|don'?t|won'?t|not able to|no way to|needs? (?:more|better|an?|the ability|to|work)|want(?:s|ed)? (?:more|better|an?|to|a)|would (?:like|love) (?:more|better|an?|to)|improve\w*|overpriced|expensive|poor (?:support|service|experience|quality)|bad support|lost|duplicate\w*|error\w*)\b/i;
+
+const CUSTOMER_CONTEXT_RE =
+  /\b(?:customer|client|user|patient|clinic|practice|product|platform|software|app|tool|feature|integration|onboard\w*|support|billing|pricing|dashboard|workflow|report\w*|booking|schedul\w*|checkout|payment\w*)\b/i;
+
+function painSourceForUrl(url: string): CustomerPainPoint["source"] | null {
+  if (hostMatches(url, CUSTOMER_REVIEW_HOSTS)) return "customer_review";
+  if (hostMatches(url, COMMUNITY_HOSTS) || hostMatches(url, EMPLOYEE_REVIEW_HOSTS)) return "community";
+  return null;
+}
+
+/**
+ * Pull verbatim complaint/pain sentences from a fetched review or community
+ * page. Only real sentences on customer-review hosts, community posts or
+ * (with explicit customer/product context) employee-review pages qualify, and
+ * every returned quote is an exact substring of the fetched page.
+ */
+export function extractCustomerPainQuotes(
+  pageText: string,
+  context: { company: string | null; roleTitle: string; skills: string[]; url: string },
+  maxQuotes = 2,
+): Array<{ quote: string; source: CustomerPainPoint["source"] }> {
+  const source = painSourceForUrl(context.url);
+  if (!source) return [];
+  const employeeOnly = hostMatches(context.url, EMPLOYEE_REVIEW_HOSTS);
+  const contextTokens = new Set([
+    ...tokensOf(context.company ?? ""),
+    ...tokensOf(context.roleTitle),
+    ...context.skills.flatMap((skill) => tokensOf(skill)),
+  ]);
+  const sentences = pageText
+    .split(/\n+|(?<=[.!?])\s+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length >= 40 && part.length <= 360 && !isPageNoise(part) && !isBoilerplateSentence(part));
+  const scored: Array<{ quote: string; score: number; index: number }> = [];
+  sentences.forEach((sentence, index) => {
+    if (!pageText.includes(sentence)) return;
+    if (!PAIN_CUE_RE.test(sentence)) return;
+    const customerContext = CUSTOMER_CONTEXT_RE.test(sentence);
+    // Employee-review pages only count when the complaint is explicitly about customers/the product.
+    if (employeeOnly && !customerContext) return;
+    const lower = sentence.toLowerCase();
+    let score = 0;
+    if (customerContext) score += 2;
+    if ([...contextTokens].some((token) => lower.includes(token))) score += 2;
+    if (/\b(?:customer|client|user|patient)s?\b/i.test(sentence)) score += 1;
+    if (/\b(?:wish|frustrat\w*|complain\w*|struggl\w*|pain(?:ful| point)?|annoy\w*|hard to|difficult to|too (?:slow|hard|expensive|complex)|broken|crash\w*|missing|lack\w*|cumbersome|clunky|unreliable|bug(?:s|gy)?|issue\w*|problem\w*)\b/i.test(sentence)) score += 1;
+    if (score < 2) return;
+    scored.push({ quote: sentence, score, index });
+  });
+  scored.sort((a, b) => b.score - a.score || a.index - b.index);
+  return scored.slice(0, maxQuotes).map((item) => ({ quote: item.quote, source }));
+}
+
+/**
+ * Build 1–3 deterministic questions that ask the candidate how they would
+ * solve the company's cited problems (customer pain points first, then
+ * listing requirements). No company facts are invented: questions only quote
+ * citations already present in the research report.
+ */
+export function buildCandidateQuestions(input: {
+  job: { title: string; company: string | null };
+  painPoints: CustomerPainPoint[];
+  jobNeeds: SolutionAngle["job_needs"];
+}): CandidateQuestion[] {
+  const roleTitle = input.job.title.trim() || "this role";
+  const company = input.job.company?.trim() || null;
+  const companyLabel = company ? ` at ${company}` : "";
+  const questions: CandidateQuestion[] = [];
+  const seen = new Set<string>();
+  for (const pain of input.painPoints.slice(0, 2)) {
+    const quote = clipText(pain.quote, 150);
+    if (!quote) continue;
+    const key = `pain:${quote.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const origin = pain.source === "customer_review" ? "customer review" : "community post";
+    questions.push({
+      id: `pain-${questions.length + 1}`,
+      question: `A cited ${origin} says: “${quote}” As ${roleTitle}${companyLabel}, what would you do in your first 90 days to address that?`,
+      why: `Cited ${origin} pain point`,
+      basis: "customer_pain",
+      citation_id: pain.citation_id,
+      answer: null,
+    });
+  }
+  for (const need of input.jobNeeds) {
+    if (questions.length >= 3) break;
+    const label = clipText(need.text, 110);
+    if (!label) continue;
+    const key = `need:${label.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    questions.push({
+      id: `need-${questions.length + 1}`,
+      question: `The listing flags “${label}” — what's your concrete plan for delivering that as ${roleTitle}${companyLabel} in your first 90 days?`,
+      why: "Listing requirement",
+      basis: "listing_requirement",
+      citation_id: need.citation_id,
+      answer: null,
+    });
+  }
+  if (!questions.length) {
+    questions.push({
+      id: "need-1",
+      question: `What would you prioritise in your first 90 days as ${roleTitle}${companyLabel}, and why?`,
+      why: "First-90-days plan",
+      basis: "listing_requirement",
+      citation_id: null,
+      answer: null,
+    });
+  }
+  return questions.slice(0, 3);
+}
+
 export interface BuildResearchInput {
   reportId?: string;
   organizationId: string;
@@ -377,6 +509,8 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
   const sourceByUrl = new Map<string, ResearchSource>();
   const citationCategory = new Map<string, ResearchCategory>();
   const fetchedByCategory: Record<ResearchCategory, number> = { overview: 0, role: 0, reviews: 0, social: 0, news: 0 };
+  const painPoints: CustomerPainPoint[] = [];
+  const seenPainQuotes = new Set<string>();
 
   if (!provider) {
     notices.push("No web search provider is configured, so company research is limited to the job listing and no company claims are made from the web.");
@@ -447,6 +581,7 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
           },
           category === "reviews" || category === "social" ? 4 : 3,
         );
+        const pageCitationByQuote = new Map<string, string>();
         for (const quote of quotes) {
           const citationId = newId();
           citations.push({
@@ -458,6 +593,42 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
             source_kind: "web_page",
           });
           citationCategory.set(citationId, category);
+          pageCitationByQuote.set(quote.trim().toLowerCase(), citationId);
+        }
+        // Real customer experience: quote complaint/pain sentences verbatim and
+        // cite them, reusing an existing citation when the same sentence was
+        // already picked as a general review/community quote.
+        for (const pain of extractCustomerPainQuotes(page.text, {
+          company: job.company,
+          roleTitle: job.title,
+          skills: job.required_skills,
+          url: page.final_url || result.url,
+        }, 2)) {
+          if (painPoints.length >= 5) break;
+          const key = pain.quote.trim().toLowerCase();
+          if (seenPainQuotes.has(key)) continue;
+          seenPainQuotes.add(key);
+          let citationId = pageCitationByQuote.get(key) ?? null;
+          if (!citationId) {
+            citationId = newId();
+            citations.push({
+              id: citationId,
+              url: page.final_url,
+              title: page.title ?? result.title ?? null,
+              quote: pain.quote,
+              fetched_at: page.fetched_at,
+              source_kind: "web_page",
+            });
+            citationCategory.set(citationId, category);
+            pageCitationByQuote.set(key, citationId);
+          }
+          painPoints.push({
+            id: newId(),
+            text: clipText(pain.quote, 140),
+            quote: pain.quote,
+            citation_id: citationId,
+            source: pain.source,
+          });
         }
       } catch (error) {
         fetchFailures += 1;
@@ -503,6 +674,17 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
       })),
     });
   }
+  if (painPoints.length) {
+    sections.push({
+      heading: "Customer pain points — real complaints quoted from fetched reviews and community posts",
+      claims: painPoints.map((pain) => ({
+        id: newId(),
+        text: pain.quote,
+        quote: pain.quote,
+        citation_ids: [pain.citation_id],
+      })),
+    });
+  }
   if (webCitations.length) {
     if (!fetchedByCategory.reviews) {
       unknowns.push("No fetched customer or employee review page was available, so no ratings or review sentiment are asserted.");
@@ -518,6 +700,11 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
     unknowns.push("Team structure, culture, compensation and internal roadmap are not asserted beyond the quoted passages.");
   } else {
     unknowns.push("Company size, funding, culture and team structure were not verified from fetched public pages.");
+  }
+  if (painPoints.length) {
+    unknowns.push("Customer pain points are individual complaints quoted from public pages; they show what some customers or users report, not a representative survey.");
+  } else if (webCitations.length && (fetchedByCategory.reviews || fetchedByCategory.social)) {
+    unknowns.push("Fetched review/community pages contained no explicit customer complaints, so no customer pain points are asserted.");
   }
   unknowns.push("Ratings and social quotes are included only when a fetched public page states them; verify time-sensitive facts on the linked pages before relying on them.");
 
@@ -601,6 +788,9 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
   } else {
     summary = `No skills are proven in Vaultio yet, so lead with your motivation for ${companyLabel}'s ${job.title} role and ${needsClause}; take a Vaultio Verified assessment before claiming skills as verified.`;
   }
+  if (painPoints.length) {
+    summary += ` Customer feedback you can name: “${clipText(painPoints[0].quote, 150)}” — tie the problem and your first move to that cited pain point.`;
+  }
 
   const cautions: string[] = [];
   if (evidence_basis.length) {
@@ -628,9 +818,23 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
     cautions.push("No public pages were fetched, so the pitch makes no company claims beyond the job listing.");
   }
   if (!job_needs.length) cautions.push("No citable job listing text was available, so role requirements are not quoted.");
+  if (painPoints.length) {
+    cautions.push(`Customer pain points come from ${painPoints.length} cited review/community quote(s); individual complaints are signals, not a survey.`);
+  }
   cautions.push("Verify time-sensitive facts on the linked pages before sending anything.");
 
-  const solution_angle: SolutionAngle = { summary, evidence_basis, job_needs, cautions };
+  const solution_angle: SolutionAngle = {
+    summary,
+    evidence_basis,
+    job_needs,
+    customer_pain_points: painPoints,
+    cautions,
+  };
+  const candidate_questions = buildCandidateQuestions({
+    job: { title: job.title, company: job.company },
+    painPoints,
+    jobNeeds: job_needs,
+  });
 
   return {
     id: reportId,
@@ -653,6 +857,8 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
     solution_angle,
     citations,
     sources,
+    candidate_questions,
+    candidate_questions_skipped: false,
     enrichment,
     disclosure: "Company research, customer/employee ratings and public social/community posts are compiled only from the job listing and fetched pages cited here. Quotes are verbatim excerpts; claims without a citation are not made. Xeera does not invent employer facts.",
     model: {

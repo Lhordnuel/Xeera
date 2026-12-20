@@ -358,20 +358,28 @@ actually exists, never from a requested flag.
    profile/intake skills without evidence; verification steps are deep links
    into Vaultio (`/vaultio-verified`, `/profile`, `/jobs`). Missing evidence is
    never presented as inability.
-4. **Job sourcing** (`service.ts#sourceJobs`): the candidate first chooses a
-   source (`vaultio` or `web`); only the chosen branch runs. `vaultio` reads
-   Vaultio recommendations and cached external listings, `web` scans job boards
-   and the wider web as `web_result_unverified` leads (no Vaultio call), and
+4. **Job sourcing** (`service.ts#sourceJobs` + `jobBoards.ts` +
+   `searchBrief.ts`): the candidate first chooses a source (`vaultio` or `web`);
+   only the chosen branch runs. Conversational intake answers are normalized
+   into a `SearchBrief` (clean role phrase, typo-tolerant canonical city,
+   remote/hybrid/relocate, seniority/years, short skill terms). `vaultio` reads
+   Vaultio recommendations and cached external listings, `web` runs
+   board-targeted queries against public job boards (Wellfound, YC Work at a
+   Startup, Jobberman, Greenhouse, Lever, Ashby and peers; non-board/aggregator
+   hosts are rejected) as `web_result_unverified` leads (no Vaultio call), and
    either curates a shortlist before persisting in `job_sourcing_runs` /
-   `sourced_jobs` with the chosen `scope`: across the net returns the top 3 fits,
-   Vaultio up to 5 (`all` marks legacy pre-choice runs). Web leads are cleaned
-   before they can reach the shortlist: Firecrawl markdown/HTML is stripped
-   (`cleanBoardSnippet`, `cleanListingTitle`, including "Job Application for…"
-   prefixes), only single-vacancy board URLs are accepted (`isBoardListingUrl`
-   rejects careers indexes like `boards.greenhouse.io/waymo` or "Open roles —
-   Waymo careers"), closed roles ("The job you are looking for is no longer
-   open") are dropped (`isClosedListing`), and fit scoring matches skills/role
-   words as whole words (so "Git" never matches "digital").
+   `sourced_jobs` with the chosen `scope`: across the net returns the top 3
+   fits, Vaultio up to 5 (`all` marks legacy pre-choice runs). Top board
+   candidates are fetch-validated before the shortlist: the listing page must
+   load with a non-error status and a single-vacancy listing shape — closed
+   roles ("The job you are looking for is no longer open"), 404/410 pages,
+   careers indexes (`boards.greenhouse.io/waymo`), redirects to index/search
+   pages (`?error=true`) and wrong-role pages are dropped, and the fetched page
+   supplies title/company/location/description (`listing_kind: "web_page"`).
+   Web leads are cleaned before they can reach the shortlist: Firecrawl
+   markdown/HTML is stripped (`cleanBoardSnippet`, `cleanListingTitle`,
+   including "Job Application for…" prefixes), and fit scoring matches
+   skills/role words as whole words (so "Git" never matches "digital").
 5. **Company research** (`research.ts` + `research/provider.ts`): for web leads
    the listing page is fetched and stored as the listing text with its line
    structure kept (falling back to the search snippet, labelled `search_result`).
@@ -384,13 +392,30 @@ actually exists, never from a requested flag.
    sentences from fetched pages or the listing become claims, each tied to a
    citation `{ url, title, quote, fetched_at, source_kind }`. Unknowns and
    caveats are explicit; with no provider the report says `not_configured` and
-   makes no company claims beyond the listing. The solution angle uses only the
-   latest verified report's evidence labels.
+   makes no company claims beyond the listing. Customer pain points
+   (`extractCustomerPainQuotes`) are verbatim complaint sentences from fetched
+   review/community pages (Trustpilot, G2, Capterra, Reddit, HN, …), each with
+   its own citation and `source` (`customer_review` / `community`); employee
+   review hosts (Glassdoor, Indeed, AmbitionBox, …) only contribute when the
+   sentence has explicit customer/product context. They surface as a cited
+   "Customer pain points" section and `solution_angle.customer_pain_points`,
+   with cautions that individual complaints are signals, not a survey. From
+   those, `buildCandidateQuestions` deterministically builds up to three
+   `candidate_questions` (up to two on how the candidate would solve the top
+   cited pain points + one on the top listing requirement, `pain-1…`/`need-N`,
+   generic first-90-days only when nothing else exists). The report card is
+   paired with a `research_questions` card; the candidate can save answers or
+   skip (`POST /api/talent/research/:id/answers`, persisted on
+   `candidate_questions[*].answer` with `candidate_questions_skipped`). Answers
+   are the candidate's proposed approach — never new verified evidence. The
+   solution angle uses only the latest verified report's evidence labels.
 6. **Pitch draft** (`pitch.ts` + `model/pitch.ts`): `buildPitchDraft` builds a
    grounded deterministic draft (problem → first move → honestly labelled
    evidence → next step). With a model configured, `writePitchWithModel`
    rewrites the email copy as a tailored pitch from the cleaned listing, cited
-   research and Vaultio-labelled evidence, written at senior/staff-operator
+   research, customer pain points and Vaultio-labelled evidence (plus the
+   candidate's saved `solution_answers` as their own plan), written at senior/
+   staff-operator
    level: a sharp observation about the team's real problem, a concrete
    solution/first-90-days point of view, honest proof, and a low-friction next
    step that makes the reader curious about the candidate. Output is

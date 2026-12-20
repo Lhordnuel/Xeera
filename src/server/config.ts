@@ -32,6 +32,8 @@ export interface XeeraConfig {
     /** Tests may point the fetcher at a local server; never true in production defaults. */
     allowPrivateHosts: boolean;
     maxPageChars: number;
+    /** Optional fetch implementation (tests route board-host URLs to a fixture). */
+    fetchImpl?: typeof fetch;
   };
   schedulePollMs: number;
   model: {

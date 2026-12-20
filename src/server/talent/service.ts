@@ -7,6 +7,7 @@ import type {
   JobSourcingRun,
   PitchDraft,
   PitchExport,
+  SearchResult,
   SourcedJob,
   TalentIntake,
   TalentIntakeField,
@@ -44,15 +45,24 @@ import {
 import {
   boardForUrl,
   buildBoardQuery,
-  buildFallbackJobQuery,
+  buildFallbackBoardQueries,
   cleanBoardSnippet,
   cleanListingTitle,
+  isBoardIndexFinalUrl,
   isClosedListing,
   isLikelyJobSearchPage,
+  isMissingListing,
+  levelFitsCandidate,
+  listingKey,
+  listingLevel,
   normalizeListingUrl,
-  parseBoardListing,
+  parseFetchedBoardListing,
   PRIMARY_JOB_BOARDS,
+  titleMatchesRole,
+  type JobBoard,
+  type ParsedBoardJob,
 } from "./jobBoards";
+import { deriveSearchBrief, type SearchBrief, type SeniorityLevel } from "./searchBrief";
 import {
   buildSolutionPlan,
   FOCUS_PHILOSOPHY,
@@ -71,9 +81,24 @@ import {
 } from "./opportunities";
 import { applyPitchCopy, buildPitchDraft, PITCH_DELIVERY_NOTE, renderPitchExport, stripProfileFooter } from "./pitch";
 import { buildTalentVerificationReport } from "./report";
-import { budgetText, buildCompanyResearch, mentionsSkill } from "./research";
+import { budgetText, buildCompanyResearch, listingUnits, mentionsSkill } from "./research";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+interface BoardCandidate {
+  board: JobBoard;
+  boardPriority: number;
+  result: SearchResult;
+  order: number;
+  score: number;
+}
+
+interface BoardHarvest {
+  candidates: BoardCandidate[];
+  filteredNotVacancies: number;
+  filteredClosed: number;
+  filteredLevel: number;
+}
 
 export class TalentError extends Error {
   code: string;
@@ -433,29 +458,25 @@ export class TalentService {
   // -------------------------------------------------------------------------
   // Job sourcing (Vaultio matches + cached external jobs + optional web search)
   // -------------------------------------------------------------------------
-  private jobSearchTerms(intake: TalentIntake, matches: VaultioTalentMatches | null): {
-    role: string;
-    location: string;
-    remote: boolean;
-    skills: string[];
-  } {
-    const role = intake.desired_role
-      || matches?.target_roles_used_for_ranking[0]
-      || matches?.skills_used_for_ranking.slice(0, 2).join(" ")
-      || "jobs";
-    const location = intake.locations ? intake.locations.split(/[,;/]/)[0].trim() : "";
-    const skills = [
-      ...(intake.skills ?? "").split(/[,;/]/),
-      ...(matches?.skills_used_for_ranking ?? []),
-    ].map((skill) => skill.trim()).filter(Boolean);
-    return { role, location, remote: /\bremote\b/i.test(intake.locations ?? ""), skills: [...new Set(skills)] };
+  private jobSearchTerms(intake: TalentIntake, matches: VaultioTalentMatches | null): SearchBrief {
+    // Intake answers are conversational ("i am looking for a software
+    // engineering role in san fransico"). Normalise them deterministically
+    // into a clean role phrase, city, work mode and seniority for queries.
+    const desiredRole = intake.desired_role?.trim()
+      || matches?.target_roles_used_for_ranking[0]?.trim()
+      || matches?.skills_used_for_ranking.slice(0, 2).join(" ").trim()
+      || "";
+    return deriveSearchBrief({
+      desiredRole,
+      locations: intake.locations,
+      seniority: intake.seniority,
+      skills: intake.skills,
+      extraSkills: matches?.skills_used_for_ranking ?? [],
+    });
   }
 
   /** A transparent fit score used only to decide what reaches the shortlist. */
-  private jobFitScore(
-    job: SourcedJob,
-    terms: { role: string; location: string; remote: boolean; skills: string[] },
-  ): number {
+  private jobFitScore(job: SourcedJob, terms: SearchBrief): number {
     let score = job.source === "vaultio_match" ? 60 : job.source === "vaultio_external_cache" ? 35 : 20;
     if (typeof job.match_score === "number" && Number.isFinite(job.match_score)) {
       score += Math.max(0, Math.min(1, job.match_score)) * 20;
@@ -465,17 +486,13 @@ export class TalentService {
     score += roleWords.filter((word) => mentionsSkill(text, word)).length * 7;
     score += terms.skills.filter((skill) => skill.length >= 2 && mentionsSkill(text, skill)).length * 5;
     if (terms.location && text.includes(terms.location.toLowerCase())) score += 6;
-    if (terms.remote && /\bremote\b/i.test(text)) score += 4;
+    if ((terms.remote || terms.hybrid) && /\b(?:remote|hybrid)\b/i.test(text)) score += 4;
     if (job.company) score += 2;
     if (job.url) score += 1;
     return score;
   }
 
-  private curateJobs(
-    candidates: SourcedJob[],
-    terms: { role: string; location: string; remote: boolean; skills: string[] },
-    limit = 5,
-  ): SourcedJob[] {
+  private curateJobs(candidates: SourcedJob[], terms: SearchBrief, limit = 5): SourcedJob[] {
     const scored = candidates
       .map((job) => ({ job, score: this.jobFitScore(job, terms) }))
       .sort((a, b) => b.score - a.score || (b.job.posted_at ?? "").localeCompare(a.job.posted_at ?? ""));
@@ -509,6 +526,148 @@ export class TalentService {
       if (boardCandidate) picked[picked.length - 1] = boardCandidate.job;
     }
     return picked;
+  }
+
+  private listingFetchOptions() {
+    const fallbacks = pageFetchFallbacks(this.config.enrichment);
+    const short = (fallback: { apiKey: string; baseUrl: string; timeoutMs: number } | null) =>
+      fallback ? { ...fallback, timeoutMs: Math.min(fallback.timeoutMs, 8000) } : null;
+    return {
+      allowPrivateHosts: this.config.search.allowPrivateHosts,
+      timeoutMs: Math.min(this.config.search.timeoutMs, 9000),
+      maxChars: this.config.search.maxPageChars,
+      fetchImpl: this.config.search.fetchImpl,
+      firecrawl: short(fallbacks.firecrawl),
+      monid: short(fallbacks.monid),
+    };
+  }
+
+  private boardCandidateScore(board: JobBoard, result: SearchResult, brief: SearchBrief): number {
+    const text = `${result.title ?? ""} ${result.snippet ?? ""}`;
+    let score = 10 - PRIMARY_JOB_BOARDS.findIndex((entry) => entry.id === board.id);
+    for (const token of brief.role.toLowerCase().split(/[^a-z0-9+#]+/).filter((word) => word.length >= 3)) {
+      if (mentionsSkill(text, token)) score += 8;
+    }
+    for (const skill of brief.skills) {
+      if (mentionsSkill(text, skill)) score += 5;
+    }
+    if (brief.location && text.toLowerCase().includes(brief.location.toLowerCase())) score += 8;
+    if ((brief.remote || brief.hybrid) && /\b(?:remote|hybrid)\b/i.test(text)) score += 3;
+    return score;
+  }
+
+  private harvestBoardResults(
+    batches: Array<{ board: JobBoard; results: SearchResult[] }>,
+    brief: SearchBrief,
+    seenKeys: Set<string>,
+  ): BoardHarvest {
+    const harvest: BoardHarvest = { candidates: [], filteredNotVacancies: 0, filteredClosed: 0, filteredLevel: 0 };
+    let order = 0;
+    for (const { board, results } of batches) {
+      for (const result of results) {
+        if (!result.url) continue;
+        const boardMatch = boardForUrl(result.url);
+        if (!boardMatch) continue; // non-board / aggregator hosts are never listings
+        const key = listingKey(result.url);
+        if (!key || seenKeys.has(key)) continue;
+        const boardPriority = PRIMARY_JOB_BOARDS.findIndex((entry) => entry.id === boardMatch.id);
+        if (boardPriority < 0) continue;
+        // Board indexes, aggregator search pages and closed snippets are not vacancies.
+        if (isLikelyJobSearchPage({ title: result.title, snippet: result.snippet, url: result.url })) {
+          harvest.filteredNotVacancies += 1;
+          continue;
+        }
+        if (isClosedListing({ title: result.title, snippet: result.snippet })) {
+          harvest.filteredClosed += 1;
+          continue;
+        }
+        // Obvious intern/new-grad/over-level titles can be skipped before fetching.
+        const level = listingLevel(result.title);
+        if (!levelFitsCandidate(level, brief.seniority, brief.years)) {
+          harvest.filteredLevel += 1;
+          continue;
+        }
+        seenKeys.add(key);
+        harvest.candidates.push({
+          board: boardMatch,
+          boardPriority,
+          result,
+          order: order++,
+          score: this.boardCandidateScore(boardMatch, result, brief),
+        });
+      }
+    }
+    harvest.candidates.sort((a, b) => b.score - a.score || a.order - b.order);
+    return harvest;
+  }
+
+  /** Fetch a candidate listing page and confirm it is a live, matching single vacancy. */
+  private async validateBoardCandidate(
+    candidate: BoardCandidate,
+    brief: SearchBrief,
+    organizationId: string,
+    providerName: string,
+    intakeLocation: string | null,
+  ): Promise<{ job?: SourcedJob; rejection?: "unreachable" | "closed" | "index" | "missing" | "level" | "role" | "thin" }> {
+    const url = candidate.result.url;
+    if (!url) return { rejection: "unreachable" };
+    let page: Awaited<ReturnType<typeof fetchPage>>;
+    try {
+      page = await fetchPage(url, this.listingFetchOptions());
+    } catch (error) {
+      const code = error instanceof SearchProviderError ? error.code : "";
+      return { rejection: /http_404|http_410/.test(code) ? "missing" : "unreachable" };
+    }
+    if (page.http_status < 200 || page.http_status >= 300) return { rejection: "unreachable" };
+    if (isBoardIndexFinalUrl(url, page.final_url)) return { rejection: "index" };
+    const pageText = page.text ?? "";
+    if (pageText.replace(/\s+/g, " ").trim().length < 40) return { rejection: "thin" };
+    const parsed = parseFetchedBoardListing(candidate.result, candidate.board, page, brief.location || intakeLocation);
+    if (isMissingListing({ title: page.title ?? parsed.title, text: pageText })) return { rejection: "missing" };
+    if (isClosedListing({ title: `${page.title ?? ""} ${parsed.title}`, snippet: pageText.slice(0, 2000) })) {
+      return { rejection: "closed" };
+    }
+    // The fetched title is the source of truth for role and seniority fit; the
+    // search-result title is only a fallback when the page title is missing.
+    const roleTitle = titleMatchesRole(parsed.title, brief.role) ? parsed.title : null;
+    const fallbackTitle = titleMatchesRole(page.title ?? "", brief.role) ? (page.title ?? "") : null;
+    if (!roleTitle && !fallbackTitle) return { rejection: "role" };
+    const fetchedTitle = roleTitle ?? fallbackTitle ?? parsed.title;
+    const level = listingLevel(parsed.title) ?? listingLevel(fetchedTitle);
+    if (!levelFitsCandidate(level, brief.seniority, brief.years)) return { rejection: "level" };
+
+    const description = listingUnits(pageText).join("\n").slice(0, 6000);
+    const combined = `${parsed.title} ${parsed.company ?? ""} ${parsed.location ?? ""} ${parsed.snippet} ${pageText}`;
+    const matchedSkills = brief.skills.filter((skill) => mentionsSkill(combined, skill)).slice(0, 5);
+    const reasons = [`Found on ${candidate.board.label}`, "Listing page fetched — open at sourcing time"];
+    if (matchedSkills.length) reasons.push(`Matches ${matchedSkills.join(", ")}`);
+    if (brief.location && combined.toLowerCase().includes(brief.location.toLowerCase())) reasons.push(`Location: ${brief.location}`);
+    if (brief.remote && /\bremote\b/i.test(combined)) reasons.push("Remote-friendly");
+    const job: SourcedJob = {
+      id: newId(),
+      organization_id: organizationId,
+      source: "web_search",
+      source_label: `${candidate.board.label} (${providerName})`,
+      board: candidate.board.label,
+      vaultio_job_id: null,
+      title: parsed.title,
+      company: parsed.company,
+      location: parsed.location ?? (brief.location || null),
+      url,
+      description: description || pageText.slice(0, 6000),
+      snippet: parsed.snippet || cleanBoardSnippet(pageText, 320) || null,
+      salary: null,
+      job_type: null,
+      required_skills: matchedSkills,
+      match_score: null,
+      match_reasons: reasons,
+      confidence: "web_result_unverified",
+      listing_kind: "web_page",
+      caveat: `Found on ${candidate.board.label} via ${providerName}; the listing page was fetched and checked open when sourced. Xeera has not verified the employer's claims — re-check the page before applying.`,
+      posted_at: candidate.result.published_at ?? null,
+      retrieved_at: page.fetched_at ?? nowIso(),
+    };
+    return { job };
   }
 
   async sourceJobs(organizationId: string, userId: string, scope: JobScope = "vaultio"): Promise<JobSourcingRun> {
@@ -591,129 +750,138 @@ export class TalentService {
       webStatus = "not_configured";
       webMessage = "No web search provider is configured (XEERA_SEARCH_PROVIDER / API key), so I can't scan job boards yet.";
     } else if (provider) {
-      // Scan real job boards first. Each board gets its own targeted query so
-      // Firecrawl/Tavily return listings, not generic "company overview" pages.
+      // Scan real job boards in parallel with a clean, normalised query per
+      // board, then fetch-validate the top candidates so "Across the net" only
+      // shows live, single-vacancy listings that fit the candidate's brief.
       const boardCounts = new Map<string, number>();
-      const seenBoardUrls = new Set<string>();
+      const seenKeys = new Set<string>();
       let boardErrors = 0;
+      let boardErrorDetail: string | null = null;
+      let hadSearchSuccess = false;
       let filteredNotVacancies = 0;
       let filteredClosed = 0;
-      for (const board of PRIMARY_JOB_BOARDS) {
-        const boardQuery = buildBoardQuery(board, terms.role, terms.location, terms.remote);
-        try {
-          const results = await provider.search(boardQuery, { maxResults: Math.min(10, Math.max(4, this.config.search.maxResults)) });
-          for (const result of results) {
-            const boardMatch = boardForUrl(result.url);
-            const urlKey = normalizeListingUrl(result.url);
-            if (!boardMatch || !urlKey || seenBoardUrls.has(urlKey)) continue;
-            // Careers indexes ("Open roles — Waymo careers") and closed roles
-            // ("The job you are looking for is no longer open") are not leads.
-            if (isLikelyJobSearchPage(result)) { filteredNotVacancies += 1; continue; }
-            if (isClosedListing(result)) { filteredClosed += 1; continue; }
-            seenBoardUrls.add(urlKey);
-            const parsed = parseBoardListing(result, boardMatch, terms.location || null);
-            if (parsed.title === "Untitled listing" && !parsed.company) { filteredNotVacancies += 1; continue; }
-            const text = `${parsed.title} ${parsed.company ?? ""} ${parsed.snippet}`.toLowerCase();
-            const matchedSkills = terms.skills.filter((skill) => mentionsSkill(text, skill)).slice(0, 5);
-            const reasons = [`Found on ${boardMatch.label}`];
-            if (matchedSkills.length) reasons.push(`Matches ${matchedSkills.join(", ")}`);
-            if (terms.location && text.includes(terms.location.toLowerCase())) reasons.push(`Location: ${terms.location}`);
-            if (terms.remote && /\bremote\b/i.test(text)) reasons.push("Remote-friendly");
-            jobs.push({
-              id: newId(),
-              organization_id: organizationId,
-              source: "web_search",
-              source_label: `${boardMatch.label} (${provider.name})`,
-              board: boardMatch.label,
-              vaultio_job_id: null,
-              title: parsed.title,
-              company: parsed.company,
-              location: parsed.location,
-              url: result.url,
-              description: null,
-              snippet: parsed.snippet || null,
-              salary: null,
-              job_type: null,
-              required_skills: matchedSkills,
-              match_score: null,
-              match_reasons: reasons,
-              confidence: "web_result_unverified",
-              caveat: `Found on ${boardMatch.label} via ${provider.name}. Xeera has not fetched or verified this listing — open it before applying.`,
-              posted_at: result.published_at ?? null,
-              retrieved_at: nowIso(),
-            });
-            boardCounts.set(boardMatch.label, (boardCounts.get(boardMatch.label) ?? 0) + 1);
-            webCount += 1;
-          }
-        } catch (error) {
+      let filteredLevel = 0;
+      let fetchedChecked = 0;
+      const maxPerBoard = Math.min(10, Math.max(4, this.config.search.maxResults));
+      const queryLocation = terms.location;
+      const boardQueries = PRIMARY_JOB_BOARDS.map((board) => ({
+        board,
+        query: buildBoardQuery(board, terms.role, queryLocation, terms.remote && !queryLocation),
+      }));
+      const boardBatches = await Promise.allSettled(
+        boardQueries.map(async ({ board, query }) => ({
+          board,
+          results: await provider.search(query, { maxResults: maxPerBoard }),
+        })),
+      );
+      const successfulBatches: Array<{ board: JobBoard; results: SearchResult[] }> = [];
+      for (let i = 0; i < boardBatches.length; i += 1) {
+        const settled = boardBatches[i];
+        if (settled.status === "fulfilled") {
+          hadSearchSuccess = true;
+          successfulBatches.push({ board: boardQueries[i].board, results: settled.value.results });
+        } else {
           boardErrors += 1;
-          const message = error instanceof Error ? error.message : "search failed";
-          webMessage = `Job board search failed for ${board.label}: ${message}`;
+          const message = settled.reason instanceof Error ? settled.reason.message : "search failed";
+          boardErrorDetail = `${boardQueries[i].board.label}: ${message}`;
         }
       }
 
-      // Only fall back to a broad web query when the boards produced nothing.
-      // That keeps the shortlist specific instead of drowning it in generic hits.
-      if (webCount === 0) {
-        const query = buildFallbackJobQuery(terms.role, terms.location, terms.remote);
-        try {
-          const results = await provider.search(query, { maxResults: this.config.search.maxResults });
-          const knownUrls = new Set(jobs.map((job) => job.url).filter((url): url is string => Boolean(url)));
-          for (const result of results) {
-            if (!result.url || knownUrls.has(result.url)) continue;
-            if (isLikelyJobSearchPage(result) || isClosedListing(result)) continue;
-            const title = cleanListingTitle(result.title || "");
-            if (title === "Untitled listing") continue;
-            knownUrls.add(result.url);
-            jobs.push({
-              id: newId(),
-              organization_id: organizationId,
-              source: "web_search",
-              source_label: `${provider.name} web search`,
-              vaultio_job_id: null,
-              title,
-              company: null,
-              location: null,
-              url: result.url,
-              description: null,
-              snippet: cleanBoardSnippet(result.snippet, 320) || null,
-              salary: null,
-              job_type: null,
-              required_skills: [],
-              match_score: null,
-              match_reasons: [`Web search result for “${query}”`],
-              confidence: "web_result_unverified",
-              caveat: "From a web search result. Xeera has not fetched or verified this listing — open the source URL before applying.",
-              posted_at: result.published_at ?? null,
-              retrieved_at: nowIso(),
-            });
-            webCount += 1;
+      const validateCandidates = async (candidates: BoardCandidate[], stopAt: number): Promise<SourcedJob[]> => {
+        const validated: SourcedJob[] = [];
+        let nextIndex = 0;
+        let fetched = 0;
+        const workerCount = Math.min(4, Math.max(1, candidates.length));
+        const workers = Array.from({ length: workerCount }, async () => {
+          while (true) {
+            if (validated.length >= stopAt) return;
+            const index = nextIndex++;
+            if (index >= candidates.length) return;
+            fetched += 1;
+            const outcome = await this.validateBoardCandidate(
+              candidates[index],
+              terms,
+              organizationId,
+              provider.name,
+              intake.locations ?? null,
+            );
+            if (outcome.job) {
+              validated.push(outcome.job);
+            } else if (outcome.rejection === "closed" || outcome.rejection === "missing") {
+              filteredClosed += 1;
+            } else if (outcome.rejection === "level") {
+              filteredLevel += 1;
+            } else {
+              filteredNotVacancies += 1;
+            }
           }
-          webStatus = "ok";
-          const fallbackText = webCount
-            ? `Web search added ${webCount} unverified listing(s) for “${query}”.`
-            : `Web search returned no additional listings for “${query}”.`;
-          webMessage = boardErrors ? `${fallbackText} ${boardErrors} job board search(es) failed.` : fallbackText;
-        } catch (error) {
-          webStatus = "error";
-          const message = error instanceof Error ? error.message : "unknown error";
-          webMessage = `Web search failed: ${message}${boardErrors ? ` (${boardErrors} job board search(es) also failed)` : ""}`;
+        });
+        await Promise.all(workers);
+        fetchedChecked += fetched;
+        return validated;
+      };
+
+      const primaryHarvest = this.harvestBoardResults(successfulBatches, terms, seenKeys);
+      filteredNotVacancies += primaryHarvest.filteredNotVacancies;
+      filteredClosed += primaryHarvest.filteredClosed;
+      filteredLevel += primaryHarvest.filteredLevel;
+      const validated: SourcedJob[] = await validateCandidates(primaryHarvest.candidates.slice(0, 24), 9);
+
+      // Board-targeted fallback only when the primary scan found fewer than 3
+      // live matches. Never fall back to a broad web query (aggregator noise).
+      if (validated.length < 3) {
+        const fallbackQueries = buildFallbackBoardQueries(terms.role, queryLocation, terms.remote || terms.hybrid);
+        const fallbackResults = await Promise.allSettled(
+          fallbackQueries.map(async (query) => provider.search(query, { maxResults: maxPerBoard })),
+        );
+        const fallbackBatches: Array<{ board: JobBoard; results: SearchResult[] }> = [];
+        for (const settled of fallbackResults) {
+          if (settled.status !== "fulfilled") {
+            boardErrors += 1;
+            const message = settled.reason instanceof Error ? settled.reason.message : "search failed";
+            boardErrorDetail = boardErrorDetail ?? message;
+            continue;
+          }
+          hadSearchSuccess = true;
+          for (const result of settled.value) {
+            const board = boardForUrl(result.url);
+            if (board) fallbackBatches.push({ board, results: [result] });
+          }
         }
+        const fallbackHarvest = this.harvestBoardResults(fallbackBatches, terms, seenKeys);
+        filteredNotVacancies += fallbackHarvest.filteredNotVacancies;
+        filteredClosed += fallbackHarvest.filteredClosed;
+        filteredLevel += fallbackHarvest.filteredLevel;
+        const extra = await validateCandidates(fallbackHarvest.candidates.slice(0, 12), Math.max(0, 9 - validated.length));
+        for (const job of extra) validated.push(job);
       }
 
-      if (webCount > 0 && webStatus === "skipped") {
-        webStatus = "ok";
+      for (const job of validated) {
+        jobs.push(job);
+        webCount += 1;
+        if (job.board) boardCounts.set(job.board, (boardCounts.get(job.board) ?? 0) + 1);
+      }
+
+      const failureSuffix = boardErrors
+        ? ` ${boardErrors} board search(es) failed${boardErrorDetail ? ` (${boardErrorDetail})` : ""}.`
+        : "";
+      if (webCount > 0) {
+        webStatus = hadSearchSuccess ? "ok" : "error";
         const boardSummary = [...boardCounts.entries()]
           .sort((a, b) => b[1] - a[1])
           .map(([label, count]) => `${label}: ${count}`)
           .join(", ");
-        const filteredTotal = filteredNotVacancies + filteredClosed;
+        const filteredTotal = filteredNotVacancies + filteredClosed + filteredLevel;
         const filterNote = filteredTotal
-          ? ` Filtered out ${filteredTotal} page(s) that were careers indexes or closed roles.`
+          ? ` Checked ${fetchedChecked} candidate page(s); filtered ${filteredNotVacancies} unavailable/index page(s), ${filteredClosed} closed/missing listing(s), ${filteredLevel} wrong-level role(s).`
           : "";
-        webMessage = boardSummary
-          ? `Checked ${PRIMARY_JOB_BOARDS.length} job boards via ${provider.name} — ${boardSummary}.${filterNote}${boardErrors ? ` ${boardErrors} board search(es) failed.` : ""}`
-          : `Web search added ${webCount} unverified listing(s).`;
+        webMessage = `Checked ${PRIMARY_JOB_BOARDS.length} job boards via ${provider.name} — ${boardSummary}.${filterNote}${failureSuffix}`;
+      } else if (!hadSearchSuccess) {
+        webStatus = "error";
+        webMessage = `Web search failed: ${boardErrorDetail ?? "all job board searches failed"}`;
+      } else {
+        webStatus = "ok";
+        webMessage = `Checked ${PRIMARY_JOB_BOARDS.length} job boards via ${provider.name} and validated ${fetchedChecked} candidate page(s), but none were live open vacancies matching “${terms.role}”${terms.location ? ` in ${terms.location}` : ""} at your level.${failureSuffix}`;
       }
     }
 
@@ -863,6 +1031,91 @@ export class TalentService {
     return rows.map((row) => parseJson<CompanyResearchReport>(row.report, {} as CompanyResearchReport));
   }
 
+  /**
+   * Persist the candidate's answers to Xeera's research questions (or mark
+   * them skipped). Answers are the candidate's own words and are only fed into
+   * the pitch as their proposed approach — never as new verified evidence.
+   */
+  async saveResearchAnswers(
+    organizationId: string,
+    userId: string,
+    reportId: string,
+    input: { answers?: unknown; skipped?: unknown } = {},
+  ): Promise<CompanyResearchReport> {
+    const research = await this.getResearch(organizationId, reportId);
+    const questions = research.candidate_questions ?? [];
+    if (!questions.length) {
+      throw new TalentError("no_questions", "This research report has no questions to answer.", 409);
+    }
+    const skipped = input.skipped === true;
+    let nextQuestions = questions.map((question) => ({ ...question }));
+    if (skipped) {
+      nextQuestions = nextQuestions.map((question) => ({ ...question, answer: null }));
+    } else {
+      const raw = input.answers;
+      const answers: Record<string, string> = {};
+      if (Array.isArray(raw)) {
+        for (const item of raw) {
+          if (!item || typeof item !== "object") continue;
+          const record = item as Record<string, unknown>;
+          if (typeof record.question_id === "string") {
+            answers[record.question_id] = typeof record.answer === "string" ? record.answer : "";
+          }
+        }
+      } else if (raw && typeof raw === "object") {
+        for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+          if (typeof value === "string") answers[key] = value;
+        }
+      }
+      const knownIds = new Set(questions.map((question) => question.id));
+      for (const questionId of Object.keys(answers)) {
+        if (!knownIds.has(questionId)) {
+          throw new TalentError("validation_error", `Unknown question: ${questionId}.`, 400);
+        }
+      }
+      let saved = 0;
+      nextQuestions = nextQuestions.map((question) => {
+        if (!(question.id in answers)) return question;
+        const clean = answers[question.id].replace(/\s+/g, " ").trim();
+        if (clean.length > 1200) {
+          throw new TalentError("validation_error", "Keep each answer under 1200 characters.", 400);
+        }
+        if (clean) saved += 1;
+        return { ...question, answer: clean || null };
+      });
+      if (!saved) {
+        throw new TalentError("validation_error", "Write at least one answer, or skip the questions and draft the pitch.", 400);
+      }
+    }
+
+    const updated: CompanyResearchReport = {
+      ...research,
+      candidate_questions: nextQuestions,
+      candidate_questions_skipped: skipped,
+    };
+    await this.db.run(
+      `UPDATE research_reports SET report = ? WHERE id = ? AND organization_id = ?`,
+      JSON.stringify(updated),
+      research.id,
+      organizationId,
+    );
+    const answeredCount = nextQuestions.filter((question) => question.answer?.trim()).length;
+    await this.activity.record({
+      organizationId,
+      userId,
+      kind: skipped ? "talent.research_questions_skipped" : "talent.research_answers_saved",
+      title: skipped
+        ? "Skipped research questions — drafting pitch from the cited research"
+        : `Answered ${answeredCount} of ${nextQuestions.length} research question(s)`,
+      detail: skipped
+        ? "Questions were skipped; the pitch will use the listing and cited research only."
+        : "Answers are the candidate's own proposed approach and will be fed into the pitch draft, not treated as verified evidence.",
+      status: "info",
+      refs: { research_report_id: research.id, answered: answeredCount, skipped },
+    });
+    return updated;
+  }
+
   async researchJob(organizationId: string, userId: string, input: { sourced_job_id?: unknown; job_id?: unknown } = {}): Promise<CompanyResearchReport> {
     await this.ensureProfile(organizationId, userId);
     const intake = await this.getIntake(organizationId, userId);
@@ -888,6 +1141,7 @@ export class TalentService {
           allowPrivateHosts: this.config.search.allowPrivateHosts,
           timeoutMs: this.config.search.timeoutMs,
           maxChars: this.config.search.maxPageChars,
+          fetchImpl: this.config.search.fetchImpl,
           ...pageFetchFallbacks(this.config.enrichment),
         });
         // Keep line breaks from the fetched listing: flattening headings and
@@ -942,6 +1196,7 @@ export class TalentService {
       talentReport,
       provider: this.searchProvider,
       search: this.config.search,
+      fetchImpl: this.config.search.fetchImpl,
       model: { provider: this.config.model.provider, model: this.config.model.name ?? "deterministic" },
       extraNotices,
       enrichment: this.config.enrichment,

@@ -104,6 +104,12 @@ function clipLabel(value: string, max: number): string {
   return clean.length <= max ? clean : `${clean.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
 }
 
+/** Clip a verbatim quote without stripping its sentence punctuation. */
+function clipQuote(value: string, max: number): string {
+  const clean = value.replace(/\s+/g, " ").trim();
+  return clean.length <= max ? clean : `${clean.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
+
 function joinList(items: string[], conjunction = "and"): string {
   const list = items.map((item) => item.trim()).filter(Boolean);
   if (list.length === 0) return "";
@@ -162,6 +168,8 @@ export function buildPitchDraft(input: BuildPitchInput): PitchDraft {
   // Cite every citation referenced by the research claims (so the draft keeps
   // the same sources the report relied on, shown under "Why this is grounded").
   for (const need of research.solution_angle.job_needs) cite(need.citation_id);
+  const painPoints = research.solution_angle.customer_pain_points ?? [];
+  for (const pain of painPoints) cite(pain.citation_id);
   for (const section of research.sections) {
     for (const claim of section.claims) {
       for (const id of claim.citation_ids) cite(id);
@@ -179,10 +187,21 @@ export function buildPitchDraft(input: BuildPitchInput): PitchDraft {
       .filter(Boolean),
   )].slice(0, 3);
   const topNeed = needLabels[0] ?? null;
+  const topPain = painPoints[0] ?? null;
+  // The candidate's own answers to Xeera's research questions — used as their
+  // proposed plan, never as new proof of skills.
+  const solutionAnswers = (research.candidate_questions ?? [])
+    .filter((question) => question.answer?.trim())
+    .map((question) => ({ question: question.question, answer: question.answer!.replace(/\s+/g, " ").trim() }))
+    .slice(0, 3);
 
-  // The problem this pitch answers (grounded in the listing).
+  // The problem this pitch answers (grounded in cited customer pain and/or the listing).
   let problem: string;
-  if (needLabels.length) {
+  if (topPain) {
+    const painQuote = clipQuote(topPain.quote, 160);
+    const alsoNeeds = needLabels.length ? `, alongside ${joinList(needLabels)}` : "";
+    problem = `${company ?? "The company"} has a cited customer pain point: “${painQuote}”. I'd read this ${roleLabel} role as a chance to help fix that${alsoNeeds}.`;
+  } else if (needLabels.length) {
     problem = `The way I read this role, it lives or dies on ${joinList(needLabels)}.`;
   } else if (company) {
     problem = `${company} is hiring a ${roleLabel}${job.location ? ` in ${job.location}` : ""}, and the listing is the clearest brief on what the team needs solved first.`;
@@ -190,11 +209,17 @@ export function buildPitchDraft(input: BuildPitchInput): PitchDraft {
     problem = `The ${roleLabel} role is the clearest brief on what the team needs solved first.`;
   }
 
-  // A concrete first move, tied to the strongest evidence and the top need.
+  // A concrete first move, tied to the candidate's own plan, the strongest
+  // evidence and the top need/pain point.
   const evidenceNames = evidence_used.map((item) => item.skill);
   const supportingEvidence = evidenceNames.filter((skill) => !topNeed || skill.toLowerCase() !== topNeed.toLowerCase());
+  const planAnswer = solutionAnswers[0]?.answer ?? "";
   let approach: string;
-  if (topNeed && supportingEvidence.length) {
+  if (planAnswer) {
+    const planText = planAnswer.length <= 360 ? planAnswer : `${planAnswer.slice(0, 359).trimEnd()}…`;
+    const closePlan = /[.!?]$/.test(planText) ? planText : `${planText}.`;
+    approach = `My plan: ${closePlan}${supportingEvidence.length ? ` I'd bring ${joinList(supportingEvidence.slice(0, 3))} to make that real.` : ""}`;
+  } else if (topNeed && supportingEvidence.length) {
     approach = `My first move would be to get close to ${topNeed} — where the role creates the most leverage — and put ${joinList(supportingEvidence.slice(0, 3))} to work on one focused, measurable improvement before widening scope.`;
   } else if (topNeed) {
     approach = `My first move would be to get close to ${topNeed} — where the role creates the most leverage — and ship one focused, measurable improvement before widening scope.`;
@@ -208,6 +233,9 @@ export function buildPitchDraft(input: BuildPitchInput): PitchDraft {
 
   const attachment = buildPitchAttachment(talentReport, name);
   const caveats: string[] = [...research.solution_angle.cautions];
+  if (solutionAnswers.length) {
+    caveats.push("Your answers are your own proposed approach, used to tailor the pitch — not Vaultio-verified evidence.");
+  }
   if (uniqueUnproven.length) caveats.push(`Not claimed as verified: ${uniqueUnproven.join(", ")}.`);
   const partial = evidence_used.filter((item) => item.status === "partial").map((item) => item.skill);
   if (partial.length) caveats.push(`Labelled partial (not verified): ${partial.join(", ")}.`);
@@ -237,6 +265,13 @@ export function buildPitchDraft(input: BuildPitchInput): PitchDraft {
     parts.push(`The angle I want to lead with: ${input.talentDirection.trim()}`);
   }
   parts.push(approach);
+  if (solutionAnswers.length > 1) {
+    const extra = solutionAnswers.slice(1).map((item) => {
+      const text = item.answer.length <= 300 ? item.answer : `${item.answer.slice(0, 299).trimEnd()}…`;
+      return /[.!?…]$/.test(text) ? text : `${text}.`;
+    });
+    parts.push(`More on how I'd approach it: ${extra.join(" ")}`);
+  }
   parts.push(`What I bring, labelled honestly:\n${evidenceLines.join("\n")}`);
   parts.push("If that's the kind of problem you want solved first, I'd welcome a short conversation about how I'd approach the first few weeks.");
   parts.push(`Best,\n${name}`);
@@ -275,6 +310,7 @@ export function buildPitchDraft(input: BuildPitchInput): PitchDraft {
     problem,
     approach,
     talent_direction: input.talentDirection ?? null,
+    solution_answers_used: solutionAnswers,
     model: { provider: "deterministic", model: "grounded-template", used_for: "pitch email copy (deterministic template)" },
     attachment,
     evidence_used,
@@ -357,6 +393,7 @@ export function renderPitchExport(pitch: PitchDraft, format: PitchExport["format
         body: pitch.body,
         problem: pitch.problem ?? null,
         approach: pitch.approach ?? null,
+        solution_answers_used: pitch.solution_answers_used ?? [],
         attachment: pitch.attachment ?? null,
         job: pitch.job,
         evidence_used: pitch.evidence_used,

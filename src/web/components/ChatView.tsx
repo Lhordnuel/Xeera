@@ -30,6 +30,7 @@ import {
   PitchCardView,
   ReportPanelView,
   ResearchCardView,
+  ResearchQuestionsCardView,
   RichText,
   ScheduleCardView,
   Spinner,
@@ -197,6 +198,8 @@ function renderCard(card: MessageCard, actions: CardActions, key: number) {
       return <JobsCardView key={key} card={card} actions={actions} />;
     case "company_research":
       return <ResearchCardView key={key} card={card} actions={actions} />;
+    case "research_questions":
+      return <ResearchQuestionsCardView key={key} card={card} actions={actions} />;
     case "pitch":
       return <PitchCardView key={key} pitch={card.pitch} actions={actions} />;
     case "schedule":
@@ -511,6 +514,7 @@ export function ChatView({
     role_id?: string;
     job_id?: string;
     job_scope?: JobScope;
+    research_report_id?: string;
   }): Promise<{ ok: boolean; reply: MessageView | null; error: string | null }> => {
     const content = payload.content.trim();
     if (!content) return { ok: false, reply: null, error: null };
@@ -541,6 +545,7 @@ export function ChatView({
           ...(payload.role_id ? { role_id: payload.role_id } : {}),
           ...(payload.job_id ? { job_id: payload.job_id } : {}),
           ...(payload.job_scope ? { job_scope: payload.job_scope } : {}),
+          ...(payload.research_report_id ? { research_report_id: payload.research_report_id } : {}),
           timezone_offset_minutes: -new Date().getTimezoneOffset(),
           client_message_id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
         },

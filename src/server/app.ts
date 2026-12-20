@@ -736,6 +736,16 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     return c.json({ data: report }, 201);
   });
 
+  app.post("/api/talent/research/:id/answers", async (c) => {
+    const auth = requireTalent(c);
+    const body: Record<string, unknown> = await readJson(c).catch(() => ({}));
+    const report = await services.talent.saveResearchAnswers(auth.organization.id, auth.user.id, c.req.param("id"), {
+      answers: body.answers,
+      skipped: body.skipped,
+    });
+    return c.json({ data: report });
+  });
+
   app.get("/api/talent/pitches", async (c) => {
     const auth = requireTalent(c);
     return c.json({ data: await services.talent.listPitches(auth.organization.id) });

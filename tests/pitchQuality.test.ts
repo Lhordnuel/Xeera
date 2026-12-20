@@ -466,6 +466,53 @@ describe("pitch drafting with a configured model", () => {
     expect(changed.body.data.body).toContain("calmer, better-organised practice");
   });
 
+  it("sends the candidate's saved solution answers and cited pain points to the pitching model", async () => {
+    let capturedPayload: any = null;
+    let capturedSystem = "";
+    const baseUrl = await startPitchServer((body) => {
+      const system = String(body?.messages?.[0]?.content ?? "");
+      if (!/job-application email/i.test(system)) return "Sounds good.";
+      capturedSystem = system;
+      try {
+        capturedPayload = JSON.parse(String(body?.messages?.[1]?.content ?? "{}"));
+      } catch {
+        capturedPayload = null;
+      }
+      return modelCopyJson(initialCopy);
+    });
+    env = await createTestEnv({
+      config: { model: { provider: "openai-compatible", apiKey: "test-key", baseUrl, name: "test-model", timeoutMs: 3000 } },
+    });
+    const maya = await env.login("maya@talent.xeera.dev");
+    const { researchId } = await prepareTalent(env, maya);
+    const research = (await env.json(`/api/talent/research/${researchId}`, { cookie: maya })).body.data;
+    const questions = research.candidate_questions ?? [];
+    expect(questions.length).toBeGreaterThan(0);
+    const answer = "I'd map the clinic's highest-friction handoff, tighten CRM qualification, and ship a weekly outbound experiment to grow pipeline.";
+    const saved = await env.json(`/api/talent/research/${researchId}/answers`, {
+      method: "POST",
+      cookie: maya,
+      body: { answers: { [questions[0].id]: answer } },
+    });
+    expect(saved.status).toBe(200);
+
+    const drafted = await env.json("/api/talent/pitches", { method: "POST", cookie: maya, body: { research_report_id: researchId } });
+    expect(drafted.status).toBe(201);
+    expect(capturedPayload).toBeTruthy();
+    expect(capturedSystem).toMatch(/candidate\.solution_answers/);
+    expect(capturedPayload.candidate.solution_answers).toEqual([
+      { question: questions[0].question, why: questions[0].why, answer },
+    ]);
+    expect(Array.isArray(capturedPayload.research.pain_points)).toBe(true);
+    // The answer tailors the pitch but does not become verified evidence.
+    expect(capturedPayload.evidence.proven.map((item: any) => item.skill)).toEqual(["B2B Sales"]);
+    expect(capturedPayload.evidence.partial.map((item: any) => item.skill)).toEqual(["CRM"]);
+    const pitch = drafted.body.data;
+    expect(pitch.model).toMatchObject({ provider: "openai-compatible", model: "test-model" });
+    expect(pitch.solution_answers_used).toEqual([{ question: questions[0].question, answer }]);
+    expect(pitch.body).toContain("Vaultio Verified profile: https://vaultio.tech/v/maya-chen");
+  });
+
   it("keeps the grounded deterministic draft when the model output breaks a rule", async () => {
     const baseUrl = await startPitchServer((body) => {
       const system = String(body?.messages?.[0]?.content ?? "");

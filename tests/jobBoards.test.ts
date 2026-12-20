@@ -4,14 +4,23 @@ import {
   PRIMARY_JOB_BOARDS,
   boardForUrl,
   buildBoardQuery,
-  buildFallbackJobQuery,
+  buildFallbackBoardQueries,
   cleanBoardSnippet,
   cleanListingTitle,
+  isBoardIndexFinalUrl,
   isBoardListingUrl,
   isClosedListing,
   isLikelyJobSearchPage,
+  isMissingListing,
+  levelFitsCandidate,
+  listingKey,
+  listingLevel,
+  listingTitleFromPage,
   normalizeListingUrl,
   parseBoardListing,
+  parseFetchedBoardListing,
+  titleMatchesRole,
+  usableListingTitle,
 } from "../src/server/talent/jobBoards";
 
 describe("job board sourcing helpers", () => {
@@ -40,8 +49,11 @@ describe("job board sourcing helpers", () => {
     expect(remoteQuery).toMatch(/\bremote\b/);
     expect(remoteQuery.length).toBeLessThanOrEqual(300);
 
-    const fallback = buildFallbackJobQuery("Senior Account Executive", "London", true);
-    expect(fallback).toBe("Senior Account Executive London remote job hiring");
+    const fallback = buildFallbackBoardQueries("Senior Account Executive", "London", true);
+    expect(fallback.length).toBeGreaterThanOrEqual(2);
+    expect(fallback.join(" ")).toContain("Senior Account Executive");
+    expect(fallback.join(" ")).toContain("site:");
+    expect(fallback.every((entry) => entry.length <= 300)).toBe(true);
   });
 
   it("recognises board hosts and ignores lookalikes", () => {
@@ -214,5 +226,90 @@ describe("job board sourcing helpers", () => {
     expect(isClosedListing({ title: "Staff Software Engineer, Solo", snippet: "The job you are looking for is no longer open." })).toBe(true);
     expect(isClosedListing({ title: "Senior Software Engineer", snippet: "This position has been filled." })).toBe(true);
     expect(isClosedListing({ title: "Senior Software Engineer", snippet: "Build product features with TypeScript and React." })).toBe(false);
+  });
+
+  it("detects removed listing pages and redirects back to a board index", () => {
+    expect(isMissingListing({
+      title: "Page not found | Work at a Startup",
+      text: "The page you requested could not be found.",
+    })).toBe(true);
+    expect(isMissingListing({
+      title: "410: Page no longer available",
+      text: "This job may have been removed.",
+    })).toBe(true);
+    expect(isMissingListing({
+      title: "Senior Software Engineer",
+      text: "Job posting not found.",
+    })).toBe(true);
+    expect(isMissingListing({
+      title: "Senior Software Engineer at Gusto",
+      text: "Requirements: 5+ years building payroll products with TypeScript.",
+    })).toBe(false);
+
+    const aired = "https://boards.greenhouse.io/airtable/jobs/12345";
+    expect(isBoardIndexFinalUrl(aired, "https://boards.greenhouse.io/airtable?error=true")).toBe(true);
+    expect(isBoardIndexFinalUrl(aired, "https://boards.greenhouse.io/airtable")).toBe(true);
+    expect(isBoardIndexFinalUrl(aired, "https://example.com/jobs/12345")).toBe(true);
+    expect(isBoardIndexFinalUrl(aired, "https://boards.greenhouse.io/airtable/jobs/12345")).toBe(false);
+    expect(isBoardIndexFinalUrl("https://example.com/job", "https://example.com/other")).toBe(false);
+  });
+
+  it("collapses apply/application URL variants into one vacancy key", () => {
+    expect(listingKey("https://jobs.lever.co/acme/123/apply")).toBe("https://jobs.lever.co/acme/123");
+    expect(listingKey("https://jobs.lever.co/acme/123")).toBe("https://jobs.lever.co/acme/123");
+    expect(listingKey("https://jobs.ashbyhq.com/acme/abc/application")).toBe("https://jobs.ashbyhq.com/acme/abc");
+    expect(listingKey("https://jobs.ashbyhq.com/acme/abc")).toBe("https://jobs.ashbyhq.com/acme/abc");
+    expect(listingKey("https://wellfound.com/jobs/1001/?utm_source=newsletter")).toBe("https://wellfound.com/jobs/1001");
+    expect(listingKey("https://jobs.lever.co/acme/abc")).not.toBe(listingKey("https://jobs.lever.co/acme/def"));
+    expect(listingKey("javascript:alert(1)")).toBeNull();
+  });
+
+  it("checks listing level and role fit against the candidate brief", () => {
+    expect(listingLevel("Senior Software Engineer")).toBe("senior");
+    expect(listingLevel("Staff Software Engineer, Solo")).toBe("lead");
+    expect(listingLevel("Junior Software Engineer")).toBe("junior");
+    expect(listingLevel("Software Engineering Intern")).toBe("intern");
+    expect(listingLevel("Software Engineer")).toBeNull();
+
+    expect(levelFitsCandidate("senior", "senior")).toBe(true);
+    expect(levelFitsCandidate("lead", "senior")).toBe(true);
+    expect(levelFitsCandidate("junior", "senior")).toBe(false);
+    expect(levelFitsCandidate("intern", "mid")).toBe(false);
+    expect(levelFitsCandidate("mid", "mid")).toBe(true);
+    expect(levelFitsCandidate(null, "mid")).toBe(true);
+    expect(levelFitsCandidate("senior", null)).toBe(true);
+
+    expect(titleMatchesRole("Senior Software Engineer", "Software Engineer")).toBe(true);
+    expect(titleMatchesRole("Staff Software Engineer, Solo", "Software Engineer")).toBe(true);
+    expect(titleMatchesRole("Senior Account Executive", "Software Engineer")).toBe(false);
+    expect(titleMatchesRole("Account Executive", "Senior Account Executive")).toBe(true);
+    expect(titleMatchesRole("Untitled listing", "Software Engineer")).toBe(false);
+  });
+
+  it("recovers a real listing title and cleaned snippet from a fetched board page", () => {
+    expect(usableListingTitle("Jobs at Affirm")).toBeNull();
+    expect(usableListingTitle("Senior Software Engineer")).toBe("Senior Software Engineer");
+    expect(listingTitleFromPage("Jobs at Affirm", "\nApply\nSenior Software Engineer\nAbout us\n", "Jobs at Affirm"))
+      .toBe("Senior Software Engineer");
+
+    const greenhouse = JOB_BOARDS.find((board) => board.id === "greenhouse")!;
+    const parsed = parseFetchedBoardListing(
+      {
+        title: "Jobs at Gusto",
+        url: "https://boards.greenhouse.io/gusto/jobs/9002",
+        snippet: "Jobs at Gusto",
+        score: 0.8,
+        published_at: null,
+      },
+      greenhouse,
+      {
+        title: "Senior Account Executive — Gusto",
+        text: "Senior Account Executive at Gusto. Remote.\nRequirements: 5+ years of experience with B2B Sales and CRM.\nApply for this job",
+      },
+    );
+    expect(parsed.title).toBe("Senior Account Executive");
+    expect(parsed.company).toBe("Gusto");
+    expect(parsed.snippet).toContain("Requirements: 5+ years of experience with B2B Sales and CRM.");
+    expect(parsed.snippet).not.toMatch(/Apply for this job|https?:\/\//);
   });
 });

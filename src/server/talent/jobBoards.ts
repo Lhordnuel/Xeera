@@ -1,4 +1,6 @@
 import type { SearchResult } from "../../shared/domain";
+import { mentionsSkill } from "./research";
+import { roleTokens } from "./searchBrief";
 
 /**
  * Scannable job boards Xeera checks with the configured search provider
@@ -151,11 +153,49 @@ const BOARD_INDEX_TITLE_RE =
   /^(?:open (?:roles?|positions?|jobs?|vacancies)\b|current openings?\b|all (?:open )?(?:roles?|jobs?|positions?)\b|view (?:all )?(?:jobs|roles|openings)\b|join (?:us|our team)\b|life at\b|work (?:with|at) us\b|careers?\b|job openings?\b|search (?:jobs|results?)\b|browse jobs?\b)/i;
 
 const CLOSED_LISTING_RE =
-  /\b(?:no longer open|no longer available|no longer accepting|no longer active|position (?:has been|is|was) filled|role (?:has been|is|was) filled|job (?:has )?expired|listing (?:has )?expired|applications? (?:are |is )?closed|this (?:job|role|position|listing) is (?:closed|expired|filled)|posting is closed|job (?:is )?not found|vacancy is closed)\b/i;
+  /\b(?:no longer open|no longer available|no longer accepting|no longer active|no longer hiring|position (?:has been|is|was) filled|role (?:has been|is|was) filled|job (?:has )?expired|job (?:posting )?(?:has )?expired|listing (?:has )?expired|applications? (?:are |is )?closed|this (?:job|role|position|listing) is (?:closed|expired|filled)|posting is closed|job (?:is )?not found|vacancy is closed|job (?:posting )?(?:was |has been )?(?:removed|taken down|unpublished))\b/i;
 
 /** True when a listing/snippet says the vacancy is closed, filled or expired. */
 export function isClosedListing(input: { title?: string | null; snippet?: string | null }): boolean {
   return CLOSED_LISTING_RE.test(`${input.title ?? ""} ${input.snippet ?? ""}`);
+}
+
+/**
+ * True when a fetched page is a soft-404 / removed-listing page rather than a
+ * live vacancy (e.g. YC "Page not found", Wellfound "410: Page no longer available").
+ */
+export function isMissingListing(input: { title?: string | null; text?: string | null }): boolean {
+  const title = cleanupText(input.title);
+  const sample = `${title}\n${String(input.text ?? "").slice(0, 1400)}`;
+  if (/^(?:\s*(?:404|410)\b)/.test(title)) return true;
+  return /\b(?:page not found|404\s*(?:error|not found|page)|410\s*(?:gone|page no longer available)|this page (?:does not exist|isn't available|is not available)|job (?:posting )?(?:not found|was removed|has been removed|is no longer available)|position (?:not found|is no longer available)|vacancy (?:not found|is no longer available))\b/i.test(sample);
+}
+
+function cleanupText(value: string | null | undefined): string {
+  return (value ?? "").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Canonical key for a listing URL: strips tracking params, trailing slash and
+ * board apply suffixes so Lever's `/apply` and Ashby's `/application` variants
+ * collapse to one vacancy.
+ */
+export function listingKey(url: string | null | undefined): string | null {
+  const normalized = normalizeListingUrl(url);
+  if (!normalized) return null;
+  try {
+    const parsed = new URL(normalized);
+    parsed.hostname = parsed.hostname.toLowerCase();
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    const last = segments[segments.length - 1]?.toLowerCase();
+    if (last === "apply" || last === "application") {
+      segments.pop();
+      parsed.pathname = `/${segments.join("/")}`;
+    }
+    return parsed.toString().replace(/\/$/, "");
+  } catch {
+    return normalized;
+  }
 }
 
 const GENERIC_COMPANY_SLUGS = new Set(["jobs", "job", "careers", "career", "embed", "job-boards", "boards", "apply", "en", "us", "www"]);
@@ -206,10 +246,18 @@ function companyFromTitle(title: string): { title: string; company: string | nul
   }
   const dashMatch = /\s+[-–—]\s+(.+)$/.exec(clean);
   if (dashMatch && looksLikeCompany(dashMatch[1])) {
-    return {
-      title: clean.slice(0, dashMatch.index).trim() || clean,
-      company: cleanText(dashMatch[1]),
-    };
+    const left = clean.slice(0, dashMatch.index).trim() || clean;
+    const right = cleanText(dashMatch[1]);
+    // ATS pages (Lever, some Ashby pages) title the tab "Company - Role";
+    // structured boards title it "Role - Company". Decide by which side names
+    // the role, so we don't swap the company and the job title.
+    const roleWordRe = /\b(?:engineer|engineering|developer|designer|manager|analyst|scientist|executive|consultant|architect|administrator|specialist|director|officer|representative|coordinator|technician|writer|editor|accountant|recruiter|associate|intern|sales|marketing|operations|product|support|finance|counsel|sre|devops)\b/i;
+    const leftIsRole = roleWordRe.test(left);
+    const rightIsRole = roleWordRe.test(right);
+    if (rightIsRole && !leftIsRole) {
+      return { title: right, company: left };
+    }
+    return { title: left, company: right };
   }
   return { title: clean || "Untitled listing", company: null };
 }
@@ -322,8 +370,130 @@ export function buildBoardQuery(board: JobBoard, role: string, location: string,
   return parts.join(" ").replace(/\s+/g, " ").trim().slice(0, 300);
 }
 
-export function buildFallbackJobQuery(role: string, location: string, remote: boolean): string {
-  return `${role} ${location} ${remote ? "remote" : ""} job hiring`.replace(/\s+/g, " ").trim().slice(0, 300);
+/**
+ * Board-targeted fallback queries used only when the primary board scan
+ * returned too few validated vacancies. They stay on real job-board hosts
+ * instead of a broad web query (which only surfaces aggregator search pages).
+ */
+export function buildFallbackBoardQueries(role: string, location: string, remote: boolean): string[] {
+  const roleTerm = quotedTerm(role);
+  const locationTerm = location ? quotedTerm(location) : "";
+  const queries = [
+    `${roleTerm} ${locationTerm} job site:job-boards.greenhouse.io OR site:jobs.lever.co OR site:jobs.ashbyhq.com`,
+    `${roleTerm} ${locationTerm} job site:workatastartup.com OR site:wellfound.com OR site:boards.greenhouse.io`,
+  ];
+  if (remote || location) {
+    queries.push(`${roleTerm} ${location ? locationTerm : "remote"} job site:jobs.ashbyhq.com OR site:jobs.lever.co OR site:job-boards.greenhouse.io`);
+  }
+  return queries.map((query) => query.replace(/\s+/g, " ").trim().slice(0, 300));
+}
+
+export type ListingLevel = "intern" | "junior" | "mid" | "senior" | "lead";
+
+const LEVEL_RANK: Record<ListingLevel, number> = { intern: 0, junior: 1, mid: 2, senior: 3, lead: 4 };
+
+/** Level named by a listing title, or null when the title is unleveled. */
+export function listingLevel(title: string | null | undefined): ListingLevel | null {
+  const text = cleanListingTitle(title ?? "");
+  if (/\b(?:intern|internship|co[- ]?op)\b/i.test(text)) return "intern";
+  if (/\b(?:staff|principal|lead|head of|director|vp|vice president|chief|cto|architect)\b/i.test(text)) return "lead";
+  if (/\b(?:senior|sr\.?)\b/i.test(text)) return "senior";
+  if (/\b(?:new grad(?:uate)?|graduate|entry[- ]?level|early[- ]?career|junior|jr\.?|associate)\b/i.test(text)) return "junior";
+  if (/\b(?:mid[- ]?level|midlevel|intermediate)\b/i.test(text)) return "mid";
+  return null;
+}
+
+/**
+ * Whether a listing's seniority fits the candidate. A mid-level candidate is
+ * not shown intern/new-grad/early-career roles or staff/principal roles; an
+ * unleveled title is kept because the body may still set the bar.
+ */
+export function levelFitsCandidate(
+  level: ListingLevel | null,
+  seniority: ListingLevel | null,
+  _years: number | null = null,
+): boolean {
+  if (!level || !seniority) return true;
+  const candidate = LEVEL_RANK[seniority];
+  const listing = LEVEL_RANK[level];
+  return listing >= candidate && listing <= candidate + 1;
+}
+
+const ROLE_SYNONYMS: Record<string, string[]> = {
+  engineer: ["engineer", "developer", "engineering", "swe", "programmer"],
+  developer: ["developer", "engineer", "programmer"],
+  designer: ["designer", "design"],
+  manager: ["manager", "lead", "head"],
+  analyst: ["analyst", "analytics"],
+  scientist: ["scientist", "science"],
+  executive: ["executive", "sales", "account"],
+  consultant: ["consultant", "consulting"],
+};
+
+/** True when a listing title plausibly matches the candidate's search-brief role. */
+export function titleMatchesRole(title: string | null | undefined, role: string): boolean {
+  const tokens = roleTokens(role);
+  if (!tokens.length) return true;
+  const cleanTitle = cleanListingTitle(title ?? "");
+  if (!cleanTitle || cleanTitle === "Untitled listing") return false;
+  return tokens.some((token) => {
+    const variants = [token, ...(ROLE_SYNONYMS[token] ?? [])];
+    return variants.some((variant) => mentionsSkill(cleanTitle, variant));
+  });
+}
+
+/** True when a fetched URL was redirected to a board index/error page instead of a vacancy. */
+export function isBoardIndexFinalUrl(originalUrl: string, finalUrl: string | null | undefined): boolean {
+  if (!finalUrl) return false;
+  if (/[?&](?:error=true|error=1)\b/i.test(finalUrl)) return true;
+  const originalBoard = boardForUrl(originalUrl);
+  const finalBoard = boardForUrl(finalUrl);
+  if (!originalBoard) return false;
+  if (!finalBoard) return true;
+  if (finalBoard.id !== originalBoard.id) return true;
+  return !isBoardListingUrl(finalBoard, finalUrl);
+}
+
+/** Drop board chrome prefixes ("Jobs at Affirm") that Firecrawl sometimes returns as a title. */
+export function usableListingTitle(title: string | null | undefined): string | null {
+  const clean = cleanText(title);
+  if (!clean) return null;
+  if (/^(?:jobs?|careers?|open roles?|job openings?)\s+(?:at|@)\b/i.test(clean)) return null;
+  return clean;
+}
+
+/** Listing title recovered from a fetched page or its first readable heading/line. */
+export function listingTitleFromPage(pageTitle: string | null | undefined, pageText: string, fallbackTitle?: string | null): string {
+  const direct = usableListingTitle(pageTitle) ?? usableListingTitle(fallbackTitle);
+  if (direct) return direct;
+  for (const rawLine of String(pageText ?? "").replace(/\r\n?/g, "\n").split("\n")) {
+    const line = rawLine.replace(/^#{1,6}\s*/, "").replace(/[ \t\u00a0]+/g, " ").trim();
+    if (line.length < 4 || line.length > 140) continue;
+    if (/^(?:apply|about|who we are|benefits|equal opportunity|cookie|sign in|home|jobs? at\b)/i.test(line)) continue;
+    return line;
+  }
+  return cleanText(fallbackTitle) || "Untitled listing";
+}
+
+/** Build a parsed listing from a fetched page (title/text) for a board candidate. */
+export function parseFetchedBoardListing(
+  result: SearchResult,
+  board: JobBoard,
+  page: { title?: string | null; text?: string | null },
+  intakeLocation: string | null = null,
+): ParsedBoardJob {
+  const pageText = String(page.text ?? "");
+  const title = listingTitleFromPage(page.title, pageText, result.title);
+  const cleanedSnippet = cleanBoardSnippet(pageText, 320);
+  const parsed = parseBoardListing(
+    { ...result, title, snippet: cleanedSnippet || result.snippet },
+    board,
+    intakeLocation,
+  );
+  if (parsed.title === "Untitled listing") {
+    parsed.title = cleanListingTitle(title);
+  }
+  return parsed;
 }
 
 export function normalizeListingUrl(url: string | null | undefined): string | null {

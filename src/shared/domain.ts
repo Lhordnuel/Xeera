@@ -959,8 +959,31 @@ export interface SolutionAngle {
   evidence_basis: Array<{ skill: string; status: EvidenceStatus; note: string }>;
   /** Requirements quoted from the job listing, each tied to a citation. */
   job_needs: Array<{ text: string; quote: string; citation_id: string }>;
+  /** Cited customer/community complaints the solution should address (verbatim quotes only). */
+  customer_pain_points?: CustomerPainPoint[];
   /** What is not verified yet and must not be overclaimed. */
   cautions: string[];
+}
+
+export interface CustomerPainPoint {
+  id: string;
+  /** Short label clipped from the verbatim quote. */
+  text: string;
+  /** Verbatim sentence from a fetched review or community page. */
+  quote: string;
+  citation_id: string;
+  source: "customer_review" | "community";
+}
+
+export interface CandidateQuestion {
+  id: string;
+  question: string;
+  /** Short reason Xeera asks this (cited customer pain point, listing requirement, etc.). */
+  why: string;
+  basis: "customer_pain" | "listing_requirement";
+  citation_id: string | null;
+  /** The candidate's answer; null until saved. */
+  answer: string | null;
 }
 
 export interface CompanyFirmographics {
@@ -1039,6 +1062,10 @@ export interface CompanyResearchReport {
   solution_angle: SolutionAngle;
   citations: Citation[];
   sources: ResearchSource[];
+  /** Questions Xeera asks the candidate about solving the company's cited problems before drafting the pitch. */
+  candidate_questions?: CandidateQuestion[];
+  /** True when the candidate chose to skip the questions and go straight to a pitch. */
+  candidate_questions_skipped?: boolean;
   /** Outreach enrichment (firmographics + suggested contacts) from configured providers. */
   enrichment?: OutreachEnrichment | null;
   disclosure: string;
@@ -1085,6 +1112,8 @@ export interface PitchDraft {
   approach?: string | null;
   /** The candidate's own direction from the focus solution chat, when one exists. */
   talent_direction?: string | null;
+  /** The candidate's answers to Xeera's research questions, used in the email. */
+  solution_answers_used?: Array<{ question: string; answer: string }>;
   /** Which writer produced the email copy (deterministic template or a model). */
   model?: { provider: string; model: string; used_for: string } | null;
   /** The Vaultio Verified profile attached to the pitch (footer in the email + card attachment). */
@@ -1296,6 +1325,11 @@ export interface ResearchReportCard {
   report: CompanyResearchReport;
 }
 
+export interface ResearchQuestionsCard {
+  type: "research_questions";
+  research: CompanyResearchReport;
+}
+
 export interface PitchCard {
   type: "pitch";
   pitch: PitchDraft;
@@ -1335,6 +1369,7 @@ export type MessageCard =
   | VerificationReportCard
   | JobsCard
   | ResearchReportCard
+  | ResearchQuestionsCard
   | PitchCard
   | ScheduleCard
   | MissionProgressCard

@@ -82,14 +82,28 @@ snapshots, its own workflow state, approvals and audit trail locally (SQLite).
    listings only) or **across the net** (public job boards — Wellfound, YC Work
    at a Startup, Jobberman, Greenhouse, Lever, Ashby and more as fallback — via
    the configured search provider: Firecrawl / Tavily / Brave / Serper). It
-   never mixes the two or scans before the choice. Across the net scans every
-   board and picks your **top 3 fits** (Vaultio jobs keeps up to 5 matches), with
-   visible reasons and fit scores instead of dumping every hit. Company research runs separate queries
-   for the company overview, role, employee reviews (Glassdoor/Indeed/
-   AmbitionBox), customer reviews (Trustpilot/G2/Capterra), LinkedIn, X/Reddit
-   and news, balances page fetches across those categories, and quotes only
-   verbatim passages from fetched pages. With no search provider configured,
-   research says so and stays limited to the job listing. Optional enrichment
+   never mixes the two or scans before the choice. Conversational intake answers
+   (“i am looking for a software engineering role in san fransico”, hybrid/
+   relocate, “mid level 4 years”) are normalized into a clean role phrase, city,
+   seniority and skill list before querying (`talent/searchBrief.ts`). Across
+   the net scans board-targeted queries, rejects aggregator/non-board hosts,
+   fetches the top board listings to confirm each page is open, single-vacancy
+   and the right role (dropping 404/410/closed/redirect-to-index pages), and
+   picks your **top 3 fits** (Vaultio jobs keeps up to 5 matches), with visible
+   reasons and fit scores instead of dumping every hit. Company research runs
+   separate queries for the company overview, role, employee reviews (Glassdoor/
+   Indeed/AmbitionBox), customer reviews (Trustpilot/G2/Capterra), LinkedIn,
+   X/Reddit and news, balances page fetches across those categories, and quotes
+   only verbatim passages from fetched pages. Customer-complaint sentences from
+   fetched review/community pages are extracted as separate cited pain points
+   (employee-review hosts only count with explicit customer/product context).
+   Before the pitch, Xeera asks the candidate up to three deterministic
+   questions — up to two on how they would solve the top cited customer pain
+   points plus one on the top listing requirement — and skips straight to the
+   draft on request. Saved answers are the candidate's own proposed approach
+   (stored on the report, never upgraded to verified evidence) and are passed
+   into the pitch prompt and deterministic draft. With no search provider
+   configured, research says so and stays limited to the job listing. Optional enrichment
    providers (Sprout Data firmographics, Hunter and Monid.ai suggested public
    contacts, Firecrawl/Monid page-fetch fallbacks) attach a company profile,
    suggested outreach contacts, and up to three public decision-makers likely to
