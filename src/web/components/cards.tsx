@@ -1016,7 +1016,7 @@ export function PitchCardView({ pitch: initialPitch, actions }: { pitch: PitchDr
       {recipientDrafts.length > 0 ? (
         <details className="card-block details">
           <summary>
-            <h4>Personalised versions for {recipientDrafts.length} {recipientDrafts.length === 1 ? "person" : "people"}</h4>
+            <h4>Suggested contacts &amp; personalised drafts ({recipientDrafts.length})</h4>
           </summary>
           <div className="grounding-body">
             <ul className="recipient-list">

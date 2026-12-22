@@ -43,6 +43,7 @@ import type { ScheduleService } from "../schedules/service";
 import { FOCUS_PHILOSOPHY, WEEKLY_FOCUS_SIZE, WEEKLY_PITCH_CAP } from "../talent/focus";
 import { TalentError, type TalentService } from "../talent/service";
 import { VaultioApiError } from "../vaultio/client";
+import { buildEnrichmentChatContext } from "./enrichmentContext";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -2204,6 +2205,12 @@ export class ChatService {
           `Shared public opportunities waiting for them: ${freshOpportunities.slice(0, 3).map((item) => `${item.title}${item.company ? ` at ${item.company}` : ""}`).join("; ")}. They can say “show shared opportunities” to see them.`,
         ];
       }
+      const latestResearchForChat = await this.talent.latestResearch(organizationId);
+      const latestPitchForChat = await this.talent.latestPitch(organizationId);
+      stepContext = [
+        ...stepContext,
+        ...buildEnrichmentChatContext(latestResearchForChat, latestPitchForChat),
+      ];
       const system = this.workspaceSystemPrompt("talent", [
         `Current step in the talent flow: ${view.step}. Background (not something to recite): ${deterministic}`,
         ...(briefParts ? [`Search brief: ${briefParts}.`] : []),
@@ -2574,7 +2581,7 @@ export class ChatService {
 
   private pitchIntro(pitch: PitchDraft): string {
     const recipientNote = pitch.recipient_drafts?.length
-      ? ` I also drafted personalised versions for ${pitch.recipient_drafts.length} suggested decision-maker${pitch.recipient_drafts.length === 1 ? "" : "s"}.`
+      ? ` I also found ${pitch.recipient_drafts.length} suggested public contact${pitch.recipient_drafts.length === 1 ? "" : "s"} and drafted personalised versions — expand "Suggested contacts & personalised drafts" in the card.`
       : "";
     if (pitch.status === "approved") {
       return "Approved — **draft ready, not sent by Xeera**. Use the pitch card to copy it, download it, or open it in your own mail app. Xeera has no mailbox access and did not send anything.";
