@@ -145,7 +145,17 @@ export function focusWarningForPitch(args: {
     if (company && item.company) return company.trim().toLowerCase() === item.company.trim().toLowerCase();
     return item.roleTitle.trim().toLowerCase() === roleTitle.trim().toLowerCase();
   });
-  if (inFocus && pitchCountThisWeek <= WEEKLY_FOCUS_SIZE) return null;
+  if (inFocus) {
+    if (pitchCountThisWeek <= WEEKLY_FOCUS_SIZE) return null;
+    const remainingInFocus = Math.max(0, WEEKLY_PITCH_CAP - pitchCountThisWeek);
+    return [
+      `Reality check: you're now at ${pitchCountThisWeek} of ${WEEKLY_PITCH_CAP} pitch drafts this week — even for a focus company, that's a lot of drafts in one week.`,
+      `More pitches means less research per company, thinner tailoring and weaker follow-up — which is exactly how good candidates get overlooked. ${FOCUS_PHILOSOPHY}`,
+      remainingInFocus > 0
+        ? `You have ${remainingInFocus} draft${remainingInFocus === 1 ? "" : "s"} left before Xeera's hard weekly cap of ${WEEKLY_PITCH_CAP} (resets Monday).`
+        : `That uses the last of this week's ${WEEKLY_PITCH_CAP} drafts — the cap resets Monday.`,
+    ].join(" ");
+  }
 
   const remaining = Math.max(0, WEEKLY_PITCH_CAP - pitchCountThisWeek);
   const label = company ? `${company}` : `this ${roleTitle} role`;

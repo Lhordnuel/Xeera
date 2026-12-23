@@ -44,6 +44,7 @@ import { FOCUS_PHILOSOPHY, WEEKLY_FOCUS_SIZE, WEEKLY_PITCH_CAP } from "../talent
 import { TalentError, type TalentService } from "../talent/service";
 import { VaultioApiError } from "../vaultio/client";
 import { buildEnrichmentChatContext } from "./enrichmentContext";
+import { buildTalentStateContext } from "./stateContext";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -520,7 +521,7 @@ function parseRoleDraft(content: string, mode: "create" | "update"): { fields: R
 const FOLLOW_UP_RE = /\b(follow[- ]?up|nudge|remind|chase|ping)\b/i;
 const FOLLOW_UP_WORDS_RE = /\b(assessment|assessments?|invite[sd]?|invitation[s]?|candidate[s]?|applicant[s]?|pending|them|yet to|haven'?t|hasn'?t|has not|not (?:yet )?(?:taken|started|completed))\b/i;
 const STATUS_WORDS_RE = /\b(who|which|status|progress|pending|yet to|hasn'?t|has not|haven'?t|have not|not (?:yet )?(?:taken|started|completed))\b/i;
-const ASSESSMENT_WORDS_RE = /\b(assessment|assessments|invite[sd]?|invitation[s]?|follow[- ]?up|completed|taken|started|pending candidates?)\b/i;
+const ASSESSMENT_WORDS_RE = /\b(?:assessment|assessments|invite[sd]?|invitation[s]?|follow[- ]?up)\b|\b(?:who|which)\b[^.!?]{0,30}\b(?:hasn'?t|has not|haven'?t|have not|not yet|pending)\b[^.!?]{0,20}\b(?:taken|started|completed)\b|\b(?:taken|started|completed)\s+the\s+assessment\b/i;
 
 // ---------------------------------------------------------------------------
 // Talent-flow intents (deterministic, no model required)
@@ -678,7 +679,11 @@ export function parseScheduleRequest(content: string): ParsedSchedule | null {
     day_of_week = dayMatch >= 0 ? dayMatch : 1;
   }
   if (cadence === "monthly") {
-    const domMatch = /\b(?:on\s+(?:the\s+)?)?(\d{1,2})(?:st|nd|rd|th)?\b/i.exec(text);
+    // Remove clock times first so "every month on the 5th at 09:00" never captures "09".
+    const dateText = text
+      .replace(/\b\d{1,2}:\d{2}\b/g, " ")
+      .replace(/\b(?:at\s+)?\d{1,2}\s*(?:am|pm)\b/gi, " ");
+    const domMatch = /\b(?:on\s+(?:the\s+)?)?(\d{1,2})(?:st|nd|rd|th)?\b/i.exec(dateText);
     const parsed = domMatch ? Number(domMatch[1]) : 1;
     day_of_month = parsed >= 1 && parsed <= 28 ? parsed : 1;
   }
@@ -731,6 +736,8 @@ export function parseScheduleRequest(content: string): ParsedSchedule | null {
 
 function pickJobFromText(content: string, run: JobSourcingRun | null): string | null {
   if (!run || !run.jobs.length) return null;
+  const index = parseJobIndex(content);
+  if (index !== null) return run.jobs[index]?.id ?? null;
   const tokens = normalizeText(content)
     .split(" ")
     .filter((token) => token.length >= 4 && !["research", "company", "about", "please", "this", "that", "role", "jobs", "deep", "dive", "into", "look", "background", "check", "report"].includes(token));
@@ -740,6 +747,30 @@ function pickJobFromText(content: string, run: JobSourcingRun | null): string | 
     return tokens.some((token) => haystack.includes(token));
   });
   return matches.length === 1 ? matches[0].id : null;
+}
+
+/** 1-based job reference in chat: "research job 2", "research job #2", "the first one". */
+function parseJobIndex(content: string): number | null {
+  const match = /\b(?:job|role|listing|option|number|no\.?|#)\s*#?(\d{1,2})\b/i.exec(content)
+    ?? /\bresearch\s+(?:the\s+)?(\d{1,2})\b/i.exec(content);
+  if (match) {
+    const n = Number(match[1]);
+    return Number.isInteger(n) && n >= 1 ? n - 1 : null;
+  }
+  if (/\b(?:first|1st)\b/i.test(content)) return 0;
+  if (/\b(?:second|2nd)\b/i.test(content)) return 1;
+  if (/\b(?:third|3rd)\b/i.test(content)) return 2;
+  return null;
+}
+
+/** Strip generic pitch words to see whether the user named a specific company/role. */
+function explicitPitchTarget(content: string): string {
+  return content
+    .toLowerCase()
+    .replace(/\b(?:please|can you|could you|would you|draft|write|create|prepare|make|update|redo|a|an|the|my|me|for|to|pitch|cover letter|cover letter|application|intro|outreach email|application email|this|that|company|role|at|of|focus)\b/g, " ")
+    .replace(/\b\d+\b/g, " ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
 }
 
 export class ChatService {
@@ -910,12 +941,13 @@ export class ChatService {
    * Run a scheduled prompt as a fresh conversation through the same chat
    * orchestration (same guardrails). Returns a short summary for the schedule.
    */
-  async runPrompt(organizationId: string, userId: string, prompt: string, title: string): Promise<{ conversation_id: string; summary: string }> {
+  async runPrompt(organizationId: string, userId: string, prompt: string, title: string, options: { kind?: ScheduleKind } = {}): Promise<{ conversation_id: string; summary: string }> {
     const conversation = await this.createConversation(organizationId, userId, `Scheduled: ${title}`.slice(0, 120));
     // Scheduled job scans can't ask the source question interactively. Honour
     // an explicit source in the prompt ("find jobs across the net") and default
-    // to the candidate's own Vaultio jobs otherwise.
-    const scheduledScope = JOBS_RE.test(prompt) ? parseJobScope(prompt) ?? "vaultio" : null;
+    // to the candidate's own Vaultio jobs otherwise. Reminders never scan jobs
+    // just because the reminder text mentions "job search".
+    const scheduledScope = options.kind === "job_scan" && JOBS_RE.test(prompt) ? parseJobScope(prompt) ?? "vaultio" : null;
     const result = await this.postMessage(
       organizationId,
       userId,
@@ -923,6 +955,7 @@ export class ChatService {
       scheduledScope
         ? { content: prompt, action: "source_jobs", job_scope: scheduledScope }
         : { content: prompt },
+      { scheduledKind: options.kind },
     );
     const lastAssistant = [...result.messages].reverse().find((message) => message.role === "assistant");
     return {
@@ -936,6 +969,7 @@ export class ChatService {
     userId: string,
     conversationId: string,
     input: unknown,
+    options: { scheduledKind?: ScheduleKind } = {},
   ): Promise<{ conversation: ConversationSummary; messages: MessageView[]; mission: MissionView | null }> {
     const parsed = postMessageSchema.safeParse(input);
     if (!parsed.success) {
@@ -984,7 +1018,7 @@ export class ChatService {
 
     let mission: MissionView | null;
     try {
-      mission = await this.respond(organizationId, userId, conversation, parsed.data, userMessageId);
+      mission = await this.respond(organizationId, userId, conversation, parsed.data, userMessageId, options);
     } catch (error) {
       if (error instanceof ModelUnavailableError) {
         // No reply was produced: remove the unanswered user message so a retry
@@ -1007,10 +1041,11 @@ export class ChatService {
     conversation: ConversationRow,
     input: z.infer<typeof postMessageSchema>,
     userMessageId: string,
+    options: { scheduledKind?: ScheduleKind } = {},
   ): Promise<MissionView | null> {
     const accountType: AccountType = await this.integrations.workspaceAccountType(organizationId);
     if (accountType === "talent") {
-      await this.respondTalent(organizationId, userId, conversation, input, userMessageId);
+      await this.respondTalent(organizationId, userId, conversation, input, userMessageId, options);
       return null;
     }
     return this.respondRecruiter(organizationId, userId, conversation, input, userMessageId);
@@ -1248,7 +1283,29 @@ export class ChatService {
         });
       });
       if (matches.length === 1) {
-        await this.approvals.create(organizationId, userId, mission.id, { candidate_id: matches[0].external_candidate_id });
+        try {
+          await this.approvals.create(organizationId, userId, mission.id, { candidate_id: matches[0].external_candidate_id });
+          await this.assistant(
+            conversation.id,
+            `I've prepared an assessment invitation for **${matches[0].candidate_name ?? "that candidate"}** on **${mission.role_title ?? "the role"}**. Nothing is sent yet — open approvals, review it, approve it and confirm candidate consent; then Vaultio will create the invitation link and email it to the candidate.`,
+            [
+              { label: "Review approvals", kind: "open_approvals" },
+              { label: "Open report", kind: "open_report", mission_id: mission.id },
+            ],
+          );
+        } catch (error) {
+          if (error instanceof ApprovalError) {
+            await this.assistant(conversation.id, error.message, [{ label: "Open report", kind: "open_report", mission_id: mission.id }]);
+            return null;
+          }
+          if (error instanceof IntegrationError) {
+            await this.assistant(conversation.id, error.message, [{ label: "Reconnect Vaultio", kind: "connect" }], {
+              cards: [this.connectCard("company", integration)],
+            });
+            return null;
+          }
+          throw error;
+        }
         return null;
       }
       await this.assistant(
@@ -1268,8 +1325,13 @@ export class ChatService {
     const deterministic = greetings || content.length < 3
       ? "I'm Xeera, your recruiting work partner. Tell me which role to screen — for example, \"Screen the applicants for Senior Backend Engineer\" — and I'll build an evidence-labelled report. After you approve and confirm consent, I can email assessment invitations through Vaultio and follow up with anyone who hasn't started yet."
       : "I can screen a role's existing Vaultio applicants and produce an evidence-backed report, email assessment invitations after your approval and candidate consent, and follow up with anyone who hasn't completed the assessment yet. Tell me which role to start with.";
+    const recentMissions = (await this.missions.list(organizationId)).slice(0, 5);
+    const missionContext = recentMissions.length
+      ? [`Recent screening missions: ${recentMissions.map((mission) => `${mission.role_title ?? "Untitled role"} — ${mission.status}${mission.progress?.label ? ` (${mission.progress.label})` : ""}`).join("; ")}.`]
+      : [];
     const system = this.workspaceSystemPrompt("company", [
       `Vaultio connection: active${integration.external_account_name ? ` (${integration.external_account_name})` : ""}.`,
+      ...missionContext,
       "What you can do in this workspace: screen the applicants already on a Vaultio role and produce an evidence-backed report with honest labels (proven, partial, not shown, not assessed); prepare assessment invitations and follow-up reminders that only run after the recruiter approves and confirms candidate consent; create recurring check-ins; open reports, approvals or Settings.",
       "This message is free-form, not a workflow command. Respond as Xeera with a real reaction and your honest take first — push back if their premise is weak. Only bring up screening or a button when it's what they're actually after; don't funnel every message into 'tell me which role to screen', and don't end every reply with a question. If they do want to screen a role, ask which one (or point to the role chips) — don't start screening on your own.",
       "Leave them with something worth thinking about — a sharp observation, a useful distinction or a concrete suggestion — not a menu of buttons.",
@@ -1683,6 +1745,7 @@ export class ChatService {
     conversation: ConversationRow,
     input: z.infer<typeof postMessageSchema>,
     userMessageId: string,
+    options: { scheduledKind?: ScheduleKind } = {},
   ): Promise<void> {
     const content = input.content.trim();
     const action = input.action ?? null;
@@ -1998,7 +2061,10 @@ export class ChatService {
       const confirmedJobOffer = !action && !input.job_scope && !pendingScopeQuestion
         && AFFIRM_RE.test(content)
         && JOB_OFFER_RE.test(await this.lastAssistantText(conversation.id));
-      if (action === "source_jobs" || (!meta && JOBS_RE.test(content)) || confirmedJobOffer) {
+      const reminderMentionsJobSearch = options.scheduledKind === "reminder"
+        && !action && !input.job_scope && !chosenScope
+        && !/\b(?:find|scan|search(?:\s+for)?|look(?:ing)?\s+for)\b[^.!?]{0,30}\b(?:jobs?|roles?|openings?|matches?)\b/i.test(content);
+      if (!reminderMentionsJobSearch && (action === "source_jobs" || (!meta && JOBS_RE.test(content)) || confirmedJobOffer)) {
         if (chosenScope) {
           await this.talentSourceJobs(organizationId, userId, conversation.id, chosenScope);
         } else if (confirmedJobOffer || JUST_FIND_RE.test(content)) {
@@ -2027,6 +2093,31 @@ export class ChatService {
 
       if (action === "research_job" || input.job_id || (!meta && RESEARCH_RE.test(content))) {
         const run = await this.talent.latestRun(organizationId);
+        if (!input.job_id && (!action || action === "research_job")) {
+          const explicitIndex = parseJobIndex(content);
+          if (explicitIndex !== null) {
+            const picked = run?.jobs[explicitIndex];
+            if (!picked) {
+              const count = run?.jobs.length ?? 0;
+              await this.assistant(
+                conversation.id,
+                count
+                  ? `I only have ${count} sourced job${count === 1 ? "" : "s"} right now — pick one below or say “research job 1”${count > 1 ? ` through “research job ${count}”` : ""}.`
+                  : "There are no sourced jobs to research yet. Say “find jobs” first and I'll find some.",
+                run
+                  ? run.jobs.slice(0, 8).map((job, index) => ({
+                      label: `Research ${index + 1}: ${job.title.slice(0, 36)}${job.company ? ` — ${job.company}` : ""}`,
+                      kind: "research_job" as const,
+                      job_id: job.id,
+                    }))
+                  : [],
+              );
+              return;
+            }
+            await this.talentResearch(organizationId, userId, conversation.id, picked.id);
+            return;
+          }
+        }
         const jobId = input.job_id ?? pickJobFromText(content, run) ?? undefined;
         if (!jobId && run && run.jobs.length > 1 && !view.intake.selected_job_id) {
           await this.assistant(
@@ -2205,10 +2296,12 @@ export class ChatService {
           `Shared public opportunities waiting for them: ${freshOpportunities.slice(0, 3).map((item) => `${item.title}${item.company ? ` at ${item.company}` : ""}`).join("; ")}. They can say “show shared opportunities” to see them.`,
         ];
       }
+      const latestRunForChat = await this.talent.latestRun(organizationId);
       const latestResearchForChat = await this.talent.latestResearch(organizationId);
       const latestPitchForChat = await this.talent.latestPitch(organizationId);
       stepContext = [
         ...stepContext,
+        ...buildTalentStateContext({ run: latestRunForChat, research: latestResearchForChat, pitch: latestPitchForChat }),
         ...buildEnrichmentChatContext(latestResearchForChat, latestPitchForChat),
       ];
       const system = this.workspaceSystemPrompt("talent", [
@@ -2540,30 +2633,74 @@ export class ChatService {
         timezone_offset_minutes: options.timezone_offset_minutes,
       });
       const items = focus?.items ?? [];
-      if (items.length) {
-        const pos = parseFocusPosition(content);
-        let item: WeeklyFocusItemView | undefined;
-        if (pos) item = items.find((entry) => entry.position === pos);
-        if (!item && content) {
-          const lower = content.toLowerCase();
-          item = items.find((entry) =>
-            Boolean(entry.company && lower.includes(entry.company.toLowerCase()))
-            || lower.includes(entry.role_title.toLowerCase()),
+      const pos = parseFocusPosition(content);
+      const targetText = explicitPitchTarget(content);
+      let item: WeeklyFocusItemView | undefined;
+
+      if (pos) {
+        item = items.find((entry) => entry.position === pos);
+        if (!item) {
+          await this.assistant(
+            conversationId,
+            items.length
+              ? `I don't have a focus company #${pos} this week. Your focus list is: ${items.map((entry) => `#${entry.position} ${entry.company ?? entry.role_title}`).join(", ")}.`
+              : "There's no weekly focus list yet, so there's no focus company #" + pos + " to draft for. Say “show this week's focus” or name the company.",
+            [],
           );
+          return;
         }
-        // "draft my pitch" with a focus in place goes to the first focus
-        // company that doesn't have a pitch yet.
-        if (!item && !pos) item = items.find((entry) => !entry.pitch_id) ?? items[0];
-        if (item) {
-          if (item.research_report_id) {
-            targetResearchId = item.research_report_id;
-          } else if (item.opportunity_id) {
-            const report = await this.talent.researchOpportunity(organizationId, userId, item.opportunity_id);
-            targetResearchId = report.id;
-          } else if (item.sourced_job_id) {
-            const report = await this.talent.researchJob(organizationId, userId, { sourced_job_id: item.sourced_job_id });
-            targetResearchId = report.id;
-          }
+      }
+      if (!item && targetText) {
+        item = items.find((entry) => {
+          const company = entry.company?.trim().toLowerCase() ?? "";
+          const role = entry.role_title.trim().toLowerCase();
+          return (company && (targetText.includes(company) || company.includes(targetText)))
+            || role.includes(targetText);
+        });
+      }
+      if (!item && !pos && !targetText) {
+        // Generic "draft my pitch": use the first focus company without a pitch.
+        item = items.find((entry) => !entry.pitch_id) ?? items[0];
+      }
+      if (item) {
+        if (item.research_report_id) {
+          targetResearchId = item.research_report_id;
+        } else if (item.opportunity_id) {
+          const report = await this.talent.researchOpportunity(organizationId, userId, item.opportunity_id);
+          targetResearchId = report.id;
+        } else if (item.sourced_job_id) {
+          const report = await this.talent.researchJob(organizationId, userId, { sourced_job_id: item.sourced_job_id });
+          targetResearchId = report.id;
+        } else {
+          await this.assistant(
+            conversationId,
+            `I don't have a sourced job or research report for **${item.company ?? item.role_title}** yet. Say “show this week's focus” to see what's ready, or find jobs first.`,
+            [],
+          );
+          return;
+        }
+      } else if (targetText) {
+        // Explicit company/role that isn't in focus: only draft if we already
+        // researched that exact company; never silently substitute another one.
+        const researchList = await this.talent.listResearch(organizationId);
+        const matched = researchList.find((report) => {
+          const company = report.job.company?.trim().toLowerCase() ?? "";
+          const title = report.job.title.trim().toLowerCase();
+          if (company && (targetText.includes(company) || company.includes(targetText))) return true;
+          const tokens = targetText.split(/\s+/).filter((token) => token.length >= 4);
+          return tokens.some((token) => title.includes(token) || company.includes(token));
+        });
+        if (matched) {
+          targetResearchId = matched.id;
+        } else {
+          await this.assistant(
+            conversationId,
+            items.length
+              ? `I couldn't match that to a company I've researched. This week's focus is: ${items.map((entry) => `#${entry.position} ${entry.company ?? entry.role_title}`).join(", ")}. Say “draft pitch for focus N” — or research the company you mean first.`
+              : "I couldn't match that to a company I've researched yet. Research the company first, then I'll draft the pitch from its cited research.",
+            [],
+          );
+          return;
         }
       }
     }
@@ -2593,6 +2730,9 @@ export class ChatService {
   }
 
   private async respondTalentFailure(organizationId: string, conversationId: string, error: unknown): Promise<void> {
+    // A model outage must bubble to postMessage, which removes the unanswered
+    // user message and returns a retryable 503 instead of a fake assistant turn.
+    if (error instanceof ModelUnavailableError) throw error;
     const integration = await this.integrations.get(organizationId);
     const connectionCodes = ["integration_missing", "integration_revoked", "reauthorization_required", "missing_scope", "talent_account_required", "invalid_credentials"];
     if (error instanceof TalentError) {
@@ -2627,8 +2767,8 @@ export class ChatService {
       return;
     }
     console.error("[xeera] talent chat failure", error);
-    const message = error instanceof Error ? error.message : "Something went wrong.";
-    await this.assistant(conversationId, `I couldn't finish that: ${message}`, [], {
+    const message = "I couldn't finish that just now. Nothing was changed — try again in a moment.";
+    await this.assistant(conversationId, message, [], {
       cards: [{ type: "notice", tone: "error", title: "Something went wrong", detail: message }],
     });
   }

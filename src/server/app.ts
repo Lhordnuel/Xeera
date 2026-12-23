@@ -154,10 +154,10 @@ function sessionPayload(session: AuthSession) {
   };
 }
 
-export function createApp(services: AppServices): Hono<AppEnv> {
+export function createApp(services: AppServices, sharedLimiter?: MemoryRateLimiter): Hono<AppEnv> {
   const { db, config } = services;
   const app = new Hono<AppEnv>();
-  const limiter = new MemoryRateLimiter();
+  const limiter = sharedLimiter ?? new MemoryRateLimiter();
 
   const clientKey = (c: Context<AppEnv>): string => {
     const forwarded = c.req.header("x-forwarded-for");

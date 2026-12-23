@@ -430,12 +430,53 @@ const ROLE_SYNONYMS: Record<string, string[]> = {
   consultant: ["consultant", "consulting"],
 };
 
-/** True when a listing title plausibly matches the candidate's search-brief role. */
+const ROLE_FAMILIES: Record<string, string[]> = {
+  engineering: ["engineer", "engineering", "developer", "development", "programmer", "swe", "sde", "devops", "sre"],
+  design: ["designer", "design", "ux", "ui", "user experience", "user interface"],
+  product: ["product", "product manager", "product owner"],
+  sales: ["sales", "account executive", "account manager", "business development", "bd"],
+  marketing: ["marketing", "growth", "brand", "seo", "content marketing", "social media"],
+  data: ["data", "analytics", "analyst", "scientist", "data science", "machine learning", "ml", "ai"],
+  finance: ["finance", "financial", "accountant", "accounting", "bookkeeper", "controller"],
+  recruiting: ["recruiter", "recruiting", "recruitment", "talent", "human resources", "hr", "people operations"],
+  operations: ["operations", "ops", "coordinator", "administrator", "assistant"],
+  support: ["support", "customer service", "customer success"],
+  management: ["manager", "management", "director", "lead", "head", "vp", "vice president", "chief"],
+};
+
+function roleFamilies(text: string): Set<string> {
+  const clean = cleanListingTitle(text ?? "");
+  const families = new Set<string>();
+  for (const [family, variants] of Object.entries(ROLE_FAMILIES)) {
+    if (variants.some((variant) => mentionsSkill(clean, variant))) families.add(family);
+  }
+  return families;
+}
+
+/**
+ * True when a listing title plausibly matches the candidate's search-brief role.
+ * Uses role families rather than any shared token, so "Sales Engineer" never
+ * matches "Software Engineer" and "Marketing Manager" never matches "Product Manager".
+ */
 export function titleMatchesRole(title: string | null | undefined, role: string): boolean {
   const tokens = roleTokens(role);
   if (!tokens.length) return true;
   const cleanTitle = cleanListingTitle(title ?? "");
   if (!cleanTitle || cleanTitle === "Untitled listing") return false;
+  const roleFam = roleFamilies(role);
+  const titleFam = roleFamilies(cleanTitle);
+  if (roleFam.size) {
+    const shared = [...roleFam].filter((family) => titleFam.has(family));
+    const nonManagementRole = [...roleFam].filter((family) => family !== "management");
+    if (nonManagementRole.length) {
+      if (!shared.some((family) => family !== "management")) return false;
+    } else if (!shared.length) {
+      return false;
+    }
+    // A conflicting function family (e.g. "Sales Engineer" for a software role) rejects it.
+    if ([...titleFam].some((family) => !roleFam.has(family) && family !== "management")) return false;
+    return true;
+  }
   return tokens.some((token) => {
     const variants = [token, ...(ROLE_SYNONYMS[token] ?? [])];
     return variants.some((variant) => mentionsSkill(cleanTitle, variant));

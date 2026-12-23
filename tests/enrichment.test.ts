@@ -136,6 +136,12 @@ describe("enrichment configuration", () => {
       citations: [],
       jobDescription: "Built with https://example.com/tools and http://node.js/",
     })).toBeNull();
+    // Review sites are third-party: never the employer domain.
+    expect(deriveCompanyDomain({
+      company: "BrightSmile Software",
+      jobUrl: "https://wellfound.com/jobs/1001",
+      citations: [{ id: "c1", url: "https://www.trustpilot.com/review/brightsmile.co.uk", title: "BrightSmile Software Reviews", quote: "q", fetched_at: "2026-12-17T00:00:00.000Z", source_kind: "web_page" }],
+    })).toBeNull();
   });
 });
 

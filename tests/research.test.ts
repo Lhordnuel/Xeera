@@ -330,8 +330,15 @@ describe("search provider + page fetching", () => {
     expect(isPrivateHost("172.20.1.1")).toBe(true);
     expect(isPrivateHost("192.168.1.10")).toBe(true);
     expect(isPrivateHost("169.254.169.254")).toBe(true);
+    expect(isPrivateHost("100.64.0.1")).toBe(true);
+    expect(isPrivateHost("::ffff:127.0.0.1")).toBe(true);
+    expect(isPrivateHost("::ffff:7f00:1")).toBe(true);
+    expect(isPrivateHost("fd12:3456::1")).toBe(true);
+    expect(isPrivateHost("fe80::1")).toBe(true);
     expect(isPrivateHost("service.internal")).toBe(true);
     expect(isPrivateHost("example.com")).toBe(false);
+    expect(isPrivateHost("fda.gov")).toBe(false);
+    expect(isPrivateHost("fcbarcelona.com")).toBe(false);
     expect(isPrivateHost("172.32.0.1")).toBe(false);
 
     let called = false;
@@ -341,6 +348,33 @@ describe("search provider + page fetching", () => {
     await expect(fetchPage("file:///etc/passwd", { allowPrivateHosts: false, timeoutMs: 500, maxChars: 1000, fetchImpl: fakeFetch }))
       .rejects.toMatchObject({ code: "invalid_url" });
     expect(called).toBe(false);
+  });
+
+  it("validates redirect hops and never falls back after blocked hosts or 404/410", async () => {
+    const calls: string[] = [];
+    const redirectFetch = (async (url: any, init: any) => {
+      calls.push(String(url));
+      expect(init.redirect).toBe("manual");
+      return new Response(null, { status: 302, headers: { location: "http://127.0.0.1/admin" } });
+    }) as typeof fetch;
+    await expect(fetchPage("https://public.example/start", {
+      allowPrivateHosts: false, timeoutMs: 1000, maxChars: 1000, fetchImpl: redirectFetch,
+    })).rejects.toMatchObject({ code: "blocked_host" });
+    expect(calls).toEqual(["https://public.example/start"]);
+
+    const urls: string[] = [];
+    const missingFetch = (async (url: any) => {
+      urls.push(String(url));
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+    await expect(fetchPage("https://public.example/missing", {
+      allowPrivateHosts: false,
+      timeoutMs: 1000,
+      maxChars: 1000,
+      fetchImpl: missingFetch,
+      firecrawl: { apiKey: "k", baseUrl: "https://firecrawl.test", timeoutMs: 1000 },
+    })).rejects.toMatchObject({ code: "http_404" });
+    expect(urls.some((url) => url.includes("firecrawl"))).toBe(false);
   });
 
   it("returns null when no provider/key is configured or the provider name is unknown", () => {
@@ -478,7 +512,8 @@ describe("cited company research with a configured web provider", () => {
     expect(research.web_research_status).toBe("completed");
     expect(research.search_provider).toBe("tavily");
     expect(research.job.company).toBe("BrightSmile Software");
-    const researchRequests = web.searchRequests.slice(6);
+    // The first 7 research queries; any later search-only lead-fallback queries use site:linkedin.com/in.
+    const researchRequests = web.searchRequests.slice(6).filter((request) => !/site:linkedin\.com\/in/.test(request.query));
     expect(researchRequests).toHaveLength(7); // overview, role, two review queries, two social queries, news
     expect(researchRequests.every((request) => /BrightSmile Software/.test(request.query))).toBe(true);
     expect(researchRequests.some((request) => /site:glassdoor\.com OR site:indeed\.com/.test(request.query))).toBe(true);
@@ -525,7 +560,9 @@ describe("cited company research with a configured web provider", () => {
       expect(claim.quote).toBe(citation.quote);
       expect(citation.source_kind).toBe("web_page");
     }
-    expect(research.notices).toEqual([]);
+    // Search-only enrichment may add an honest "no public decision-maker" notice,
+    // but there must be no provider/fetch failure notices here.
+    expect(research.notices.filter((notice: string) => /failed|could not/i.test(notice))).toEqual([]);
     expect(research.disclosure).toMatch(/does not invent employer facts/i);
     expect(research.solution_angle.cautions.join(" ")).toMatch(/verbatim quote\(s\) from 2 fetched page\(s\)/);
     expect(research.solution_angle.summary).toMatch(/Vaultio-verified B2B Sales/);
@@ -1011,6 +1048,21 @@ describe("customer pain points and candidate questions", () => {
     });
     expect(community).toEqual([{ quote: redditComplaint, source: "community" }]);
 
+    // A review page about another company must not yield pain points for this company.
+    expect(extractCustomerPainQuotes("Acme Corp customers wish the dashboard were faster and manual.", {
+      company: "BrightSmile Software",
+      roleTitle: "Senior Account Executive",
+      skills: ["B2B Sales", "CRM"],
+      url: "https://www.trustpilot.com/review/acme.example",
+    })).toEqual([]);
+    // Vendor marketing copy is not a customer complaint.
+    expect(extractCustomerPainQuotes("BrightSmile Software customers want better reporting; our new release improves it for every clinic.", {
+      company: "BrightSmile Software",
+      roleTitle: "Senior Account Executive",
+      skills: ["B2B Sales", "CRM"],
+      url: "https://www.trustpilot.com/review/brightsmile.co.uk",
+    })).toEqual([]);
+
     // Employee reviews without a customer/product context are not customer pain points.
     const employeeGripe = "Management is disorganized and the bonus structure is frustratingly unclear.";
     expect(extractCustomerPainQuotes(employeeGripe, {
@@ -1367,5 +1419,26 @@ describe("talent verification report guidance", () => {
     expect(report.notices.join(" ")).toMatch(/No skills are labelled proven yet/i);
     expect(report.talent.id).toBe(TALENT_PROFILE_ID);
     expect(report.online_presence).toBeNull();
+  });
+
+  it("downgrades expired assessment evidence so it is never shown as proven", () => {
+    const profile = buildTalentProfile();
+    const evidence = buildTalentEvidence();
+    const report = buildTalentVerificationReport({
+      organizationId: "org",
+      reportId: "rep-expired",
+      generatedAt: "2027-12-06T10:00:00.000Z",
+      vaultioAppBaseUrl: "https://vaultio.tech/",
+      profile,
+      evidence,
+      nowMs: Date.parse("2027-12-06T10:00:00.000Z"),
+    });
+    const b2b = report.verified_skills.find((item) => item.skill === "B2B Sales");
+    expect(b2b?.status).toBe("partial");
+    expect(b2b?.summary).toMatch(/expired/i);
+    expect(report.strengths.some((line) => /B2B Sales/.test(line))).toBe(false);
+    const check = report.assessment_checks.find((item) => item.skill_names.includes("B2B Sales"));
+    expect(check?.expired).toBe(true);
+    expect(report.gaps.some((gap) => gap.skill === "B2B Sales" && gap.status === "partial")).toBe(true);
   });
 });

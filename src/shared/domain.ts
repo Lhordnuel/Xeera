@@ -436,6 +436,9 @@ export interface ApprovalFollowUpCandidate {
   candidate_id: string;
   candidate_name: string;
   delivery_id?: string;
+  /** Each candidate's own invitation id; never reuse another candidate's. */
+  invitation_id?: string | null;
+  role_id?: string | null;
 }
 
 export interface ApprovalFollowUpOutcome {

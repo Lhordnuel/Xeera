@@ -1241,20 +1241,26 @@ export class ApprovalService {
             kind: "assessment_follow_up",
           },
         });
+        const invitationId = typeof candidate.invitation_id === "string" && candidate.invitation_id
+          ? candidate.invitation_id
+          : null;
+        if (!invitationId) {
+          throw new ApprovalError("invalid_payload", "A follow-up candidate is missing their own invitation id.");
+        }
         try {
           const delivered = await executor.run<VaultioFollowUpEmailResult>(
             "vaultio.send_follow_up",
             {
-              invitation_id: payload.invitation_id,
-              role_id: payload.role_id,
+              invitation_id: invitationId,
+              role_id: candidate.role_id ?? payload.role_id,
               candidate_id: candidate.candidate_id,
               custom_message: payload.custom_message ?? null,
             },
             {
               idempotencyKey: `approval:${row.id}:followup:${candidate.candidate_id}`,
               input: {
-                invitation_id: payload.invitation_id,
-                role_id: payload.role_id,
+                invitation_id: invitationId,
+                role_id: candidate.role_id ?? payload.role_id,
                 candidate_id: candidate.candidate_id,
                 custom_message: payload.custom_message ?? null,
               },
@@ -1510,6 +1516,7 @@ export class ApprovalService {
       throw new ApprovalError("validation_error", "custom_message must be at most 2000 characters.");
     }
     const firstDelivery = deliveries.find((delivery) => delivery.id === eligible[0].delivery_id) ?? deliveries[0];
+    const deliveryById = new Map(deliveries.map((delivery) => [delivery.id, delivery]));
     const payload = {
       kind: "assessment_follow_up",
       role_id: firstDelivery.role_id,
@@ -1519,6 +1526,9 @@ export class ApprovalService {
         candidate_id: item.candidate_id,
         candidate_name: item.candidate_name,
         delivery_id: item.delivery_id,
+        // Each candidate gets their own invitation link; never reuse the first one.
+        invitation_id: deliveryById.get(item.delivery_id)?.invitation_id ?? null,
+        role_id: deliveryById.get(item.delivery_id)?.role_id ?? firstDelivery.role_id,
       })),
       custom_message: customMessage,
       consent_note: "These candidates were invited after recorded candidate consent and have not completed the assessment yet.",

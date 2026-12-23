@@ -356,16 +356,18 @@ export class MorningBriefService {
     if (fresh.length) {
       lines.push("## New opportunities shared with you");
       lines.push("Matched to your brief and evidence from public job listings — no one else's profile or private data is attached.");
-      for (const item of fresh.slice(0, 4)) {
+      fresh.slice(0, 4).forEach((item, index) => {
         const where = [item.company, item.location].filter(Boolean).join(" · ");
         lines.push(`• **${item.title}**${where ? ` — ${where}` : ""}${item.match_reasons[0] ? ` · ${item.match_reasons[0]}` : ""}`);
-        actions.push({
-          label: `Research ${item.title.slice(0, 30)}${item.company ? ` — ${item.company.slice(0, 20)}` : ""}`,
-          kind: "research_opportunity",
-          prompt: `Research opportunity ${item.opportunity_id}`,
-        });
-      }
-      if (fresh.length > 2) actions.splice(2, actions.length - 2);
+        // Keep at most two opportunity buttons so focus actions are never truncated.
+        if (index < 2) {
+          actions.push({
+            label: `Research ${item.title.slice(0, 30)}${item.company ? ` — ${item.company.slice(0, 20)}` : ""}`,
+            kind: "research_opportunity",
+            prompt: `Research opportunity ${item.opportunity_id}`,
+          });
+        }
+      });
     }
 
     lines.push("## Pitches");
@@ -383,8 +385,13 @@ export class MorningBriefService {
     }
 
     if (!report) {
+      const integration = await this.integrations.get(organizationId);
+      const connected = integration?.status === "active";
       lines.push("## Next step");
-      lines.push("Connect Vaultio and say “refresh my report” so every pitch can lead with your proven skills — and never claim what isn't verified.");
+      lines.push(connected
+        ? "Say “refresh my report” so your report reads your latest Vaultio evidence — every pitch stays limited to what's actually verified."
+        : "Connect Vaultio and say “refresh my report” so every pitch can lead with your proven skills — and never claim what isn't verified.");
+      if (!connected) actions.push({ label: "Connect Vaultio", kind: "connect" });
     }
 
     const summaryLine = focus && focus.items.length

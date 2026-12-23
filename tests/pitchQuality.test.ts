@@ -167,6 +167,20 @@ describe("model pitch copy guardrails", () => {
     );
     expect(validatePitchCopy(unproven, COPY_CTX)).toEqual({ ok: false, reason: "unproven_claim" });
 
+    const partialAsProven = goodCopy();
+    partialAsProven.body = partialAsProven.body.replace(
+      "I bring proven TypeScript and React from verified assessments",
+      "I bring proven Supabase skills and proven TypeScript from verified assessments",
+    );
+    expect(validatePitchCopy(partialAsProven, COPY_CTX)).toEqual({ ok: false, reason: "overclaim" });
+
+    const partialIsVerified = goodCopy();
+    partialIsVerified.body = partialIsVerified.body.replace(
+      "I bring proven TypeScript and React from verified assessments",
+      "Supabase is verified in my work, alongside proven TypeScript",
+    );
+    expect(validatePitchCopy(partialIsVerified, COPY_CTX)).toEqual({ ok: false, reason: "overclaim" });
+
     const url = goodCopy();
     url.body = url.body.replace("Best,", "See https://example.com for more.\n\nBest,");
     expect(validatePitchCopy(url, COPY_CTX)).toEqual({ ok: false, reason: "contains_url" });

@@ -523,7 +523,15 @@ export class TalentService {
     const hasBoard = picked.some((job) => job.source === "web_search" && Boolean(job.board));
     if (!hasBoard && picked.length) {
       const boardCandidate = scored.find(({ job }) => job.source === "web_search" && Boolean(job.board) && !picked.includes(job));
-      if (boardCandidate) picked[picked.length - 1] = boardCandidate.job;
+      if (boardCandidate) {
+        const replacement = boardCandidate.job;
+        const replacementScore = Math.round(boardCandidate.score);
+        replacement.fit_score = replacementScore;
+        replacement.match_reasons = (replacement.match_reasons.length
+          ? [...replacement.match_reasons]
+          : [`Fit score ${replacementScore} for this search brief`]).slice(0, 4);
+        picked[picked.length - 1] = replacement;
+      }
     }
     return picked;
   }
@@ -1161,16 +1169,24 @@ export class TalentService {
           .filter(Boolean)
           .join("\n")
           .trim();
-        if (isClosedListing({ title: page.title, snippet: text.slice(0, 2000) })) {
+        const finalUrl = page.final_url ?? job.url;
+        const redirectedToIndex = isBoardIndexFinalUrl(job.url, page.final_url)
+          || isLikelyJobSearchPage({ title: page.title ?? job.title, url: finalUrl });
+        if (redirectedToIndex) {
+          job.listing_kind = "search_result";
+          extraNotices.push("The listing link now points at a job-board index or search page rather than one vacancy, so the research only uses the saved search snippet. Confirm the listing is still live before applying.");
+        } else if (isMissingListing({ title: page.title ?? job.title, text })) {
+          job.listing_kind = "search_result";
+          extraNotices.push("The listing page looks removed or unavailable, so the research only uses the saved search snippet. Confirm the vacancy is still live before applying.");
+        } else if (isClosedListing({ title: page.title ?? job.title, snippet: text.slice(0, 2000) })) {
           // The board page says the role is closed/filled — don't quote it as a live listing.
-          job.listing_kind = job.listing_kind ?? "search_result";
+          job.listing_kind = "search_result";
           extraNotices.push("The listing page says this role is closed or no longer open, so the research only uses the search snippet. Confirm the vacancy is still live before applying.");
         } else if (text.length >= 80) {
           job.description = text.slice(0, 6000);
           job.snippet = text.replace(/\s+/g, " ").slice(0, 240);
           job.retrieved_at = page.fetched_at;
           job.listing_kind = "web_page";
-          await this.db.run(`UPDATE sourced_jobs SET job = ? WHERE id = ? AND organization_id = ?`, JSON.stringify(job), job.id, organizationId);
         } else {
           job.listing_kind = "search_result";
           extraNotices.push("The listing page was fetched but had too little readable text, so the listing citation uses the search-result snippet.");
@@ -1184,6 +1200,7 @@ export class TalentService {
           extraNotices.push(`Could not fetch the listing page (${reason}) and no search snippet was available, so role requirements could not be quoted.`);
         }
       }
+      await this.db.run(`UPDATE sourced_jobs SET job = ? WHERE id = ? AND organization_id = ?`, JSON.stringify(job), job.id, organizationId);
     }
 
     let talentReport = await this.latestReport(organizationId);
@@ -1998,13 +2015,18 @@ export class TalentService {
         plan = null;
       }
     }
-    const updatedPlan: FocusSolutionPlan | null = plan
-      ? { ...plan, refinements: [...(plan.refinements ?? []), clean].slice(-6) }
-      : null;
+    if (!plan) {
+      throw new TalentError(
+        "solution_not_ready",
+        "That focus company doesn't have a solution plan yet, so there's nothing to refine. Ask Xeera to show this week's focus or research the company first.",
+        409,
+      );
+    }
+    const updatedPlan: FocusSolutionPlan = { ...plan, refinements: [...(plan.refinements ?? []), clean].slice(-6) };
     const timestamp = nowIso();
     await this.db.run(
       `UPDATE talent_focus_companies SET solution_plan = ?, updated_at = ? WHERE id = ? AND organization_id = ?`,
-      updatedPlan ? JSON.stringify(updatedPlan) : null,
+      JSON.stringify(updatedPlan),
       timestamp,
       item.id,
       organizationId,
@@ -2102,7 +2124,16 @@ export class TalentService {
     }
     intake = await this.getIntake(organizationId, userId);
     let talentReport = await this.latestReport(organizationId);
-    if (!talentReport) talentReport = await this.generateVerificationReport(organizationId, userId);
+    if (!talentReport) {
+      try {
+        talentReport = await this.generateVerificationReport(organizationId, userId);
+      } catch (error) {
+        // Draft with no evidence basis rather than blocking on Vaultio; the pitch
+        // labels gaps honestly and never claims unverified skills.
+        console.warn("[xeera] pitch continuing without a verified report", error);
+        talentReport = null;
+      }
+    }
 
     // Strict weekly rules: one pitch per company per week, hard cap of 10
     // pitch drafts per week, and a plain-language warning when going beyond
@@ -2154,7 +2185,8 @@ export class TalentService {
 
     const focusPlan = focusMatch?.solution_plan ? parseJson<FocusSolutionPlan | null>(focusMatch.solution_plan, null) : null;
     const talentDirection = focusPlan?.refinements?.length ? focusPlan.refinements.join("; ") : null;
-    const talentName = talentReport.talent.full_name ?? "there";
+    const userRow = await this.db.get<{ display_name: string | null }>(`SELECT display_name FROM users WHERE id = ?`, userId);
+    const talentName = talentReport?.talent.full_name?.trim() || userRow?.display_name?.trim() || "The candidate";
     const basePitch = buildPitchDraft({
       organizationId,
       userId,

@@ -297,6 +297,10 @@ describe("job board sourcing helpers", () => {
     expect(titleMatchesRole("Staff Software Engineer, Solo", "Software Engineer")).toBe(true);
     expect(titleMatchesRole("Senior Account Executive", "Software Engineer")).toBe(false);
     expect(titleMatchesRole("Account Executive", "Senior Account Executive")).toBe(true);
+    expect(titleMatchesRole("Sales Engineer", "Software Engineer")).toBe(false);
+    expect(titleMatchesRole("Marketing Manager", "Product Manager")).toBe(false);
+    expect(titleMatchesRole("Full Stack Designer", "Full Stack Developer")).toBe(false);
+    expect(titleMatchesRole("Full-Stack Software Engineer (Remote)", "Full Stack Software Engineer")).toBe(true);
     expect(titleMatchesRole("Untitled listing", "Software Engineer")).toBe(false);
   });
 

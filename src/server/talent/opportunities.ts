@@ -1,4 +1,5 @@
 import type { EvidenceStatus, SourcedJob, TalentIntake } from "../../shared/domain";
+import { titleMatchesRole } from "./jobBoards";
 
 /**
  * Public listing data that may be shared across talent workspaces. Deliberately
@@ -83,11 +84,12 @@ function tokens(value: string | null | undefined): string[] {
 }
 
 function containsSkill(jobText: string, skill: string): boolean {
+  // Whole-word match for every skill length: "Java" never matches "JavaScript",
+  // "Excel" never matches "excellent".
   const needle = skill.trim().toLowerCase();
   if (!needle) return false;
-  if (needle.length >= 3) return jobText.includes(needle);
   const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`).test(jobText);
+  return new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, "i").test(jobText);
 }
 
 export interface OpportunityMatch {
@@ -120,9 +122,10 @@ export function matchOpportunityForTalent(
     .join(" ")
     .toLowerCase();
 
-  const roleTokens = [...new Set(tokens(intake.desired_role))];
-  const matchedRoleTokens = roleTokens.filter((token) => jobText.includes(token));
-  const roleMatched = matchedRoleTokens.length >= 1;
+  const roleTokensList = [...new Set(tokens(intake.desired_role))];
+  const desiredRole = intake.desired_role?.trim() ?? "";
+  const matchedRoleTokens = roleTokensList.filter((token) => jobText.includes(token));
+  const roleMatched = Boolean(desiredRole) && titleMatchesRole(opportunity.title, desiredRole);
 
   const verified = skills
     .filter((skill) => skill.status === "proven" || skill.status === "partial")
@@ -139,16 +142,17 @@ export function matchOpportunityForTalent(
 
   // Require a real signal: a target-role overlap or verified evidence overlap.
   if (!roleMatched && !verifiedMatched) return null;
-  if (roleTokens.length > 0 && !roleMatched && !verifiedMatched) return null;
 
+  const locationStop = new Set(["new", "city", "area", "based", "metro", "greater", "the", "and", "open", "relocate", "relocation", "anywhere"]);
   const locationTokens = (intake.locations ?? "")
     .toLowerCase()
     .split(/[^a-z0-9+#]+/)
-    .filter((token) => token.length >= 3);
-  const locationMatched = locationTokens.length > 0 && locationTokens.some((token) => jobText.includes(token));
+    .filter((token) => token.length >= 3 && !locationStop.has(token));
+  const jobLocation = (opportunity.location ?? "").toLowerCase();
+  const locationMatched = locationTokens.length > 0 && locationTokens.some((token) => jobLocation.includes(token));
 
   const score =
-    Math.min(9, matchedRoleTokens.length * 3) +
+    (roleMatched ? Math.max(3, Math.min(9, matchedRoleTokens.length * 3)) : 0) +
     provenMatches.length * 4 +
     partialMatches.length * 2 +
     Math.min(3, intakeSkills.length) +

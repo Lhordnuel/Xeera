@@ -858,7 +858,7 @@ textarea.input { resize: vertical; min-height: 44px; }
   .panel { padding: 14px; border-radius: 16px; }
   .step-list li { flex-direction: column; align-items: flex-start; align-items: flex-start; }
   .intake-row { flex-direction: column; gap: 0; }
-  .toast { bottom: 104px; }
+  .toast { bottom: 176px; }
 }
 
 /* --------------------------------------------------------------------------
@@ -1871,7 +1871,7 @@ textarea.input { resize: vertical; min-height: 44px; }
   .scroll-down-btn {
     position: absolute;
     right: 16px;
-    bottom: calc(164px + env(safe-area-inset-bottom));
+    bottom: calc(220px + env(safe-area-inset-bottom));
     z-index: 7;
     width: 44px;
     height: 44px;
@@ -1921,7 +1921,7 @@ textarea.input { resize: vertical; min-height: 44px; }
   }
   .composer-plus:active { background: var(--muted); }
   .composer-input { font-size: 16px; line-height: 1.4; padding: 10px 4px; }
-  .composer-input::placeholder { color: #9ca3af; }
+  .composer-input::placeholder { color: #6b7280; }
   .composer .icon-btn { width: 42px; height: 42px; color: #111827; touch-action: none; -webkit-user-select: none; user-select: none; }
   .composer .icon-btn:hover { background: var(--muted); }
   .composer .send-btn { width: 40px; height: 40px; }
@@ -1935,7 +1935,7 @@ textarea.input { resize: vertical; min-height: 44px; }
     position: absolute;
     left: 14px;
     right: 14px;
-    bottom: calc(154px + env(safe-area-inset-bottom));
+    bottom: calc(210px + env(safe-area-inset-bottom));
     z-index: 10;
     display: flex;
     flex-direction: column;
@@ -2069,3 +2069,14 @@ textarea.input { resize: vertical; min-height: 44px; }
 @media (max-width: 899px) and (prefers-reduced-motion: reduce) {
   .m-drawer-backdrop, .m-drawer, .m-plus-menu, .scroll-down-btn { animation: none !important; }
 }
+
+/* Audit polish: visible keyboard focus, wrapping for long emails/URLs, safe touch targets */
+:where(button, a, input, textarea, select, summary):focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+.recipient-list, .recipient-head, .recipient-list a, .job-title, .citation-link, .citation-url, .connection-row, .settings-row, .card a { overflow-wrap: anywhere; word-break: break-word; }
+.recipient-head > div, .connection-row > div { min-width: 0; }
+
+
+.recipient-draft-preview { margin: 6px 0 4px; }
+.recipient-draft-preview summary { cursor: pointer; }
+.recipient-draft-body { margin: 6px 0 0; padding: 10px 12px; border-radius: 12px; background: var(--muted); font: inherit; font-size: 13px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+

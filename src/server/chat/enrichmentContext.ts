@@ -4,6 +4,7 @@ interface ContactLine {
   name: string | null;
   role: string | null;
   email: string | null;
+  email_status?: string | null;
   linkedin_url: string | null;
   source: string;
   decisionMaker: boolean;
@@ -35,7 +36,10 @@ export function buildEnrichmentChatContext(
   for (const contact of enrichment?.contacts ?? []) {
     add({ ...contact, decisionMaker: false });
   }
-  if (!contacts.length) {
+  const researchCompany = research?.job.company?.trim().toLowerCase() ?? "";
+  const pitchCompany = pitch?.job.company?.trim().toLowerCase() ?? "";
+  const pitchMatchesResearch = !researchCompany || !pitchCompany || researchCompany === pitchCompany;
+  if (!contacts.length && pitchMatchesResearch) {
     for (const recipient of pitch?.recipients ?? []) {
       add({ ...recipient, decisionMaker: true });
     }
@@ -51,7 +55,9 @@ export function buildEnrichmentChatContext(
   const lines = contacts.slice(0, 6).map((contact) => [
     contact.name ?? "Unnamed contact",
     contact.role ? `— ${contact.role}` : "",
-    contact.email ? `— ${contact.email}` : "",
+    contact.email
+      ? `— ${contact.email}${contact.email_status && contact.email_status !== "found" ? ` (${contact.email_status})` : ""}`
+      : "",
     contact.linkedin_url ? `— ${contact.linkedin_url}` : "",
     `(source: ${contact.source}${contact.decisionMaker ? ", suggested decision-maker" : ""})`,
   ].filter(Boolean).join(" "));

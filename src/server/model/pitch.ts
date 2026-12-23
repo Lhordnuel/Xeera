@@ -90,6 +90,8 @@ const CLICHE_RE =
   /\b(?:passionate|dynamic|team player|fast[- ]paced environment|hit the ground running|perfect fit|proven track record|think outside the box|self[- ]starter|wear many hats|i(?:'d| would) love the opportunity|leverage my|results[- ]driven|go[- ]getter|synergy|value[- ]add|aligns? with my|i(?:'m| am) confident that i)\b/i;
 const OVERCLAIM_RE =
   /\b(?:proven|verified)\s+(?:experience\s+|expertise\s+|skills?\s+)?(?:with|in)\s+([A-Za-z0-9+#./& -]{2,60})/gi;
+const BARE_OVERCLAIM_RE =
+  /\b(?:proven|verified)\s+(?:experience\s+|expertise\s+|skills?\s+)?([A-Za-z][A-Za-z0-9+#./& -]{1,45})/gi;
 const CLAIM_WORD_RE = /\b(?:proven|verified|expert|expertise|extensive|mastery|skilled|experienced)\b/i;
 
 function firstLine(text: string): string {
@@ -157,13 +159,40 @@ export function validatePitchCopy(raw: unknown, ctx: PitchCopyContext): ModelAcc
     );
     if (!backed) return { ok: false, reason: "overclaim" };
   }
-  for (const skill of ctx.unprovenSkills) {
+  for (const match of body.matchAll(BARE_OVERCLAIM_RE)) {
+    // "proven React skills" / "verified Kubernetes" without "with/in" must also be backed.
+    if (/^(?:with|in)\b/i.test(match[1] ?? "")) continue;
+    // The candidate's real credential name is allowed as proof.
+    if (/^assessments?\b/i.test(match[1] ?? "")) continue;
+    const phrase = (match[1] ?? "").split(/[.;\n,]/)[0];
+    // Stop at prepositions so "proven TypeScript and React from verified assessments"
+    // checks only the claimed skills, not the credential phrase after "from".
+    const claimPart = phrase.split(/\s+(?:from|plus|with|in|at|for|to|that|which|who|on|by)\b/i)[0];
+    const pieces = claimPart
+      .split(/\s*(?:,| and | & )\s*/i)
+      .map((piece) => piece.replace(/\b(?:skills?|experience|expertise|knowledge|background)\b/gi, "").trim())
+      .filter((piece) => piece.length >= 2);
+    if (!pieces.length) continue;
+    const backed = pieces.every((piece) =>
+      ctx.provenSkills.some((skill) => mentions(skill, piece) || mentions(piece, skill)),
+    );
+    if (!backed) return { ok: false, reason: "overclaim" };
+  }
+  const claimChecked = [...new Set([...ctx.partialSkills, ...ctx.unprovenSkills])];
+  for (const skill of claimChecked) {
     if (skill.trim().length < 2) continue;
     const re = new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(skill.trim())}(?![A-Za-z0-9])`, "gi");
     for (const match of body.matchAll(re)) {
       const index = match.index ?? 0;
-      const around = body.slice(Math.max(0, index - 55), Math.min(body.length, index + skill.length + 55));
-      if (CLAIM_WORD_RE.test(around)) return { ok: false, reason: "unproven_claim" };
+      // Check only the clause containing the skill: "from verified assessments,
+      // plus working knowledge of Supabase" must not link "verified" to Supabase.
+      const before = body.slice(0, index);
+      const clauseStart = Math.max(-1, ...["\n", ".", ";", ","].map((ch) => before.lastIndexOf(ch))) + 1;
+      const after = body.slice(index + skill.length);
+      const nextBoundary = after.search(/[\n.;,]/);
+      const clauseEnd = nextBoundary >= 0 ? index + skill.length + nextBoundary : body.length;
+      const clause = body.slice(clauseStart, clauseEnd);
+      if (CLAIM_WORD_RE.test(clause)) return { ok: false, reason: "unproven_claim" };
     }
   }
 

@@ -37,6 +37,9 @@ const THIRD_PARTY_HOSTS = [
   "twitter.com", "x.com", "facebook.com", "instagram.com", "youtube.com", "crunchbase.com", "wikipedia.org",
   "github.com", "medium.com", "reddit.com", "growjo.com", "jobright.ai", "rocketreach.co", "zoominfo.com",
   "apollo.io", "signalhire.com", "lusha.com", "workatastartup.com", "amazonaws.com", "cloudfront.net",
+  "trustpilot.com", "g2.com", "capterra.com", "levels.fyi", "ambitionbox.com", "comparably.com", "yelp.com",
+  "producthunt.com", "saasworthy.com", "getapp.com", "glassdoor.co.uk", "glassdoor.ca", "glassdoor.com.au",
+  "glassdoor.ie", "indeed.co.uk", "indeed.ca", "indeed.com.au", "indeed.ie", "indeed.fr", "indeed.de",
 ];
 
 const MULTI_PART_SUFFIXES = new Set([
@@ -91,7 +94,8 @@ function compactRecord(value: unknown): Record<string, any> {
 
 /** Best-effort company domain from the job URL, cited pages or links in the listing text. */
 export function deriveCompanyDomain(input: { company: string | null; jobUrl: string | null; citations: Citation[]; jobDescription?: string | null }): string | null {
-  const hosts: string[] = [];
+  const jobHosts: string[] = [];
+  const citationHosts: string[] = [];
   const textHosts: string[] = [];
   const push = (target: string[], url: string | null | undefined) => {
     const host = hostOf(url);
@@ -99,8 +103,8 @@ export function deriveCompanyDomain(input: { company: string | null; jobUrl: str
     const root = rootDomain(host);
     if (root && !target.includes(root)) target.push(root);
   };
-  push(hosts, input.jobUrl);
-  for (const citation of input.citations) push(hosts, citation.url);
+  push(jobHosts, input.jobUrl);
+  for (const citation of input.citations) push(citationHosts, citation.url);
   if (input.jobDescription) {
     // Fetched ATS pages often link to the company's own site in their markdown
     // (e.g. [![Logo](...)](https://careers.tailor.tech/)); use that to identify the domain.
@@ -117,12 +121,13 @@ export function deriveCompanyDomain(input: { company: string | null; jobUrl: str
       return (root.length >= 3 && (root.includes(prefix) || companySlug.includes(root.slice(0, Math.min(6, root.length)))))
         || labels.some((label) => label.includes(prefix) || companySlug.includes(label.slice(0, Math.min(6, label.length))));
     };
-    const match = hosts.find(matches) ?? textHosts.find(matches);
+    const match = jobHosts.find(matches) ?? citationHosts.find(matches) ?? textHosts.find(matches);
     if (match) return match;
   }
-  // Text links are only trusted when they match the company name; otherwise
-  // stick to the job URL/citations so a random CDN or tech link is never used.
-  return hosts[0] ?? null;
+  // Only the job's own non-board host is trusted without a company-name match.
+  // Citations/text links must match the company, so review sites or random CDNs
+  // can never become the employer domain.
+  return jobHosts[0] ?? null;
 }
 
 export function configuredEnrichmentProviders(config: EnrichmentConfig): string[] {
@@ -155,16 +160,20 @@ function normalizeProfileUrl(value: string | null): string | null {
 }
 
 /** True when a search-result company name credibly matches the company we asked about. */
+const COMPANY_GENERIC_TOKENS = new Set([
+  "software", "technologies", "technology", "solutions", "group", "inc", "ltd", "llc", "corp",
+  "corporation", "company", "the", "and", "limited", "gmbh", "plc",
+]);
+
 function companyNamesMatch(candidate: string | null, query: string | null): boolean {
   if (!query) return true;
-  const queryTokens = normalizeName(query).split(" ").filter((token) => token.length >= 3);
-  if (!queryTokens.length) return true;
   if (!candidate) return false;
   const normalized = normalizeName(candidate);
-  const candidateTokens = normalized.split(" ").filter((token) => token.length >= 3);
-  if (queryTokens.every((token) => normalized.includes(token))) return true;
-  const shared = candidateTokens.filter((token) => queryTokens.includes(token));
-  return shared.length > 0 && shared.length >= Math.ceil(queryTokens.length / 2);
+  const queryTokens = normalizeName(query).split(" ").filter((token) => token.length >= 3);
+  if (!queryTokens.length) return true;
+  const distinctive = queryTokens.filter((token) => !COMPANY_GENERIC_TOKENS.has(token));
+  const required = distinctive.length ? distinctive : queryTokens;
+  return required.every((token) => normalized.includes(token));
 }
 
 function mapFirmographics(record: Record<string, any>, fallback: { name: string | null; domain: string | null }): CompanyFirmographics {
@@ -224,9 +233,10 @@ function roleRelevance(role: string | null): number {
   if (!role) return 0;
   const lower = role.toLowerCase();
   let score = 0;
-  for (const keyword of ["talent", "recruit", "hiring", "people", "human resources", "founder", "co-founder", "ceo", "chief", "head", "director", "manager", "vp", "vice president"]) {
+  for (const keyword of ["talent", "recruit", "hiring", "people", "human resources", "founder", "co-founder", "chief executive", "ceo"]) {
     if (lower.includes(keyword)) score += 2;
   }
+  if (/\bhr\b/i.test(lower)) score += 2;
   return score;
 }
 
@@ -618,12 +628,11 @@ async function monidEnrichment(
         fetchImpl,
       );
       const people = Array.isArray(output?.people) ? output.people : [];
-      const companyTokens = normalizeName(input.company).split(" ").filter((token) => token.length >= 3);
       let added = 0;
       for (const person of people) {
         if (added >= limit) break;
         const personCompany = firstString(person?.company);
-        if (personCompany && companyTokens.length && !companyTokens.some((token) => normalizeName(personCompany).includes(token))) continue;
+        if (input.company && (!personCompany || !companyNamesMatch(personCompany, input.company))) continue;
         const linkedin = firstString(person?.linkedinUrl, person?.linkedin_url);
         const name = firstString(person?.name);
         const role = firstString(person?.title, person?.headline);
@@ -711,7 +720,10 @@ async function monidEnrichment(
     }
   }
 
-  return contacts.slice(0, limit);
+  // Do not slice here: enrichCompanyResearch ranks all contacts (including
+  // fallback people) before applying maxContacts, so fallback leads are never
+  // dropped just because an earlier provider filled the cap.
+  return contacts;
 }
 
 // ---------------------------------------------------------------------------
@@ -794,7 +806,8 @@ export async function enrichCompanyResearch(input: {
   searchProvider?: SearchProvider | null;
 }): Promise<OutreachEnrichment | null> {
   const configured = configuredEnrichmentProviders(input.config);
-  if (!configured.length) return null;
+  const leadSources = input.searchProvider ? [...new Set([...configured, input.searchProvider.name])] : configured;
+  if (!leadSources.length) return null;
   const fetchImpl = input.fetchImpl ?? fetch;
   const notices: string[] = [];
   const used = new Set<string>();
@@ -853,7 +866,7 @@ export async function enrichCompanyResearch(input: {
     contacts = [...contacts, ...webLeads];
   }
 
-  if (!firmographics && contacts.length === 0 && notices.length === 0) {
+  if (!firmographics && contacts.length === 0 && notices.length === 0 && configured.length > 0) {
     notices.push("Enrichment providers were configured but returned no company profile or contacts.");
   }
 

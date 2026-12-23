@@ -200,7 +200,8 @@ export function buildPitchDraft(input: BuildPitchInput): PitchDraft {
   if (topPain) {
     const painQuote = clipQuote(topPain.quote, 160);
     const alsoNeeds = needLabels.length ? `, alongside ${joinList(needLabels)}` : "";
-    problem = `${company ?? "The company"} has a cited customer pain point: “${painQuote}”. I'd read this ${roleLabel} role as a chance to help fix that${alsoNeeds}.`;
+    const painLabel = topPain.source === "customer_review" ? "a cited customer-review pain point" : "a cited community-post concern";
+    problem = `${company ?? "The company"} has ${painLabel}: “${painQuote}”. I'd read this ${roleLabel} role as a chance to help address that${alsoNeeds}.`;
   } else if (needLabels.length) {
     problem = `The way I read this role, it lives or dies on ${joinList(needLabels)}.`;
   } else if (company) {

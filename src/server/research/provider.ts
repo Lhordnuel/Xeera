@@ -251,12 +251,31 @@ const PRIVATE_HOST_SUFFIXES = [".localhost", ".local", ".internal", ".home.arpa"
 export function isPrivateHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (!host) return true;
-  if (host === "localhost" || host === "::1" || host === "0.0.0.0" || host === "::") return true;
+  if (host === "localhost" || host === "::1" || host === "::" || host === "0.0.0.0") return true;
   if (PRIVATE_HOST_SUFFIXES.some((suffix) => host === suffix.slice(1) || host.endsWith(suffix))) return true;
-  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) return true;
-  const m172 = /^172\.(\d{1,3})\./.exec(host);
-  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
-  if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80:")) return true;
+  if (host.includes(":")) {
+    // IPv4-mapped IPv6, e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1.
+    const mappedDotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(host);
+    if (mappedDotted) return isPrivateHost(mappedDotted[1]);
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+    if (mappedHex) {
+      const hi = Number.parseInt(mappedHex[1], 16);
+      const lo = Number.parseInt(mappedHex[2], 16);
+      return isPrivateHost(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+    }
+    // Unique-local (fc00::/7), link-local (fe80::/10) and multicast (ff00::/8).
+    return /^f[cd]/.test(host) || /^fe[89ab]/.test(host) || host.startsWith("ff");
+  }
+  const octets = host.split(".").map((part) => Number(part));
+  if (octets.length === 4 && octets.every((part) => Number.isInteger(part) && part >= 0 && part <= 255)) {
+    const [a, b] = octets;
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+    if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking range
+  }
   return false;
 }
 
@@ -320,24 +339,45 @@ export interface FetchPageOptions {
 }
 
 async function directFetchPage(initial: string, options: FetchPageOptions, fetchImpl: typeof fetch): Promise<FetchedPage> {
-  let response: Response;
-  try {
-    response = await fetchImpl(initial, {
-      method: "GET",
-      redirect: "follow",
-      headers: {
-        Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8",
-        "User-Agent": "XeeraResearch/0.1 (+https://vaultio.tech)",
-      },
-      signal: AbortSignal.timeout(options.timeoutMs),
-    });
-  } catch (error) {
-    throw new SearchProviderError(
-      "fetch_unreachable",
-      error instanceof Error ? `Page fetch failed: ${error.message}` : "Page fetch failed",
-    );
+  let current = initial;
+  let response: Response | null = null;
+  const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+  for (let hop = 0; hop <= 5; hop += 1) {
+    const currentUrl = new URL(current);
+    if (!options.allowPrivateHosts && isPrivateHost(currentUrl.hostname)) {
+      throw new SearchProviderError("blocked_host", "Refusing to fetch a private or local network address.");
+    }
+    try {
+      response = await fetchImpl(current, {
+        method: "GET",
+        // Validate every redirect hop ourselves instead of letting fetch follow
+        // a public URL straight into an internal address.
+        redirect: "manual",
+        headers: {
+          Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8",
+          "User-Agent": "XeeraResearch/0.1 (+https://vaultio.tech)",
+        },
+        signal: AbortSignal.timeout(options.timeoutMs),
+      });
+    } catch (error) {
+      throw new SearchProviderError(
+        "fetch_unreachable",
+        error instanceof Error ? `Page fetch failed: ${error.message}` : "Page fetch failed",
+      );
+    }
+    if (!redirectStatuses.has(response.status)) break;
+    const location = response.headers.get("location");
+    if (!location) break;
+    const next = cleanHttpUrl(new URL(location, current).toString());
+    if (!next) throw new SearchProviderError("invalid_url", "Page redirected to an unsupported URL.");
+    if (!options.allowPrivateHosts && isPrivateHost(new URL(next).hostname)) {
+      throw new SearchProviderError("blocked_host", "Refusing to read a page that redirected to a private network address.");
+    }
+    current = next;
+    response = null;
   }
-  const finalUrl = cleanHttpUrl(response.url || initial) ?? initial;
+  if (!response) throw new SearchProviderError("too_many_redirects", "Page redirected too many times.");
+  const finalUrl = cleanHttpUrl(response.url || current) ?? current;
   if (!options.allowPrivateHosts && isPrivateHost(new URL(finalUrl).hostname)) {
     throw new SearchProviderError("blocked_host", "Refusing to read a page that redirected to a private network address.");
   }
@@ -475,6 +515,12 @@ export async function fetchPage(rawUrl: string, options: FetchPageOptions): Prom
     directError = error;
   }
   if (direct && direct.text.replace(/\s+/g, " ").trim().length >= 160) return direct;
+  // Never ask a scrape fallback to fetch a host we blocked, or to resurrect a
+  // 404/410 page as if it were live.
+  const noFallbackCodes = new Set(["blocked_host", "http_404", "http_410", "invalid_url", "too_many_redirects"]);
+  if (directError instanceof SearchProviderError && noFallbackCodes.has(directError.code)) {
+    throw directError;
+  }
   const fallbackErrors: string[] = [];
   if (options.firecrawl?.apiKey) {
     try {

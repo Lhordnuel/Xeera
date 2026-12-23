@@ -631,7 +631,11 @@ export function ChatView({
     try {
       const list = await api.get<PitchDraft[]>("/api/talent/pitches");
       if (!list.length) { onToast("info", "No pitch draft yet."); return; }
-      setPanels((prev) => [...prev, { id: `pitch-${list[0].id}-${Date.now()}`, kind: "pitch", pitch: list[0] }]);
+      setPanels((prev) => {
+        const existing = prev.findIndex((panel) => panel.kind === "pitch" && panel.pitch.id === list[0].id);
+        if (existing >= 0) return prev.map((panel, index) => (index === existing && panel.kind === "pitch" ? { ...panel, pitch: list[0] } : panel));
+        return [...prev, { id: `pitch-${list[0].id}`, kind: "pitch", pitch: list[0] }];
+      });
     } catch (err) { onToast("bad", errorMessage(err)); }
   }, [onToast]);
 
@@ -639,7 +643,11 @@ export function ChatView({
     try {
       const list = await api.get<CompanyResearchReport[]>("/api/talent/research");
       if (!list.length) { onToast("info", "No company research yet."); return; }
-      setPanels((prev) => [...prev, { id: `research-${list[0].id}-${Date.now()}`, kind: "research", report: list[0] }]);
+      setPanels((prev) => {
+        const existing = prev.findIndex((panel) => panel.kind === "research" && panel.report.id === list[0].id);
+        if (existing >= 0) return prev.map((panel, index) => (index === existing && panel.kind === "research" ? { ...panel, report: list[0] } : panel));
+        return [...prev, { id: `research-${list[0].id}`, kind: "research", report: list[0] }];
+      });
     } catch (err) { onToast("bad", errorMessage(err)); }
   }, [onToast]);
 
@@ -683,9 +691,15 @@ export function ChatView({
       case "refresh_evidence":
         void send({ content: "Refresh my report", action: "refresh_evidence" });
         break;
-      case "draft_pitch":
-        void send({ content: "Draft my pitch", action: "draft_pitch" });
+      case "draft_pitch": {
+        const prompt = action.prompt || "Draft my pitch";
+        void send({
+          content: prompt,
+          action: "draft_pitch",
+          ...(action.report_id ? { research_report_id: action.report_id } : {}),
+        });
         break;
+      }
       case "open_report":
         if (action.mission_id) void openReport(action.mission_id);
         break;
@@ -1092,7 +1106,7 @@ export function ChatView({
               aria-label="Message Xeera"
               onChange={(event) => onDraftChange(event.target.value, event.target)}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
                   void send({ content: draft });
                 }
@@ -1101,7 +1115,11 @@ export function ChatView({
             <button
               type="button"
               className={`icon-btn${listening ? " listening" : ""}`}
-              onClick={isMobile ? undefined : toggleVoice}
+              onClick={(event) => {
+                // Mobile pointer presses use the hold/tap pointer handlers; only
+                // keyboard/switch activation (detail === 0) toggles via click.
+                if (!isMobile || event.detail === 0) toggleVoice();
+              }}
               onPointerDown={onMicPointerDown}
               onPointerUp={onMicPointerUp}
               onPointerCancel={isMobile ? stopDictation : undefined}

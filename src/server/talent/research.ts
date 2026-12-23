@@ -253,7 +253,8 @@ export function pickQuotes(
     return { sentence, index, score };
   });
   const matched = scored.filter((item) => item.score > 0).sort((a, b) => b.score - a.score || a.index - b.index);
-  const chosen = (matched.length ? matched : scored).slice(0, maxQuotes);
+  // Never fall back to arbitrary sentences: an unrelated page must not become a citation.
+  const chosen = matched.slice(0, maxQuotes);
   const out: string[] = [];
   for (const item of chosen) {
     const quote = item.sentence;
@@ -301,7 +302,7 @@ const EMPLOYEE_REVIEW_HOSTS = ["glassdoor.", "indeed.", "ambitionbox.", "levels.
 
 /** Sentences that read like a complaint or unmet need from a real customer/community post. */
 const PAIN_CUE_RE =
-  /\b(?:wish(?:es|ed)?|frustrat\w*|annoy\w*|pain(?:ful| point)?|struggl\w*|too (?:slow|hard|expensive|complex|complicated|many|long)|hard to|difficult to|complain\w*|complaint\w*|problem\w*|issue\w*|bug(?:s|gy)?|broken|crash(?:es|ed|ing)?|missing|lack(?:s|ing)?|confus\w*|cumbersome|clunky|unreliable|outage\w*|slow(?:er|ly)?|delay\w*|tedious|manual(?:ly)?|can'?t|cannot|doesn'?t|don'?t|won'?t|not able to|no way to|needs? (?:more|better|an?|the ability|to|work)|want(?:s|ed)? (?:more|better|an?|to|a)|would (?:like|love) (?:more|better|an?|to)|improve\w*|overpriced|expensive|poor (?:support|service|experience|quality)|bad support|lost|duplicate\w*|error\w*)\b/i;
+  /\b(?:wish(?:es|ed)?|frustrat\w*|annoy\w*|pain(?:ful| point)?|struggl\w*|too (?:slow|hard|expensive|complex|complicated|many|long)|hard to|difficult to|complain\w*|complaint\w*|problem\w*|issue\w*|bug(?:s|gy)?|broken|crash(?:es|ed|ing)?|missing|lack(?:s|ing)?|confus\w*|cumbersome|clunky|unreliable|outage\w*|slow(?:er|ly)?|delay\w*|tedious|manual(?:ly)?|can'?t|cannot|doesn'?t|don'?t|won'?t|not able to|no way to|overpriced|expensive|poor (?:support|service|experience|quality)|bad support|lost|duplicate\w*|error\w*)\b/i;
 
 const CUSTOMER_CONTEXT_RE =
   /\b(?:customer|client|user|patient|clinic|practice|product|platform|software|app|tool|feature|integration|onboard\w*|support|billing|pricing|dashboard|workflow|report\w*|booking|schedul\w*|checkout|payment\w*)\b/i;
@@ -320,14 +321,19 @@ function painSourceForUrl(url: string): CustomerPainPoint["source"] | null {
  */
 export function extractCustomerPainQuotes(
   pageText: string,
-  context: { company: string | null; roleTitle: string; skills: string[]; url: string },
+  context: { company: string | null; roleTitle: string; skills: string[]; url: string; pageTitle?: string | null },
   maxQuotes = 2,
 ): Array<{ quote: string; source: CustomerPainPoint["source"] }> {
   const source = painSourceForUrl(context.url);
   if (!source) return [];
   const employeeOnly = hostMatches(context.url, EMPLOYEE_REVIEW_HOSTS);
+  const companyTokens = tokensOf(context.company ?? "").filter((token) => token.length >= 3);
+  // Page-level company relevance: a review/community page about some other
+  // company must never yield pain points attributed to this company.
+  const pageLower = `${context.pageTitle ?? ""} ${pageText} ${context.url}`.toLowerCase();
+  if (companyTokens.length && !companyTokens.some((token) => pageLower.includes(token))) return [];
   const contextTokens = new Set([
-    ...tokensOf(context.company ?? ""),
+    ...companyTokens,
     ...tokensOf(context.roleTitle),
     ...context.skills.flatMap((skill) => tokensOf(skill)),
   ]);
@@ -340,6 +346,8 @@ export function extractCustomerPainQuotes(
     if (!pageText.includes(sentence)) return;
     if (!PAIN_CUE_RE.test(sentence)) return;
     const customerContext = CUSTOMER_CONTEXT_RE.test(sentence);
+    const firstPersonOrCustomer = /\b(?:i|we|our|my|us|me|customer|client|user|patient|clinic|practice)\b/i.test(sentence);
+    if (!customerContext && !firstPersonOrCustomer) return;
     // Employee-review pages only count when the complaint is explicitly about customers/the product.
     if (employeeOnly && !customerContext) return;
     const lower = sentence.toLowerCase();
@@ -603,6 +611,7 @@ export async function buildCompanyResearch(input: BuildResearchInput): Promise<C
           roleTitle: job.title,
           skills: job.required_skills,
           url: page.final_url || result.url,
+          pageTitle: page.title ?? result.title ?? null,
         }, 2)) {
           if (painPoints.length >= 5) break;
           const key = pain.quote.trim().toLowerCase();

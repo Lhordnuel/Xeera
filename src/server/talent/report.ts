@@ -43,31 +43,53 @@ export function buildTalentVerificationReport(input: {
   const app = input.vaultioAppBaseUrl.replace(/\/+$/, "");
   const nowMs = input.nowMs ?? Date.now();
 
+  // --- expired assessments: Vaultio's evidence items can still say "proven"
+  // after the underlying assessment expired. Never present expired evidence as
+  // currently proven/verified.
+  const expiredSkillKeys = new Set<string>();
+  for (const assessment of evidence.verified_skill_assessments) {
+    const expired = Boolean(
+      (assessment.expires_at && Date.parse(assessment.expires_at) <= nowMs)
+      || /expired/i.test(String(assessment.status ?? "")),
+    );
+    if (!expired) continue;
+    const names = assessment.skill_names?.length ? assessment.skill_names : assessment.skill_name ? [assessment.skill_name] : [];
+    for (const name of names) expiredSkillKeys.add(skillKey(name));
+    if (assessment.skill_name) expiredSkillKeys.add(skillKey(assessment.skill_name));
+  }
+
   // --- verified skills: strongest label per skill from Vaultio evidence items
-  const bySkill = new Map<string, { skill: string; status: EvidenceStatus; item: VaultioEvidenceItem }>();
+  const bySkill = new Map<string, { skill: string; status: EvidenceStatus; item: VaultioEvidenceItem; expired?: boolean }>();
   for (const item of evidence.evidence_items) {
     const skill = item.skill?.trim();
     if (!skill) continue;
-    const status = normalizeStatus(item.status);
     const key = skillKey(skill);
+    let status = normalizeStatus(item.status);
+    const expired = status === "proven" && expiredSkillKeys.has(key);
+    if (expired) status = "partial";
     const existing = bySkill.get(key);
     if (!existing || STATUS_RANK[status] > STATUS_RANK[existing.status]) {
-      bySkill.set(key, { skill, status, item });
+      bySkill.set(key, { skill, status, item, expired });
     }
   }
   const verified_skills = [...bySkill.values()]
     .sort((a, b) => STATUS_RANK[b.status] - STATUS_RANK[a.status] || a.skill.localeCompare(b.skill))
-    .map(({ skill, status, item }) => ({
+    .map(({ skill, status, item, expired }) => ({
       skill,
       status,
-      summary: asText(item.evidence_summary) || (status === "proven" ? "Vaultio Verified assessment evidence." : "Evidence recorded in Vaultio."),
+      summary: expired
+        ? "Vaultio assessment expired — retake to refresh this evidence; not currently proven."
+        : asText(item.evidence_summary) || (status === "proven" ? "Vaultio Verified assessment evidence." : "Evidence recorded in Vaultio."),
       source: asText(item.source) || "Vaultio evidence",
       assessed_at: item.assessed_at ?? null,
     }));
 
   // --- assessment checks: raw Vaultio Verified assessment records
   const assessment_checks = evidence.verified_skill_assessments.map((assessment) => {
-    const expired = Boolean(assessment.expires_at && Date.parse(assessment.expires_at) <= nowMs);
+    const expired = Boolean(
+      (assessment.expires_at && Date.parse(assessment.expires_at) <= nowMs)
+      || /expired/i.test(String(assessment.status ?? "")),
+    );
     const status = assessment.status || "unknown";
     const skillNames = assessment.skill_names.length ? assessment.skill_names : assessment.skill_name ? [assessment.skill_name] : [];
     let summary: string;

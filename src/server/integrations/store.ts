@@ -164,11 +164,20 @@ export class IntegrationStore {
         "Enter a Vaultio API key in the format vltio_live_ followed by 48 hexadecimal characters.",
       );
     }
-    const baseUrl = normalizeBaseUrl(
-      typeof input.base_url === "string" && input.base_url.trim()
-        ? input.base_url.trim()
-        : this.config.vaultioApiBaseUrl,
-    );
+    const configuredBase = normalizeBaseUrl(this.config.vaultioApiBaseUrl);
+    let baseUrl = configuredBase;
+    if (typeof input.base_url === "string" && input.base_url.trim()) {
+      const requested = normalizeBaseUrl(input.base_url.trim());
+      const local = ["localhost", "127.0.0.1", "127.0.0.1", "[::1]"].includes(new URL(requested).hostname);
+      const sameOrigin = new URL(requested).origin === new URL(configuredBase).origin;
+      // Never let a user point the server (and its bearer key probe) at an
+      // arbitrary host; only the configured Vaultio origin, or localhost in
+      // non-production for tests/development.
+      if (!sameOrigin && !(local && this.config.nodeEnv !== "production")) {
+        throw new IntegrationError("invalid_base_url", "Custom Vaultio API base URLs are not allowed. Use the configured Vaultio API.");
+      }
+      baseUrl = requested;
+    }
     const workspaceType = await this.workspaceAccountType(organizationId);
 
     const probe = new VaultioClient({ baseUrl, apiKey, maxRetries: 1, timeoutMs: 15_000 });

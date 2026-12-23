@@ -346,8 +346,34 @@ export function JobsCardView({ card, actions }: { card: JobsCard; actions: CardA
   );
 }
 
+/** Allow only http(s) links from scraped/provider data; never javascript:/data: URLs. */
+export function safeExternalUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url, typeof window !== "undefined" ? window.location.origin : "https://xeera.local");
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
 export function ResearchCardView({ card, actions }: { card: { type: "company_research"; report: CompanyResearchReport }; actions: CardActions }) {
-  const report = card.report;
+  const [report, setReport] = useState<CompanyResearchReport>(card.report);
+  useEffect(() => {
+    let cancelled = false;
+    api.get<CompanyResearchReport>(`/api/talent/research/${card.report.id}`)
+      .then((fresh) => { if (!cancelled) setReport(fresh); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [card.report.id]);
+  useEffect(() => {
+    const onUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<CompanyResearchReport>).detail;
+      if (detail?.id === card.report.id) setReport(detail);
+    };
+    window.addEventListener("xeera:research-updated", onUpdated);
+    return () => window.removeEventListener("xeera:research-updated", onUpdated);
+  }, [card.report.id]);
   const citeNumber = new Map(report.citations.map((citation, index) => [citation.id, index + 1]));
   const webLabel = report.web_research_status === "completed"
     ? `Web research via ${report.search_provider}`
@@ -639,6 +665,7 @@ export function ResearchQuestionsCardView({ card, actions }: { card: ResearchQue
       const next: Record<string, string> = {};
       for (const question of updated.candidate_questions ?? []) next[question.id] = question.answer ?? "";
       setAnswers(next);
+      window.dispatchEvent(new CustomEvent("xeera:research-updated", { detail: updated }));
       setSavedNote("Saved — I'll use your answers when I draft the pitch.");
       actions.toast("good", "Answers saved.");
     } catch (err) {
@@ -655,6 +682,7 @@ export function ResearchQuestionsCardView({ card, actions }: { card: ResearchQue
       const updated = await api.post<CompanyResearchReport>(`/api/talent/research/${report.id}/answers`, { skipped: true });
       setReport(updated);
       dirtyRef.current = false;
+      window.dispatchEvent(new CustomEvent("xeera:research-updated", { detail: updated }));
       actions.toast("info", "Questions skipped — drafting your pitch from the cited research.");
       await actions.send({ content: "Draft my pitch", action: "draft_pitch", research_report_id: updated.id });
     } catch (err) {
@@ -664,7 +692,29 @@ export function ResearchQuestionsCardView({ card, actions }: { card: ResearchQue
     }
   }
 
-  function draft() {
+  async function draft() {
+    if (busy || actions.busy) return;
+    // Never draft from stale saved answers when the user has typed unsaved ones.
+    if (!skipped && hasUnsaved && answeredCount > 0) {
+      setBusy(true);
+      setError(null);
+      try {
+        const updated = await api.post<CompanyResearchReport>(`/api/talent/research/${report.id}/answers`, { answers });
+        setReport(updated);
+        dirtyRef.current = false;
+        const next: Record<string, string> = {};
+        for (const question of updated.candidate_questions ?? []) next[question.id] = question.answer ?? "";
+        setAnswers(next);
+        window.dispatchEvent(new CustomEvent("xeera:research-updated", { detail: updated }));
+        actions.toast("good", "Answers saved — drafting your pitch.");
+        await actions.send({ content: "Draft my pitch", action: "draft_pitch", research_report_id: updated.id });
+      } catch (err) {
+        setError(errorMessage(err));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     void actions.send({ content: "Draft my pitch", action: "draft_pitch", research_report_id: report.id });
   }
 
@@ -721,8 +771,8 @@ export function ResearchQuestionsCardView({ card, actions }: { card: ResearchQue
           </>
         ) : null}
         {skipped || answeredCount > 0 ? (
-          <button type="button" className="btn btn-ghost btn-sm" disabled={disabled} onClick={draft}>
-            Draft my pitch
+          <button type="button" className="btn btn-ghost btn-sm" disabled={disabled} onClick={() => void draft()}>
+            {!skipped && hasUnsaved && answeredCount > 0 ? "Save & draft my pitch" : "Draft my pitch"}
           </button>
         ) : null}
       </div>
@@ -819,7 +869,8 @@ export function PitchCardView({ pitch: initialPitch, actions }: { pitch: PitchDr
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
-      URL.revokeObjectURL(url);
+      // Revoke later: Safari/Firefox can abort an immediate revoke.
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
       actions.toast("good", `Downloaded ${exported.filename}. Not sent by Xeera.`);
     } catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
   }
@@ -1027,11 +1078,16 @@ export function PitchCardView({ pitch: initialPitch, actions }: { pitch: PitchDr
                       <b>{draft.recipient.name ?? "Unnamed contact"}</b>
                       {draft.recipient.role ? <span className="muted"> — {draft.recipient.role}</span> : null}
                       <div className="muted small">
-                        {draft.recipient.email ?? (draft.recipient.linkedin_url ? <a href={draft.recipient.linkedin_url} target="_blank" rel="noreferrer">profile</a> : "No public email found")}
+                        {draft.recipient.email ?? (draft.recipient.linkedin_url && safeExternalUrl(draft.recipient.linkedin_url) ? <a href={safeExternalUrl(draft.recipient.linkedin_url)!} target="_blank" rel="noreferrer">profile</a> : "No public email found")}
                       </div>
                     </div>
                     <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void copyRecipientDraft(draft.subject, draft.body)}>Copy draft</button>
                   </div>
+                  <details className="recipient-draft-preview">
+                    <summary className="muted small">Preview draft</summary>
+                    <p className="muted small"><b>Subject:</b> {draft.subject}</p>
+                    <pre className="recipient-draft-body">{draft.body}</pre>
+                  </details>
                   <div className="muted small">{draft.recipient.caveat}</div>
                 </li>
               ))}

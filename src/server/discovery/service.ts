@@ -684,9 +684,19 @@ export class DiscoveryService {
     orgName: string;
   }): Promise<{ user: UserRow; organizationId: string; created: boolean }> {
     const authSubject = `vaultio:${input.accountType}:${input.externalAccountId}`;
-    let user = await this.db.get<UserRow>(`SELECT id, email, display_name FROM users WHERE email = ?`, input.email);
+    // Resolve the provider identity first so a returning OAuth user always maps
+    // to their own account, even if their provider email changed.
+    let user = await this.db.get<UserRow & { auth_subject?: string | null }>(`SELECT id, email, display_name, auth_subject FROM users WHERE auth_subject = ?`, authSubject);
     if (!user) {
-      user = await this.db.get<UserRow>(`SELECT id, email, display_name FROM users WHERE auth_subject = ?`, authSubject);
+      const byEmail = await this.db.get<UserRow & { auth_subject?: string | null }>(`SELECT id, email, display_name, auth_subject FROM users WHERE email = ?`, input.email);
+      if (byEmail) {
+        // Never silently attach to an account already linked to a different
+        // Vaultio identity (prevents cross-account takeover via email matching).
+        if (byEmail.auth_subject?.startsWith("vaultio:") && byEmail.auth_subject !== authSubject) {
+          throw new DiscoveryError("account_conflict", "An Xeera account with this email is already linked to a different Vaultio account. Sign in to that account, or use the Vaultio sign-in flow from Settings.");
+        }
+        user = byEmail;
+      }
     }
     let created = false;
     if (!user) {

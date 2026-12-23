@@ -21,6 +21,12 @@ describe("conversational search brief normalisation", () => {
 
   it("finds canonical city names, including common typos, without inventing one from 'Remote'", () => {
     expect(findCityInText("san fransico")).toBe("San Francisco");
+    // Single-word aliases are not fuzzy-matched: ordinary words must not become cities.
+    expect(findCityInText("settle for a role")).toBe("");
+    expect(findCityInText("parish council role")).toBe("");
+    expect(findCityInText("soul searching")).toBe("");
+    expect(normalizeRoleTitle("software engineer based in London")).toBe("Software Engineer");
+    expect(normalizeRoleTitle("software engineer for a fintech in London")).toBe("Software Engineer");
     expect(findCityInText("Remote in the UK")).toBe("");
     expect(findCityInText("London, UK")).toBe("London");
     expect(findCityInText("Lagos, Nigeria")).toBe("Lagos");

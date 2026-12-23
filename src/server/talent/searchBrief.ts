@@ -183,16 +183,16 @@ export function normalizeRoleTitle(raw: string | null | undefined): string {
     text = next;
   }
   // Cut context clauses ("... role in San Francisco", "... at a SaaS company", "... for a fintech").
-  for (const separator of [" in ", " at ", " near ", " around ", " based in ", " within ", " for ", " that ", " which ", " where ", " with ", ", ", "; "]) {
+  // Choose the earliest separator in the text, not the first in this list.
+  const separators = [" based in ", " located in ", " open to ", " in ", " at ", " near ", " around ", " within ", " for ", " that ", " which ", " where ", " with ", ", ", "; "];
+  let cutIndex = -1;
+  for (const separator of separators) {
     const index = text.indexOf(separator);
-    if (index > 0) {
-      const left = text.slice(0, index).trim();
-      if (left.split(/\s+/).length >= 1 && (ROLE_WORDS.test(left) || left.split(/\s+/).length >= 2)) {
-        text = left;
-        break;
-      }
-    }
+    if (index <= 0 || (cutIndex >= 0 && index >= cutIndex)) continue;
+    const left = text.slice(0, index).trim();
+    if (left.split(/\s+/).length >= 1 && (ROLE_WORDS.test(left) || left.split(/\s+/).length >= 2)) cutIndex = index;
   }
+  if (cutIndex > 0) text = text.slice(0, cutIndex).trim();
   text = text.replace(/[^a-z0-9+#./& -]/g, " ").replace(/\s+/g, " ").trim();
   text = text.replace(MID_FILLER_RE, "").trim();
   for (let pass = 0; pass < 3; pass += 1) {
@@ -236,13 +236,14 @@ export function findCityInText(raw: string | null | undefined): string {
       if (text.includes(` ${alias} `)) return canonical;
     }
   }
-  // Fuzzy match against multi-word aliases for common misspellings.
+  // Fuzzy match only multi-word aliases for common misspellings ("san fransico").
+  // Single-word aliases would turn "settle" into Seattle or "parish" into Paris.
   const words = text.trim().split(" ");
   for (const [canonical, aliases] of CITY_ALIASES) {
     for (const alias of aliases) {
-      if (alias.length < 5) continue;
+      if (!alias.includes(" ") || alias.length < 6) continue;
       const aliasWords = alias.split(" ");
-      const maxDistance = aliasWords.join("").length <= 5 ? 1 : 2;
+      const maxDistance = aliasWords.join("").length <= 8 ? 1 : 2;
       for (let i = 0; i + aliasWords.length <= words.length; i += 1) {
         const chunk = words.slice(i, i + aliasWords.length);
         const candidate = chunk.join(" ");

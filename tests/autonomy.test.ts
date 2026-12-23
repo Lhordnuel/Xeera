@@ -208,6 +208,30 @@ describe("public opportunity matching", () => {
       skills: [{ skill: "Patient care", status: "proven" }],
     })).toBeNull();
   });
+
+  it("uses whole-word skill matching and ignores generic location words", () => {
+    const base = {
+      title: "Backend Engineer",
+      company: "Acme",
+      location: "Remote",
+      snippet: "Build excellent JavaScript services for a new market",
+      description: "Build excellent JavaScript services for a new market.",
+      required_skills: [],
+      job_type: null,
+    };
+    // "Java" must not match "JavaScript" and "Excel" must not match "excellent".
+    expect(matchOpportunityForTalent(base, {
+      intake: { ...emptyIntake(), desired_role: "Account Executive", locations: "London", skills: "Java, Excel" },
+      skills: [{ skill: "Java", status: "proven" }, { skill: "Excel", status: "proven" }],
+    })).toBeNull();
+    // A New York brief must not claim a location match just because the text says "new".
+    const ny = matchOpportunityForTalent(base, {
+      intake: { ...emptyIntake(), desired_role: "Backend Engineer", locations: "New York", skills: "" },
+      skills: [],
+    });
+    expect(ny).not.toBeNull();
+    expect(ny!.reasons.join(" ")).not.toMatch(/Location fits/);
+  });
 });
 
 describe("autonomous opportunity sharing", () => {

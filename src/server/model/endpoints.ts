@@ -28,7 +28,13 @@ export function modelEndpoints(model: XeeraConfig["model"]): ModelEndpoint[] {
     baseUrl: model.baseUrl,
     name: model.name,
   };
-  if (!usable(primary)) return [];
+  if (!usable(primary)) {
+    // A deterministic/unconfigured primary means "no model configured" for
+    // callers that check modelConfigured(); but if a real fallback endpoint is
+    // configured, use it rather than pretending no model exists.
+    if (model.provider !== "deterministic" && usable(model.fallback)) return [model.fallback];
+    return [];
+  }
   const endpoints: ModelEndpoint[] = [primary];
   if (usable(model.fallback) && !sameEndpoint(primary, model.fallback)) endpoints.push(model.fallback);
   return endpoints;

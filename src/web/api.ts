@@ -19,16 +19,20 @@ const SESSIONLESS_PATHS = new Set([
   "/api/auth/register",
   "/api/auth/forgot-password",
   "/api/auth/reset-password",
+  "/api/auth/password",
 ]);
 
 async function throwApiError(response: Response, path: string, json: any): Promise<never> {
-  if (response.status === 401 && !SESSIONLESS_PATHS.has(path) && typeof window !== "undefined") {
+  const error = json?.error ?? {};
+  const code = typeof error.code === "string" ? error.code : `http_${response.status}`;
+  // Only a real missing/revoked session signs the user out. A wrong current
+  // password also returns 401, but with code "invalid_credentials".
+  if (response.status === 401 && code === "unauthorized" && !SESSIONLESS_PATHS.has(path) && typeof window !== "undefined") {
     window.dispatchEvent(new Event("xeera:unauthorized"));
   }
-  const error = json?.error ?? {};
   throw new ApiError(
     response.status,
-    typeof error.code === "string" ? error.code : `http_${response.status}`,
+    code,
     typeof error.message === "string" ? error.message : `The request failed (${response.status}).`,
     error.details,
   );

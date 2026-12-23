@@ -1,6 +1,11 @@
 import { createApp } from "./app";
 import type { XeeraConfig } from "./config";
 import { createServices, type AppServices } from "./context";
+import { MemoryRateLimiter } from "./rateLimit";
+
+// One limiter per Worker isolate, not per request: creating a new limiter for
+// every request made production rate limits completely ineffective.
+const workerLimiter = new MemoryRateLimiter();
 
 /**
  * Cloudflare Worker entry point.
@@ -96,7 +101,7 @@ export default {
   async fetch(request: Request, env: WorkerEnv, ctx: WorkerContext): Promise<Response> {
     const services = await createWorkerServices(env);
     try {
-      const app = createApp(services);
+      const app = createApp(services, workerLimiter);
       return await app.fetch(request);
     } finally {
       ctx.waitUntil(services.dispose().catch(() => {}));

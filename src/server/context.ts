@@ -68,7 +68,7 @@ export async function createServices(options: CreateServicesOptions = {}): Promi
       });
       return { conversation_id: result.conversation_id, summary: result.summary };
     }
-    return await chat.runPrompt(input.organizationId, input.userId, input.prompt, input.title);
+    return await chat.runPrompt(input.organizationId, input.userId, input.prompt, input.title, { kind: input.kind });
   });
   const discovery = new DiscoveryService(db, config, masterKey, integrations, chat, activity);
   const worker = new OutboxWorker(db, config, missions, approvals, schedules);
