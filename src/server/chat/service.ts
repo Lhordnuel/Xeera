@@ -538,7 +538,7 @@ const JOBS_RE = new RegExp([
   "\\b(?:jobs?|roles?|openings?|positions?|vacanc(?:y|ies)|companies|employers)\\b[^.!?]{0,30}\\b(?:match(?:es|ing)?|for me|that fit|fit(?:ting)?)\\b",
   "\\b(?:job\\s+matches?|job\\s+search|match\\s+me|matching\\s+(?:jobs?|roles?|companies)|source\\s+jobs|find\\s+(?:me\\s+)?(?:a\\s+)?(?:job|work|something)|just\\s+find|what'?s\\s+out\\s+there)\\b",
 ].join("|"), "i");
-const RESEARCH_RE = /^(?:\s*(?:please|can you|could you|would you|will you|go ahead and|i want you to|i need you to)\s+)*(?:research|investigate|look into|deep[- ]dive(?:\s+into)?)\b|\b(?:company research|company report|background check)\b|\bresearch job\s*#?\d+\b/i;
+const RESEARCH_RE = /^(?:\s*(?:please|can you|could you|would you|will you|go ahead and|i want you to|i need you to)\s+)*(?:research|investigate|look into|deep[- ]dive(?:\s+into)?)\b|\b(?:run|do|start|refresh|redo|begin)\b[^.!?]{0,25}\b(?:company research|company report|background check)\b|\bresearch job\s*#?\d+\b/i;
 const PITCH_RE = /\b(draft|write|create|prepare|make|update|redo)\b[^.!?]{0,30}\b(pitch|cover letter|application|intro|outreach email|application email)\b|\bpitch draft\b|\bdraft my pitch\b|\bcover letter\b/i;
 const APPROVE_RE = /^(?:yes[,\s]+)?(?:i\s+)?(?:approve(?:d)?(?:\s+(?:it|the pitch|this pitch|draft))?|looks (?:good|great)(?:\s+to me)?|sign off|ship it|send it)[\s!.]*$/i;
 const CHANGES_RE = /^(?:please\s+)?(?:request\s+)?(?:changes?|edits?|feedback)\b[^:\n]{0,40}[:\-–—]\s*(.+)$/is;
